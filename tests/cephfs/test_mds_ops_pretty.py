@@ -36,7 +36,7 @@ def make_cfg(**kw):
 
 
 def make_stats():
-    return {"dirty": False, "run_start": time.time(), "mds_queries": 0}
+    return {"dirty": False, "mds_queries": 0, "seen": {}}
 
 
 class ResolveInodeTest(unittest.TestCase):
@@ -50,7 +50,8 @@ class ResolveInodeTest(unittest.TestCase):
     def resolve(self, cfg, cache=None, stats=None, rank=0):
         self.cache = {} if cache is None else cache
         self.stats = stats or make_stats()
-        return mop.resolve_inode("0xabc", rank, cfg, self.cache, self.stats)
+        path, self.stale = mop.resolve_inode("0xabc", rank, cfg, self.cache, self.stats)
+        return path
 
     def test_meta_pool_hit_skips_data_pool_and_mds(self):
         self.rados.side_effect = lambda ino, pool: "/dir" if pool == META else None
@@ -75,7 +76,7 @@ class ResolveInodeTest(unittest.TestCase):
 
     def test_root_needs_no_lookup(self):
         cfg, stats = make_cfg(mds_dump_inode=True), make_stats()
-        self.assertEqual(mop.resolve_inode("0x1", 0, cfg, {}, stats), "/")
+        self.assertEqual(mop.resolve_inode("0x1", 0, cfg, {}, stats), ("/", False))
         self.rados.assert_not_called()
         self.mds.assert_not_called()
 
@@ -105,12 +106,50 @@ class ResolveInodeTest(unittest.TestCase):
         self.assertEqual(self.resolve(make_cfg(mds_dump_inode=True), cache), "/old")
         self.mds.assert_not_called()
 
+    def test_stale_entry_marked_and_not_restamped(self):
+        self.rados.return_value = None
+        cache = {f"{META}:0xabc": {"path": "/old", "ts": 5}}  # expired
+        self.assertEqual(self.resolve(make_cfg(), cache), "/old")
+        self.assertTrue(self.stale)
+        # Left expired, so the next run re-checks it, and nothing new to save.
+        self.assertEqual(cache[f"{META}:0xabc"], {"path": "/old", "ts": 5})
+        self.assertFalse(self.stats["dirty"])
+
+    def test_fresh_entry_needs_no_lookup(self):
+        cache = {f"{META}:0xabc": {"path": "/c", "ts": time.time()}}
+        self.assertEqual(self.resolve(make_cfg(), cache), "/c")
+        self.assertFalse(self.stale)
+        self.rados.assert_not_called()
+
+    def test_expired_entry_refreshed_by_rados(self):
+        self.rados.return_value = "/new"
+        cache = {f"{META}:0xabc": {"path": "/old", "ts": 5}}
+        self.assertEqual(self.resolve(make_cfg(), cache), "/new")
+        self.assertFalse(self.stale)
+        self.assertGreater(cache[f"{META}:0xabc"]["ts"], 5)
+        self.assertTrue(self.stats["dirty"])
+
+    def test_each_inode_looked_up_once_per_run(self):
+        self.rados.return_value = None
+        cfg, cache, stats = (
+            make_cfg(),
+            {f"{META}:0xabc": {"path": "/o", "ts": 5}},
+            make_stats(),
+        )
+        for _ in range(3):
+            self.assertEqual(
+                mop.resolve_inode("0xabc", 0, cfg, cache, stats), ("/o", True)
+            )
+        self.assertEqual(self.rados.call_count, 2)  # meta + data pool, once
+
     def test_failed_mds_lookup_not_repeated_within_run(self):
         self.rados.return_value = None
         self.mds.return_value = None
         cfg, cache, stats = make_cfg(mds_dump_inode=True), {}, make_stats()
         for _ in range(3):
-            self.assertIsNone(mop.resolve_inode("0xabc", 0, cfg, cache, stats))
+            self.assertEqual(
+                mop.resolve_inode("0xabc", 0, cfg, cache, stats), (None, False)
+            )
         self.mds.assert_called_once()
         self.assertEqual(stats["mds_queries"], 1)
 
@@ -232,14 +271,16 @@ class DefaultDataPoolTest(unittest.TestCase):
 class PrintOpPathTest(unittest.TestCase):
     """The path column: parent dir + entry, or target inode + xattr name."""
 
-    def path_for(self, action_args, resolved, rank=0, cfg=None):
+    def path_for(self, action_args, resolved, rank=0, cfg=None, stale=False):
         op = {
             "description": f"client_request(client.7:1 {action_args} "
             "2026-12-02T19:16:15.048+0000 caller_uid=1, caller_gid=2{})",
             "type_data": {},
         }
         with (
-            mock.patch.object(mop, "resolve_inode", return_value=resolved) as res,
+            mock.patch.object(
+                mop, "resolve_inode", return_value=(resolved, stale)
+            ) as res,
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
             mop.print_op(op, rank, {}, {}, cfg or make_cfg(), None, make_stats())
@@ -261,6 +302,27 @@ class PrintOpPathTest(unittest.TestCase):
             self.path_for("rmxattr #0x10 user.a", None), "(unresolved) [xattr user.a]"
         )
         self.assertEqual(self.path_for("getattr AsXsFs #0x10", None), "(unresolved)")
+
+    def test_name_with_spaces(self):
+        self.assertEqual(
+            self.path_for("create #0x10/my file.txt", "/d"), "/d/my file.txt"
+        )
+        # rename: the second path starts at " #0x"
+        self.assertEqual(
+            self.path_for("rename #0x10/new name #0x20/old", "/d"), "/d/new name"
+        )
+
+    def test_stale_mark(self):
+        self.assertEqual(
+            self.path_for("create #0x10/f.db", "/d", stale=True), "/d/f.db (stale)"
+        )
+        self.assertEqual(
+            self.path_for("setxattr #0x10 user.a", "/d/f", stale=True),
+            "/d/f (stale) [xattr user.a]",
+        )
+        self.assertEqual(
+            self.path_for("getattr AsXsFs #0x10", "/d/f", stale=True), "/d/f (stale)"
+        )
 
     def test_entry_in_root_has_single_slash(self):
         self.assertEqual(self.path_for("lookup #0x1/home", "/"), "/home")
@@ -302,6 +364,34 @@ class NonUtf8OutputTest(unittest.TestCase):
         self.assertIn("\ufffd", data["ops"][0]["description"])
 
 
+class OfflineTest(unittest.TestCase):
+    """Replaying saved files on a machine without the Ceph CLIs, or with odd bytes in them."""
+
+    def test_saved_client_ls_with_non_utf8(self):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        self.addCleanup(os.unlink, path)
+        rec = {
+            "id": 7,
+            "entity": {"addr": {"addr": "10.0.0.1:0/1"}},
+            "client_metadata": {"hostname": "h1", "root": "/caf@"},
+        }
+        with os.fdopen(fd, "wb") as f:
+            f.write(json.dumps([rec]).encode().replace(b"@", b"\xe9"))
+        self.assertEqual(
+            mop.load_client_ls([path]), {7: {"ip": "10.0.0.1", "hostname": "h1"}}
+        )
+
+    def test_missing_binaries_are_a_miss(self):
+        missing = FileNotFoundError(2, "No such file or directory", "rados")
+        with mock.patch.object(mop.subprocess, "run", side_effect=missing):
+            self.assertIsNone(mop._rados_inode_path("0xabc", "pool"))
+            self.assertIsNone(mop._mds_inode_path("0xabc", 0))
+            self.assertIsNone(mop.default_data_pool("meta"))
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertIsNone(mop.query_client_ls_live(0))
+        self.assertIn("client ls failed", err.getvalue())
+
+
 class JsonFileRankTest(unittest.TestCase):
     """With --json-file, only --mds-rank says which rank the dump came from."""
 
@@ -327,7 +417,7 @@ class JsonFileRankTest(unittest.TestCase):
             ),
             mock.patch.object(mop, "load_client_ls_cached", return_value=({}, None)),
             mock.patch.object(mop, "default_data_pool", return_value=DATA),
-            mock.patch.object(mop, "resolve_inode", return_value="/d") as res,
+            mock.patch.object(mop, "resolve_inode", return_value=("/d", False)) as res,
             contextlib.redirect_stdout(io.StringIO()) as out,
             contextlib.redirect_stderr(io.StringIO()) as err,
         ):
@@ -349,6 +439,21 @@ class JsonFileRankTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(lines[0].split()[0], "1")
         self.assertEqual(self.res.call_args.args[1], 1)
+
+    def test_stale_footnote_once(self):
+        with (
+            mock.patch.object(mop, "_lookup_inode", return_value=("/d", True)),
+            mock.patch.object(
+                sys, "argv", ["x", "--json-file", self.path, "--no-inode-cache"]
+            ),
+            mock.patch.object(mop, "load_client_ls_cached", return_value=({}, None)),
+            mock.patch.object(mop, "default_data_pool", return_value=DATA),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(mop.main(), 0)
+        self.assertIn("(stale)", out.getvalue())
+        self.assertEqual(err.getvalue().count("(stale): path from an expired"), 1)
 
     def test_rank_unknown_without_mds_rank(self):
         rc, lines = self.main("--no-inode-cache")

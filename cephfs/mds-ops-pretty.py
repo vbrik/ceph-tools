@@ -52,7 +52,9 @@ DESC_RE = re.compile(
 
 # Finds #0xINODE or #0xINODE/filename anywhere within the args blob. Usually
 # INODE is the parent directory and filename an entry in it, but see XATTR_ACTIONS.
-INODE_ARGS_RE = re.compile(r"#(0x[0-9a-f]+)(?:/(\S+))?")
+# Ceph prints names raw, so a name runs to the second path (" #0x...", as in
+# rename) or the end of args, which stops before the timestamp; it may hold spaces.
+INODE_ARGS_RE = re.compile(r"#(0x[0-9a-f]+)(?:/(.+?)(?= #0x|$))?")
 
 # Actions whose #0xINODE is the target inode itself, followed after a space
 # (not a slash) by an xattr name, e.g.
@@ -280,7 +282,7 @@ def load_client_ls(files):
     """Return dict of client_id (int) -> {ip, hostname} from saved `client ls` JSON file(s)."""
     records = []
     for path in files:
-        with open(path) as f:
+        with open(path, errors="replace") as f:  # client metadata may not be UTF-8
             records.extend(json.load(f))
     return _parse_client_records(records)
 
@@ -289,13 +291,20 @@ def query_client_ls_live(mds_rank):
     """Live `ceph tell mds.X client ls` query. Returns None (with a warning)
     on failure -- unlike query_mds_dump, this is never fatal: the ops
     display just falls back to showing raw client IDs."""
-    r = subprocess.run(
-        ["ceph", "tell", f"mds.{mds_rank}", "client", "ls", "--format=json"],
-        capture_output=True,
-        text=True,
-        errors="replace",  # client metadata (e.g. mount root) may not be UTF-8
-        check=False,
-    )
+    try:
+        r = subprocess.run(
+            ["ceph", "tell", f"mds.{mds_rank}", "client", "ls", "--format=json"],
+            capture_output=True,
+            text=True,
+            errors="replace",  # client metadata (e.g. mount root) may not be UTF-8
+            check=False,
+        )
+    except OSError as exc:  # e.g. no `ceph` where a --json-file is replayed
+        print(
+            f"warning: ceph tell mds.{mds_rank} client ls failed: {exc}",
+            file=sys.stderr,
+        )
+        return None
     if r.returncode != 0:
         print(
             f"warning: ceph tell mds.{mds_rank} client ls failed: {r.stderr.strip()}",
@@ -399,6 +408,9 @@ def load_client_ls_cached(files, mds_rank, cache_ttl, cache_file, cache_dir):
     return clients, None
 
 
+# Appended to a path from an expired cache entry that rados couldn't re-confirm.
+STALE_MARK = " (stale)"
+
 # Seconds before a single inode lookup counts as a miss. Without it, an
 # inactive PG or an MDS stuck holding its lock would hang the whole run.
 LOOKUP_TIMEOUT = 10
@@ -410,12 +422,13 @@ MDSDIR_INO_OFFSET, MDSDIR_INO_END = 0x100, 0x200
 
 
 def _run_lookup(cmd, **kwargs):
-    """Run one lookup command; return its CompletedProcess, or None on timeout."""
+    """Run one lookup command; return its CompletedProcess, or None on timeout
+    or if it can't be run (e.g. no Ceph CLIs where a --json-file is replayed)."""
     try:
         return subprocess.run(
             cmd, capture_output=True, check=False, timeout=LOOKUP_TIMEOUT, **kwargs
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         return None
 
 
@@ -570,42 +583,46 @@ def save_inode_cache(path, cache):
 
 
 def resolve_inode(inode_hex, rank, cfg, cache, stats):
-    """Return the inode's path, or None. Tries, in order: the cache, the metadata
-    pool, the default data pool (if cfg.data_pool is known), a stale cache
-    entry, and (with cfg.mds_dump_inode and a known `rank`) the MDS itself;
-    cheapest and least MDS-intrusive first.
+    """Return (path, stale) for an inode: path is None if unresolved, and stale
+    is True when path comes from an expired cache entry that couldn't be
+    re-confirmed. Each inode is looked up at most once per run (stats["seen"]).
 
-    This run's own cache entries never expire; disk-loaded ones expire after cfg.cache_ttl (0 = never)."""
+    Tries, in order: the cache (entries expire after cfg.cache_ttl, 0 = never),
+    the metadata pool, the default data pool (if cfg.data_pool is known), the
+    expired cache entry, and (with cfg.mds_dump_inode and a known `rank`) the
+    MDS itself; cheapest and least MDS-intrusive first. Successful lookups are
+    stored in `cache` and set stats["dirty"]."""
     if int(inode_hex, 16) == ROOT_INO:
-        return "/"  # the root has no backtrace: it has no parent
+        return "/", False  # the root has no backtrace: it has no parent
     key = f"{cfg.meta_pool}:{inode_hex}"
-    entry = cache.get(key)
-    if isinstance(entry, dict):
-        ts = entry.get("ts")
-        fresh = ts is not None and (
-            ts >= stats["run_start"]
-            or cfg.cache_ttl == 0
-            or (time.time() - ts) < cfg.cache_ttl
+    if (seen := stats["seen"].get(key)) is None:
+        seen = stats["seen"][key] = _lookup_inode(
+            key, inode_hex, rank, cfg, cache, stats
         )
-        if fresh:
-            return entry.get("path")
+    return seen
+
+
+def _lookup_inode(key, inode_hex, rank, cfg, cache, stats):
+    """resolve_inode's lookup, uncached within the run; same return value."""
+    entry = cache.get(key)
+    old_path = entry.get("path") if isinstance(entry, dict) else None
+    if old_path is not None:
+        ts = entry.get("ts")
+        if ts is not None and (cfg.cache_ttl == 0 or time.time() - ts < cfg.cache_ttl):
+            return old_path, False
     path = _rados_inode_path(inode_hex, cfg.meta_pool)
     if path is None and cfg.data_pool is not None:
         path = _rados_inode_path(inode_hex, cfg.data_pool)
-    if path is None and isinstance(entry, dict) and entry.get("path") is not None:
-        # Keep serving the last-known-good path on a failed re-fetch; a later success overwrites it.
-        path = entry["path"]
-        cache[key] = {"path": path, "ts": time.time()}
-        return path
+    if path is None and old_path is not None:
+        # Left as is in `cache`, so it stays expired and the next run re-checks it.
+        return old_path, True
     if path is None and cfg.mds_dump_inode and rank is not None:
         stats["mds_queries"] += 1
         path = _mds_inode_path(inode_hex, rank)
-    cache[key] = {"path": path, "ts": time.time()}
-    if (
-        path is not None
-    ):  # None isn't persisted (see save_inode_cache), so it's not "new to disk"
+    if path is not None:
+        cache[key] = {"path": path, "ts": time.time()}
         stats["dirty"] = True
-    return path
+    return path, False
 
 
 def extract_ops(data):
@@ -681,7 +698,8 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
 
     The path column is the op's inode resolved to a path (or "(unresolved)"),
     followed by "/name" for an entry in that directory, or " [xattr name]" for
-    an xattr op. Ops whose description doesn't parse get a raw fallback row."""
+    an xattr op; STALE_MARK follows a path from an expired cache entry. Ops
+    whose description doesn't parse get a raw fallback row."""
     rank_str = str(rank)
     desc = op.get("description", "")
     m = DESC_RE.match(desc)
@@ -734,17 +752,21 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
             # space-separated token after inode (readdir's frag, an xattr op's name)
             rest = args[im.end() :].split()
             filename = rest[0] if rest else None
-        inode_path = (
+        inode_path, stale = (
             resolve_inode(
                 inode_str, None if rank == "?" else rank, cfg, inode_cache, cache_stats
             )
             if cfg.resolve
-            else None
-        ) or "(unresolved)"
+            else (None, False)
+        )
+        inode_path = inode_path or "(unresolved)"
+        mark = STALE_MARK if stale else ""
         if filename and action in XATTR_ACTIONS:
-            path = f"{inode_path} [xattr {filename}]"
+            path = f"{inode_path}{mark} [xattr {filename}]"
+        elif filename:
+            path = f"{inode_path.rstrip('/')}/{filename}{mark}"
         else:
-            path = f"{inode_path.rstrip('/')}/{filename}" if filename else inode_path
+            path = f"{inode_path}{mark}"
     else:
         inode_str = "?"
         path = args
@@ -1031,8 +1053,9 @@ def main():
             cfg.data_pool = data_pool_future.result()
             if cfg.data_pool is None:
                 print(
-                    f"warning: no filesystem with metadata pool {cfg.meta_pool} "
-                    "found (`ceph fs ls`); file inodes won't resolve (see --data-pool)",
+                    "warning: couldn't find the default data pool of the filesystem "
+                    f"with metadata pool {cfg.meta_pool} (`ceph fs ls`); file inodes "
+                    "won't resolve (see --data-pool)",
                     file=sys.stderr,
                 )
 
@@ -1060,15 +1083,27 @@ def main():
         print("No ops found in input.", file=sys.stderr)
         return 1
 
-    cache_stats = {"dirty": False, "run_start": time.time(), "mds_queries": 0}
+    cache_stats = {"dirty": False, "mds_queries": 0, "seen": {}}
     print(HEADER)
     for rank, op in ops:
         print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats)
 
     if cache_file is not None and cache_stats["dirty"]:
         save_inode_cache(cache_file, inode_cache)
-    if cache_age is not None or client_cache_notes or cache_stats["mds_queries"]:
+    any_stale = any(stale for _, stale in cache_stats["seen"].values())
+    if (
+        cache_age is not None
+        or client_cache_notes
+        or cache_stats["mds_queries"]
+        or any_stale
+    ):
         print(file=sys.stderr)
+    if any_stale:
+        print(
+            f"({STALE_MARK.strip()}: path from an expired inode cache entry that rados "
+            "couldn't re-confirm; the inode may have been renamed or deleted)",
+            file=sys.stderr,
+        )
     if cache_stats["mds_queries"]:
         print(
             f"(MDS dump inode queries: {cache_stats['mds_queries']})", file=sys.stderr
