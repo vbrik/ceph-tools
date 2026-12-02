@@ -54,8 +54,9 @@ DESC_RE = re.compile(
 # INODE is the parent directory and filename an entry in it, but see XATTR_ACTIONS.
 INODE_ARGS_RE = re.compile(r"#(0x[0-9a-f]+)(?:/(\S+))?")
 
-# Actions whose #0xINODE/name is the target inode itself and an xattr name, e.g.
-#   client_request(client.X:N setxattr #0x100b450ef7a/user.XrdCks.adler32 ...)
+# Actions whose #0xINODE is the target inode itself, followed after a space
+# (not a slash) by an xattr name, e.g.
+#   client_request(client.X:N setxattr #0x20178cb0dd9 user.XrdCks.adler32 ...)
 XATTR_ACTIONS = frozenset({"setxattr", "rmxattr", "getvxattr"})
 
 # Column widths for fixed-width fields.
@@ -99,7 +100,7 @@ def inode_cache_file(cache_dir, fsid):
 @dataclass
 class Config:
     meta_pool: str
-    data_pool: str
+    data_pool: str | None  # None: unknown, file backtraces aren't looked up
     mds_dump_inode: bool
     resolve: bool
     cache_enabled: bool
@@ -398,21 +399,41 @@ def load_client_ls_cached(files, mds_rank, cache_ttl, cache_file, cache_dir):
     return clients, None
 
 
+# Seconds before a single inode lookup counts as a miss. Without it, an
+# inactive PG or an MDS stuck holding its lock would hang the whole run.
+LOOKUP_TIMEOUT = 10
+
+# CephFS base inodes: the root, and each rank's private MDS directory (holding
+# its stray directories, where unlinked but still open or unpurged inodes live).
+ROOT_INO = 0x1
+MDSDIR_INO_OFFSET, MDSDIR_INO_END = 0x100, 0x200
+
+
+def _run_lookup(cmd, **kwargs):
+    """Run one lookup command; return its CompletedProcess, or None on timeout."""
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, check=False, timeout=LOOKUP_TIMEOUT, **kwargs
+        )
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def _rados_inode_path(inode_hex, pool):
     """Resolve an inode via the backtrace (`parent` xattr) on its first object in `pool`.
 
     Directory backtraces live in the metadata pool, file backtraces in the
     default data pool. Both are written lazily (when the MDS journal segment is
-    trimmed), so a recently created or renamed inode has none yet, or a stale one."""
+    trimmed), so a recently created or renamed inode has none yet, or a stale one.
+
+    Returns an absolute path, or `~mdsN/strayM/...` for an inode in rank N's
+    stray directory; None if there's no backtrace, a command fails or times
+    out, or the backtrace leads to neither the root nor an MDS directory."""
     ino = inode_hex[2:]  # strip 0x
-    r = subprocess.run(
-        ["rados", "-p", pool, "getxattr", f"{ino}.00000000", "parent"],
-        capture_output=True,
-        check=False,
-    )
-    if r.returncode != 0:
+    r = _run_lookup(["rados", "-p", pool, "getxattr", f"{ino}.00000000", "parent"])
+    if r is None or r.returncode != 0:
         return None
-    dec = subprocess.run(
+    dec = _run_lookup(
         [
             "ceph-dencoder",
             "type",
@@ -423,18 +444,24 @@ def _rados_inode_path(inode_hex, pool):
             "dump_json",
         ],
         input=r.stdout,
-        capture_output=True,
-        check=False,
     )
-    if dec.returncode != 0:
+    if dec is None or dec.returncode != 0:
         return None
     try:
-        decoded = json.loads(dec.stdout)
+        # A backtrace's names are raw bytes, which needn't be UTF-8.
+        ancestors = json.loads(dec.stdout.decode(errors="replace")).get("ancestors")
     except json.JSONDecodeError:
         return None
-    dnames = [a["dname"] for a in decoded.get("ancestors", [])]
-    dnames.reverse()
-    return ("/" + "/".join(dnames)) if dnames else None
+    if not ancestors:
+        return None
+    # Ancestors run from the inode's own dentry up to one in a base inode.
+    rel = "/".join(a["dname"] for a in reversed(ancestors))
+    top = ancestors[-1]["dirino"]
+    if top == ROOT_INO:
+        return f"/{rel}"
+    if MDSDIR_INO_OFFSET <= top < MDSDIR_INO_END:
+        return f"~mds{top - MDSDIR_INO_OFFSET}/{rel}"  # how `dump inode` shows it
+    return None
 
 
 def _mds_inode_path(inode_hex, rank):
@@ -443,13 +470,11 @@ def _mds_inode_path(inode_hex, rank):
     Sees inodes not yet flushed to rados, but only on the rank that has the
     inode cached; any other rank (or an evicted inode) answers with a non-JSON
     error. Last resort: admin commands contend with client requests for the
-    MDS lock, and `dump inode` is reputed to occasionally crash the MDS."""
-    r = subprocess.run(
-        ["ceph", "tell", f"mds.{rank}", "dump", "inode", inode_hex],
-        capture_output=True,
-        check=False,
-    )
-    if r.returncode != 0:
+    MDS lock, and `dump inode` is reputed to occasionally crash the MDS.
+
+    Returns the path the MDS reports, or None on any failure or timeout."""
+    r = _run_lookup(["ceph", "tell", f"mds.{rank}", "dump", "inode", inode_hex])
+    if r is None or r.returncode != 0:
         return None
     try:
         # The dump includes raw xattr values, which needn't be UTF-8.
@@ -457,6 +482,24 @@ def _mds_inode_path(inode_hex, rank):
     except json.JSONDecodeError:
         return None
     return (dump.get("path") or None) if isinstance(dump, dict) else None
+
+
+def default_data_pool(meta_pool):
+    """Return the first (default) data pool of the filesystem whose metadata
+    pool is `meta_pool`, via `ceph fs ls`; None if it can't be determined.
+
+    That pool holds every file's backtrace, whatever pool its data is in."""
+    r = _run_lookup(["ceph", "fs", "ls", "--format=json"], text=True)
+    if r is None or r.returncode != 0:
+        return None
+    try:
+        filesystems = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return None
+    for fs in filesystems:
+        if fs.get("metadata_pool") == meta_pool and fs.get("data_pools"):
+            return fs["data_pools"][0]
+    return None
 
 
 def get_fsid():
@@ -528,10 +571,13 @@ def save_inode_cache(path, cache):
 
 def resolve_inode(inode_hex, rank, cfg, cache, stats):
     """Return the inode's path, or None. Tries, in order: the cache, the metadata
-    pool, the default data pool, a stale cache entry, and (with cfg.mds_dump_inode
-    and a known `rank`) the MDS itself; cheapest and least MDS-intrusive first.
+    pool, the default data pool (if cfg.data_pool is known), a stale cache
+    entry, and (with cfg.mds_dump_inode and a known `rank`) the MDS itself;
+    cheapest and least MDS-intrusive first.
 
     This run's own cache entries never expire; disk-loaded ones expire after cfg.cache_ttl (0 = never)."""
+    if int(inode_hex, 16) == ROOT_INO:
+        return "/"  # the root has no backtrace: it has no parent
     key = f"{cfg.meta_pool}:{inode_hex}"
     entry = cache.get(key)
     if isinstance(entry, dict):
@@ -543,9 +589,9 @@ def resolve_inode(inode_hex, rank, cfg, cache, stats):
         )
         if fresh:
             return entry.get("path")
-    path = _rados_inode_path(inode_hex, cfg.meta_pool) or _rados_inode_path(
-        inode_hex, cfg.data_pool
-    )
+    path = _rados_inode_path(inode_hex, cfg.meta_pool)
+    if path is None and cfg.data_pool is not None:
+        path = _rados_inode_path(inode_hex, cfg.data_pool)
     if path is None and isinstance(entry, dict) and entry.get("path") is not None:
         # Keep serving the last-known-good path on a failed re-fetch; a later success overwrites it.
         path = entry["path"]
@@ -631,6 +677,11 @@ def _short_host(ip, hostname):
 
 
 def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
+    """Print one op as a row under HEADER; `rank` is the MDS rank it came from, or "?".
+
+    The path column is the op's inode resolved to a path (or "(unresolved)"),
+    followed by "/name" for an entry in that directory, or " [xattr name]" for
+    an xattr op. Ops whose description doesn't parse get a raw fallback row."""
     rank_str = str(rank)
     desc = op.get("description", "")
     m = DESC_RE.match(desc)
@@ -680,7 +731,7 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
         inode_str = im.group(1)
         filename = im.group(2)
         if filename is None:
-            # space-separated token after inode (readdir style)
+            # space-separated token after inode (readdir's frag, an xattr op's name)
             rest = args[im.end() :].split()
             filename = rest[0] if rest else None
         inode_path = (
@@ -693,7 +744,7 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
         if filename and action in XATTR_ACTIONS:
             path = f"{inode_path} [xattr {filename}]"
         else:
-            path = f"{inode_path}/{filename}" if filename else inode_path
+            path = f"{inode_path.rstrip('/')}/{filename}" if filename else inode_path
     else:
         inode_str = "?"
         path = args
@@ -791,8 +842,10 @@ def main():
     )
     inode_group.add_argument(
         "--data-pool",
-        default="cephfs.default.data",
-        help="CephFS default (first) data pool, read for file backtraces",
+        default=None,
+        help="CephFS default (first) data pool, read for file backtraces. "
+        "Default: looked up (`ceph fs ls`) as that of the filesystem whose "
+        "metadata pool is --meta-pool",
     )
     inode_group.add_argument(
         "--mds-dump-inode",
@@ -906,7 +959,7 @@ def main():
             )
 
     # The ops dump(s) (if live), client ls (one query per rank -- sessions are
-    # per-rank), `ceph fsid`, and the LDAP bind are independent I/O calls; run
+    # per-rank), `ceph fsid`, `ceph fs ls` and the LDAP bind are independent I/O calls; run
     # them concurrently, not back-to-back.
     with concurrent.futures.ThreadPoolExecutor() as pool:
         ops_futures = (
@@ -943,6 +996,11 @@ def main():
         fsid_future = (
             pool.submit(get_fsid) if cfg.resolve and cfg.cache_enabled else None
         )
+        data_pool_future = (
+            pool.submit(default_data_pool, cfg.meta_pool)
+            if cfg.resolve and cfg.data_pool is None
+            else None
+        )
         if ldap:
             pool.submit(ldap._ensure_conn)
 
@@ -968,6 +1026,15 @@ def main():
             clients.update(c)
             if client_cache_info is not None:
                 client_cache_notes.append(client_cache_info)
+
+        if data_pool_future is not None:
+            cfg.data_pool = data_pool_future.result()
+            if cfg.data_pool is None:
+                print(
+                    f"warning: no filesystem with metadata pool {cfg.meta_pool} "
+                    "found (`ceph fs ls`); file inodes won't resolve (see --data-pool)",
+                    file=sys.stderr,
+                )
 
         cache_file = None
         inode_cache = {}

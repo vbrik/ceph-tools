@@ -68,6 +68,17 @@ class ResolveInodeTest(unittest.TestCase):
         )
         self.mds.assert_not_called()
 
+    def test_data_pool_skipped_when_unknown(self):
+        self.rados.return_value = None
+        self.assertIsNone(self.resolve(make_cfg(data_pool=None)))
+        self.rados.assert_called_once_with("0xabc", META)
+
+    def test_root_needs_no_lookup(self):
+        cfg, stats = make_cfg(mds_dump_inode=True), make_stats()
+        self.assertEqual(mop.resolve_inode("0x1", 0, cfg, {}, stats), "/")
+        self.rados.assert_not_called()
+        self.mds.assert_not_called()
+
     def test_mds_not_asked_unless_opted_in(self):
         self.rados.return_value = None
         self.assertIsNone(self.resolve(make_cfg()))
@@ -132,6 +143,91 @@ class MdsInodePathTest(unittest.TestCase):
         self.assertIsNone(self.run_with(b'{"path": ""}'))
         self.assertIsNone(self.run_with(b"[]"))
 
+    def test_timeout_is_a_miss(self):
+        timeout = subprocess.TimeoutExpired("ceph", mop.LOOKUP_TIMEOUT)
+        with mock.patch.object(mop.subprocess, "run", side_effect=timeout) as run:
+            self.assertIsNone(mop._mds_inode_path("0x10", 1))
+        self.assertEqual(run.call_args.kwargs["timeout"], mop.LOOKUP_TIMEOUT)
+
+
+def backtrace_json(*ancestors):
+    """ceph-dencoder output for a backtrace; ancestors as (dirino, dname), innermost first."""
+    items = [{"dirino": d, "dname": n, "version": 1} for d, n in ancestors]
+    return json.dumps({"ino": 0xABC, "ancestors": items, "pool": 20}).encode()
+
+
+class RadosInodePathTest(unittest.TestCase):
+    """Backtrace lookup: `rados getxattr` piped into `ceph-dencoder`."""
+
+    def run_with(self, dencoder_stdout, rados_rc=0):
+        results = [
+            subprocess.CompletedProcess([], rados_rc, stdout=b"raw", stderr=b""),
+            subprocess.CompletedProcess([], 0, stdout=dencoder_stdout, stderr=b""),
+        ]
+        with mock.patch.object(mop.subprocess, "run", side_effect=results) as run:
+            path = mop._rados_inode_path("0xabc", "pool")
+        self.run = run
+        return path
+
+    def test_path_under_root(self):
+        bt = backtrace_json((0x10, "f.db"), (0x20, "dir"), (0x1, "top"))
+        self.assertEqual(self.run_with(bt), "/top/dir/f.db")
+        self.assertEqual(
+            self.run.call_args_list[0].args[0],
+            ["rados", "-p", "pool", "getxattr", "abc.00000000", "parent"],
+        )
+
+    def test_non_utf8_name(self):
+        bt = backtrace_json((0x1, "caf@")).replace(b"@", b"\xe9")
+        self.assertEqual(self.run_with(bt), "/caf\ufffd")
+
+    def test_stray_shown_like_dump_inode(self):
+        # An unlinked but still open file: rank 0's stray3 (0x603) in its mdsdir (0x100).
+        bt = backtrace_json((0x603, "10000abc"), (0x100, "stray3"))
+        self.assertEqual(self.run_with(bt), "~mds0/stray3/10000abc")
+        bt = backtrace_json((0x60A, "10000abc"), (0x101, "stray0"))
+        self.assertEqual(self.run_with(bt), "~mds1/stray0/10000abc")
+
+    def test_unknown_base_inode(self):
+        self.assertIsNone(self.run_with(backtrace_json((0x5000, "x"))))
+
+    def test_no_ancestors(self):
+        self.assertIsNone(self.run_with(backtrace_json()))
+
+    def test_no_backtrace(self):
+        self.assertIsNone(self.run_with(b"", rados_rc=2))
+        self.assertEqual(self.run.call_count, 1)
+
+    def test_timeout_is_a_miss(self):
+        timeout = subprocess.TimeoutExpired("rados", mop.LOOKUP_TIMEOUT)
+        with mock.patch.object(mop.subprocess, "run", side_effect=timeout) as run:
+            self.assertIsNone(mop._rados_inode_path("0xabc", "pool"))
+        self.assertEqual(run.call_args.kwargs["timeout"], mop.LOOKUP_TIMEOUT)
+
+
+class DefaultDataPoolTest(unittest.TestCase):
+    FS_LS = json.dumps(
+        [
+            {"name": "a", "metadata_pool": "a.meta", "data_pools": ["a.data", "a.ec"]},
+            {"name": "b", "metadata_pool": "b.meta", "data_pools": ["b.data"]},
+        ]
+    )
+
+    def run_with(self, meta_pool, stdout=FS_LS, returncode=0):
+        result = subprocess.CompletedProcess([], returncode, stdout=stdout, stderr="")
+        with mock.patch.object(mop.subprocess, "run", return_value=result):
+            return mop.default_data_pool(meta_pool)
+
+    def test_first_data_pool_of_matching_fs(self):
+        self.assertEqual(self.run_with("b.meta"), "b.data")
+        self.assertEqual(self.run_with("a.meta"), "a.data")
+
+    def test_no_matching_fs(self):
+        self.assertIsNone(self.run_with("cephfs.default.meta"))
+
+    def test_command_fails(self):
+        self.assertIsNone(self.run_with("a.meta", stdout="", returncode=1))
+
 
 class PrintOpPathTest(unittest.TestCase):
     """The path column: parent dir + entry, or target inode + xattr name."""
@@ -148,23 +244,26 @@ class PrintOpPathTest(unittest.TestCase):
         ):
             mop.print_op(op, rank, {}, {}, cfg or make_cfg(), None, make_stats())
         self.res = res
-        return out.getvalue().rstrip("\n").split("  ")[-1]
+        return out.getvalue().rstrip("\n").split("  ")[-1].strip()
 
     def test_entry_in_directory(self):
         self.assertEqual(self.path_for("create #0x10/f.db", "/d"), "/d/f.db")
 
     def test_setxattr_names_xattr_not_entry(self):
         self.assertEqual(
-            self.path_for("setxattr #0x10/user.XrdCks.adler32", "/d/file"),
+            self.path_for("setxattr #0x10 user.XrdCks.adler32", "/d/file"),
             "/d/file [xattr user.XrdCks.adler32]",
         )
 
     def test_unresolved_label(self):
         self.assertEqual(self.path_for("create #0x10/f.db", None), "(unresolved)/f.db")
         self.assertEqual(
-            self.path_for("rmxattr #0x10/user.a", None), "(unresolved) [xattr user.a]"
+            self.path_for("rmxattr #0x10 user.a", None), "(unresolved) [xattr user.a]"
         )
         self.assertEqual(self.path_for("getattr AsXsFs #0x10", None), "(unresolved)")
+
+    def test_entry_in_root_has_single_slash(self):
+        self.assertEqual(self.path_for("lookup #0x1/home", "/"), "/home")
 
     def test_resolution_disabled(self):
         path = self.path_for("create #0x10/f.db", "/d", cfg=make_cfg(resolve=False))
@@ -227,6 +326,7 @@ class JsonFileRankTest(unittest.TestCase):
                 sys, "argv", ["mds-ops-pretty.py", "--json-file", self.path, *argv]
             ),
             mock.patch.object(mop, "load_client_ls_cached", return_value=({}, None)),
+            mock.patch.object(mop, "default_data_pool", return_value=DATA),
             mock.patch.object(mop, "resolve_inode", return_value="/d") as res,
             contextlib.redirect_stdout(io.StringIO()) as out,
             contextlib.redirect_stderr(io.StringIO()) as err,
