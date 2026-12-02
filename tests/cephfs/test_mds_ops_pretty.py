@@ -1,0 +1,261 @@
+"""Unit tests for mds-ops-pretty.py inode resolution and path display."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SCRIPT = os.path.join(REPO_ROOT, "cephfs", "mds-ops-pretty.py")
+
+spec = importlib.util.spec_from_file_location("mds_ops_pretty", SCRIPT)
+mop = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mop)
+
+META, DATA = "meta", "data"
+
+
+def make_cfg(**kw):
+    defaults = {
+        "meta_pool": META,
+        "data_pool": DATA,
+        "mds_dump_inode": False,
+        "resolve": True,
+        "cache_enabled": False,
+        "cache_ttl": 3600,
+        "cache_dir": "/nonexistent",
+    }
+    return mop.Config(**(defaults | kw))
+
+
+def make_stats():
+    return {"dirty": False, "run_start": time.time(), "mds_queries": 0}
+
+
+class ResolveInodeTest(unittest.TestCase):
+    """Lookup order: cache, metadata pool, data pool, stale cache, MDS."""
+
+    def setUp(self):
+        self.rados = mock.patch.object(mop, "_rados_inode_path").start()
+        self.mds = mock.patch.object(mop, "_mds_inode_path").start()
+        self.addCleanup(mock.patch.stopall)
+
+    def resolve(self, cfg, cache=None, stats=None, rank=0):
+        self.cache = {} if cache is None else cache
+        self.stats = stats or make_stats()
+        return mop.resolve_inode("0xabc", rank, cfg, self.cache, self.stats)
+
+    def test_meta_pool_hit_skips_data_pool_and_mds(self):
+        self.rados.side_effect = lambda ino, pool: "/dir" if pool == META else None
+        self.assertEqual(self.resolve(make_cfg(mds_dump_inode=True)), "/dir")
+        self.rados.assert_called_once_with("0xabc", META)
+        self.mds.assert_not_called()
+        self.assertTrue(self.stats["dirty"])
+
+    def test_data_pool_used_for_files(self):
+        self.rados.side_effect = lambda ino, pool: "/f" if pool == DATA else None
+        self.assertEqual(self.resolve(make_cfg(mds_dump_inode=True)), "/f")
+        self.assertEqual(
+            self.rados.call_args_list,
+            [mock.call("0xabc", META), mock.call("0xabc", DATA)],
+        )
+        self.mds.assert_not_called()
+
+    def test_mds_not_asked_unless_opted_in(self):
+        self.rados.return_value = None
+        self.assertIsNone(self.resolve(make_cfg()))
+        self.mds.assert_not_called()
+        self.assertEqual(self.stats["mds_queries"], 0)
+        self.assertFalse(self.stats["dirty"])
+
+    def test_mds_asked_on_ops_rank_when_rados_misses(self):
+        self.rados.return_value = None
+        self.mds.return_value = "/new"
+        self.assertEqual(self.resolve(make_cfg(mds_dump_inode=True), rank=2), "/new")
+        self.mds.assert_called_once_with("0xabc", 2)
+        self.assertEqual(self.stats["mds_queries"], 1)
+        self.assertTrue(self.stats["dirty"])  # MDS answers are cached like rados ones
+
+    def test_mds_not_asked_when_rank_unknown(self):
+        self.rados.return_value = None
+        self.assertIsNone(self.resolve(make_cfg(mds_dump_inode=True), rank=None))
+        self.mds.assert_not_called()
+
+    def test_stale_cache_entry_preferred_over_mds(self):
+        self.rados.return_value = None
+        cache = {f"{META}:0xabc": {"path": "/old", "ts": 0}}  # expired
+        self.assertEqual(self.resolve(make_cfg(mds_dump_inode=True), cache), "/old")
+        self.mds.assert_not_called()
+
+    def test_failed_mds_lookup_not_repeated_within_run(self):
+        self.rados.return_value = None
+        self.mds.return_value = None
+        cfg, cache, stats = make_cfg(mds_dump_inode=True), {}, make_stats()
+        for _ in range(3):
+            self.assertIsNone(mop.resolve_inode("0xabc", 0, cfg, cache, stats))
+        self.mds.assert_called_once()
+        self.assertEqual(stats["mds_queries"], 1)
+
+
+class MdsInodePathTest(unittest.TestCase):
+    def run_with(self, stdout, returncode=0):
+        result = subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=b"")
+        with mock.patch.object(mop.subprocess, "run", return_value=result) as run:
+            path = mop._mds_inode_path("0x10", 1)
+        self.assertEqual(
+            run.call_args.args[0], ["ceph", "tell", "mds.1", "dump", "inode", "0x10"]
+        )
+        return path
+
+    def test_path_from_dump(self):
+        self.assertEqual(self.run_with(json.dumps({"path": "/a/b"}).encode()), "/a/b")
+
+    def test_non_utf8_xattr_values_tolerated(self):
+        raw = b'{"path": "/a", "xattrs": [{"val": "\x81\x84"}]}'
+        self.assertEqual(self.run_with(raw), "/a")
+
+    def test_not_cached_on_this_rank(self):
+        msg = b"dump inode failed, wrong inode number or the inode is not cached"
+        self.assertIsNone(self.run_with(msg))
+
+    def test_nonzero_exit(self):
+        self.assertIsNone(self.run_with(b"", returncode=1))
+
+    def test_empty_or_missing_path(self):
+        self.assertIsNone(self.run_with(b'{"path": ""}'))
+        self.assertIsNone(self.run_with(b"[]"))
+
+
+class PrintOpPathTest(unittest.TestCase):
+    """The path column: parent dir + entry, or target inode + xattr name."""
+
+    def path_for(self, action_args, resolved, rank=0, cfg=None):
+        op = {
+            "description": f"client_request(client.7:1 {action_args} "
+            "2026-12-02T19:16:15.048+0000 caller_uid=1, caller_gid=2{})",
+            "type_data": {},
+        }
+        with (
+            mock.patch.object(mop, "resolve_inode", return_value=resolved) as res,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            mop.print_op(op, rank, {}, {}, cfg or make_cfg(), None, make_stats())
+        self.res = res
+        return out.getvalue().rstrip("\n").split("  ")[-1]
+
+    def test_entry_in_directory(self):
+        self.assertEqual(self.path_for("create #0x10/f.db", "/d"), "/d/f.db")
+
+    def test_setxattr_names_xattr_not_entry(self):
+        self.assertEqual(
+            self.path_for("setxattr #0x10/user.XrdCks.adler32", "/d/file"),
+            "/d/file [xattr user.XrdCks.adler32]",
+        )
+
+    def test_unresolved_label(self):
+        self.assertEqual(self.path_for("create #0x10/f.db", None), "(unresolved)/f.db")
+        self.assertEqual(
+            self.path_for("rmxattr #0x10/user.a", None), "(unresolved) [xattr user.a]"
+        )
+        self.assertEqual(self.path_for("getattr AsXsFs #0x10", None), "(unresolved)")
+
+    def test_resolution_disabled(self):
+        path = self.path_for("create #0x10/f.db", "/d", cfg=make_cfg(resolve=False))
+        self.assertEqual(path, "(unresolved)/f.db")
+        self.res.assert_not_called()
+
+    def test_unknown_rank_passed_as_none(self):
+        self.path_for("create #0x10/f.db", "/d", rank="?")
+        self.assertIsNone(self.res.call_args.args[1])
+
+
+class NonUtf8OutputTest(unittest.TestCase):
+    """Ceph emits non-UTF-8 file names as raw bytes; one such op mustn't crash the run."""
+
+    RAW = b'{"ops": [{"description": "x #0x1/caf\xe9"}]}'
+
+    def run_real(self, func, *args):
+        # Run a real subprocess emitting RAW, so the caller's own decoding settings are tested.
+        real_run = subprocess.run
+        emit = f"import sys; sys.stdout.buffer.write({self.RAW!r})"
+        with mock.patch.object(
+            mop.subprocess,
+            "run",
+            side_effect=lambda cmd, **kw: real_run([sys.executable, "-c", emit], **kw),
+        ):
+            return func(*args)
+
+    def test_ops_dump(self):
+        data = self.run_real(mop.query_mds_dump, "dump_ops_in_flight", 0)
+        self.assertEqual(data["ops"][0]["description"], "x #0x1/caf\ufffd")
+
+    def test_client_ls(self):
+        # Not a list of client records, but decoding is what's under test.
+        with mock.patch.object(mop, "_parse_client_records", side_effect=lambda r: r):
+            data = self.run_real(mop.query_client_ls_live, 0)
+        self.assertIn("\ufffd", data["ops"][0]["description"])
+
+
+class JsonFileRankTest(unittest.TestCase):
+    """With --json-file, only --mds-rank says which rank the dump came from."""
+
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp(suffix=".json")
+        self.addCleanup(os.unlink, self.path)
+        desc = (
+            "client_request(client.7:1 create #0x10/caf@.db "
+            "2026-12-02T19:16:15.048+0000 caller_uid=1, caller_gid=2{})"
+        )
+        with os.fdopen(fd, "wb") as f:
+            # \xe9: a non-UTF-8 file name in a saved dump must not crash the run either.
+            f.write(
+                json.dumps({"ops": [{"description": desc}]})
+                .encode()
+                .replace(b"@", b"\xe9")
+            )
+
+    def main(self, *argv):
+        with (
+            mock.patch.object(
+                sys, "argv", ["mds-ops-pretty.py", "--json-file", self.path, *argv]
+            ),
+            mock.patch.object(mop, "load_client_ls_cached", return_value=({}, None)),
+            mock.patch.object(mop, "resolve_inode", return_value="/d") as res,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            try:
+                rc = mop.main()
+            except SystemExit as exc:
+                rc = exc.code
+        self.res, self.err = res, err.getvalue()
+        return rc, out.getvalue().splitlines()[1:]
+
+    def test_mds_dump_inode_needs_rank(self):
+        rc, _ = self.main("--mds-dump-inode", "--no-inode-cache")
+        self.assertEqual(rc, 2)
+        self.assertIn("needs --mds-rank", self.err)
+        self.res.assert_not_called()
+
+    def test_given_rank_shown_and_used_for_lookups(self):
+        rc, lines = self.main("--mds-rank", "1", "--mds-dump-inode", "--no-inode-cache")
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines[0].split()[0], "1")
+        self.assertEqual(self.res.call_args.args[1], 1)
+
+    def test_rank_unknown_without_mds_rank(self):
+        rc, lines = self.main("--no-inode-cache")
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines[0].split()[0], "?")
+        self.assertIsNone(self.res.call_args.args[1])
+
+
+if __name__ == "__main__":
+    unittest.main()
