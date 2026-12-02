@@ -20,6 +20,7 @@ mop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mop)
 
 META, DATA = "meta", "data"
+KEY = f"{META}:{DATA}:0xabc"  # inode 0xabc's cache key under make_cfg()
 
 
 def make_cfg(**kw):
@@ -36,7 +37,7 @@ def make_cfg(**kw):
 
 
 def make_stats():
-    return {"dirty": False, "mds_queries": 0, "seen": {}}
+    return {"dirty": False, "mds_queries": 0, "seen": {}, "mds_tried": {}}
 
 
 class ResolveInodeTest(unittest.TestCase):
@@ -102,38 +103,38 @@ class ResolveInodeTest(unittest.TestCase):
 
     def test_stale_cache_entry_preferred_over_mds(self):
         self.rados.return_value = None
-        cache = {f"{META}:0xabc": {"path": "/old", "ts": 0}}  # expired
+        cache = {KEY: {"path": "/old", "ts": 0}}  # expired
         self.assertEqual(self.resolve(make_cfg(mds_dump_inode=True), cache), "/old")
         self.mds.assert_not_called()
 
     def test_stale_entry_marked_and_not_restamped(self):
         self.rados.return_value = None
-        cache = {f"{META}:0xabc": {"path": "/old", "ts": 5}}  # expired
+        cache = {KEY: {"path": "/old", "ts": 5}}  # expired
         self.assertEqual(self.resolve(make_cfg(), cache), "/old")
         self.assertTrue(self.stale)
         # Left expired, so the next run re-checks it, and nothing new to save.
-        self.assertEqual(cache[f"{META}:0xabc"], {"path": "/old", "ts": 5})
+        self.assertEqual(cache[KEY], {"path": "/old", "ts": 5})
         self.assertFalse(self.stats["dirty"])
 
     def test_fresh_entry_needs_no_lookup(self):
-        cache = {f"{META}:0xabc": {"path": "/c", "ts": time.time()}}
+        cache = {KEY: {"path": "/c", "ts": time.time()}}
         self.assertEqual(self.resolve(make_cfg(), cache), "/c")
         self.assertFalse(self.stale)
         self.rados.assert_not_called()
 
     def test_expired_entry_refreshed_by_rados(self):
         self.rados.return_value = "/new"
-        cache = {f"{META}:0xabc": {"path": "/old", "ts": 5}}
+        cache = {KEY: {"path": "/old", "ts": 5}}
         self.assertEqual(self.resolve(make_cfg(), cache), "/new")
         self.assertFalse(self.stale)
-        self.assertGreater(cache[f"{META}:0xabc"]["ts"], 5)
+        self.assertGreater(cache[KEY]["ts"], 5)
         self.assertTrue(self.stats["dirty"])
 
     def test_each_inode_looked_up_once_per_run(self):
         self.rados.return_value = None
         cfg, cache, stats = (
             make_cfg(),
-            {f"{META}:0xabc": {"path": "/o", "ts": 5}},
+            {KEY: {"path": "/o", "ts": 5}},
             make_stats(),
         )
         for _ in range(3):
@@ -141,6 +142,30 @@ class ResolveInodeTest(unittest.TestCase):
                 mop.resolve_inode("0xabc", 0, cfg, cache, stats), ("/o", True)
             )
         self.assertEqual(self.rados.call_count, 2)  # meta + data pool, once
+
+    def test_cache_key_includes_data_pool(self):
+        # A path read from another data pool must not be served for this one.
+        self.rados.return_value = None
+        cache = {f"{META}:other.data:0xabc": {"path": "/elsewhere", "ts": time.time()}}
+        self.assertIsNone(self.resolve(make_cfg(), cache))
+        self.assertEqual(mop.inode_cache_key(make_cfg(), "0xabc"), KEY)
+
+    def test_other_ranks_asked_after_a_miss(self):
+        # Ops on one inode from several ranks: only the rank caching it can answer.
+        self.rados.return_value = None
+        self.mds.side_effect = lambda ino, rank: "/on1" if rank == 1 else None
+        cfg, cache, stats = make_cfg(mds_dump_inode=True), {}, make_stats()
+        resolve = lambda rank: mop.resolve_inode("0xabc", rank, cfg, cache, stats)
+        self.assertEqual(resolve(0), (None, False))
+        self.assertEqual(resolve(0), (None, False))  # rank 0 not asked twice
+        self.assertEqual(resolve(1), ("/on1", False))
+        self.assertEqual(resolve(0), ("/on1", False))  # answered, no more queries
+        self.assertEqual(
+            self.mds.call_args_list, [mock.call("0xabc", 0), mock.call("0xabc", 1)]
+        )
+        self.assertEqual(self.rados.call_count, 2)  # meta + data pool, once
+        self.assertEqual(cache[KEY]["path"], "/on1")
+        self.assertTrue(stats["dirty"])
 
     def test_failed_mds_lookup_not_repeated_within_run(self):
         self.rados.return_value = None
@@ -439,6 +464,11 @@ class JsonFileRankTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(lines[0].split()[0], "1")
         self.assertEqual(self.res.call_args.args[1], 1)
+
+    def test_mds_dump_inode_conflicts_with_no_resolve(self):
+        rc, _ = self.main("--mds-dump-inode", "--no-resolve-inodes")
+        self.assertEqual(rc, 2)
+        self.assertIn("no effect with --no-resolve-inodes", self.err)
 
     def test_stale_footnote_once(self):
         with (

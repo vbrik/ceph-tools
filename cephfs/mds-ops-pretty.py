@@ -582,28 +582,52 @@ def save_inode_cache(path, cache):
             os.unlink(tmp_path)
 
 
+def inode_cache_key(cfg, inode_hex):
+    """Cache key: an inode number only means something within one filesystem,
+    identified by its metadata pool, and a file's path also depends on the data
+    pool its backtrace was read from (--data-pool may name another filesystem's)."""
+    return f"{cfg.meta_pool}:{cfg.data_pool}:{inode_hex}"
+
+
 def resolve_inode(inode_hex, rank, cfg, cache, stats):
     """Return (path, stale) for an inode: path is None if unresolved, and stale
     is True when path comes from an expired cache entry that couldn't be
-    re-confirmed. Each inode is looked up at most once per run (stats["seen"]).
+    re-confirmed.
 
     Tries, in order: the cache (entries expire after cfg.cache_ttl, 0 = never),
     the metadata pool, the default data pool (if cfg.data_pool is known), the
     expired cache entry, and (with cfg.mds_dump_inode and a known `rank`) the
     MDS itself; cheapest and least MDS-intrusive first. Successful lookups are
-    stored in `cache` and set stats["dirty"]."""
+    stored in `cache` and set stats["dirty"].
+
+    Within a run, each inode is looked up in rados at most once (stats["seen"]),
+    and each MDS rank is asked about it at most once (stats["mds_tried"]): only
+    the rank that has the inode cached can answer, and ops on one inode can
+    come from several ranks."""
     if int(inode_hex, 16) == ROOT_INO:
         return "/", False  # the root has no backtrace: it has no parent
-    key = f"{cfg.meta_pool}:{inode_hex}"
+    key = inode_cache_key(cfg, inode_hex)
     if (seen := stats["seen"].get(key)) is None:
-        seen = stats["seen"][key] = _lookup_inode(
-            key, inode_hex, rank, cfg, cache, stats
-        )
+        seen = stats["seen"][key] = _lookup_inode(key, inode_hex, cfg, cache, stats)
+    tried = stats["mds_tried"].setdefault(key, set())
+    if (
+        seen[0] is None
+        and cfg.mds_dump_inode
+        and rank is not None
+        and rank not in tried
+    ):
+        tried.add(rank)
+        stats["mds_queries"] += 1
+        if (path := _mds_inode_path(inode_hex, rank)) is not None:
+            cache[key] = {"path": path, "ts": time.time()}
+            stats["dirty"] = True
+            seen = stats["seen"][key] = (path, False)
     return seen
 
 
-def _lookup_inode(key, inode_hex, rank, cfg, cache, stats):
-    """resolve_inode's lookup, uncached within the run; same return value."""
+def _lookup_inode(key, inode_hex, cfg, cache, stats):
+    """resolve_inode's cache and rados lookup, without the MDS; same return value.
+    A path found in rados is stored in `cache` and sets stats["dirty"]."""
     entry = cache.get(key)
     old_path = entry.get("path") if isinstance(entry, dict) else None
     if old_path is not None:
@@ -616,9 +640,6 @@ def _lookup_inode(key, inode_hex, rank, cfg, cache, stats):
     if path is None and old_path is not None:
         # Left as is in `cache`, so it stays expired and the next run re-checks it.
         return old_path, True
-    if path is None and cfg.mds_dump_inode and rank is not None:
-        stats["mds_queries"] += 1
-        path = _mds_inode_path(inode_hex, rank)
     if path is not None:
         cache[key] = {"path": path, "ts": time.time()}
         stats["dirty"] = True
@@ -932,6 +953,8 @@ def main():
         "defaults to --ldap-base with ou=People replaced by ou=Group",
     )
     args = ap.parse_args()
+    if args.mds_dump_inode and args.no_resolve_inodes:
+        ap.error("--mds-dump-inode has no effect with --no-resolve-inodes")
 
     data = None
     if args.json_file:
@@ -1083,7 +1106,7 @@ def main():
         print("No ops found in input.", file=sys.stderr)
         return 1
 
-    cache_stats = {"dirty": False, "mds_queries": 0, "seen": {}}
+    cache_stats = {"dirty": False, "mds_queries": 0, "seen": {}, "mds_tried": {}}
     print(HEADER)
     for rank, op in ops:
         print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats)
