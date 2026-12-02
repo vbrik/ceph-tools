@@ -104,6 +104,7 @@ class Config:
     meta_pool: str
     data_pool: str | None  # None: unknown, file backtraces aren't looked up
     mds_dump_inode: bool
+    mds_dump_inode_interval: float  # minimum seconds between `dump inode` queries
     resolve: bool
     cache_enabled: bool
     cache_ttl: int
@@ -597,7 +598,8 @@ def resolve_inode(inode_hex, rank, cfg, cache, stats):
     Tries, in order: the cache (entries expire after cfg.cache_ttl, 0 = never),
     the metadata pool, the default data pool (if cfg.data_pool is known), the
     expired cache entry, and (with cfg.mds_dump_inode and a known `rank`) the
-    MDS itself; cheapest and least MDS-intrusive first. Successful lookups are
+    MDS itself (at most one query per cfg.mds_dump_inode_interval seconds, sleeping
+    as needed); cheapest and least MDS-intrusive first. Successful lookups are
     stored in `cache` and set stats["dirty"].
 
     Within a run, each inode is looked up in rados at most once (stats["seen"]),
@@ -617,6 +619,11 @@ def resolve_inode(inode_hex, rank, cfg, cache, stats):
         and rank not in tried
     ):
         tried.add(rank)
+        # Rate-limit `dump inode`: each one competes with clients for the MDS lock.
+        wait = stats["mds_last_query"] + cfg.mds_dump_inode_interval - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        stats["mds_last_query"] = time.monotonic()
         stats["mds_queries"] += 1
         if (path := _mds_inode_path(inode_hex, rank)) is not None:
             cache[key] = {"path": path, "ts": time.time()}
@@ -898,6 +905,14 @@ def main():
         "busy MDSs and is reputed to occasionally crash them",
     )
     inode_group.add_argument(
+        "--mds-dump-inode-interval",
+        type=float,
+        default=1.0,
+        metavar="SECONDS",
+        help="With --mds-dump-inode: minimum seconds between `dump inode` "
+        "queries, to limit the load on the MDS; 0 = no limit",
+    )
+    inode_group.add_argument(
         "--no-inode-cache",
         action="store_true",
         help="Do not read or write the on-disk inode-to-path cache; "
@@ -955,6 +970,8 @@ def main():
     args = ap.parse_args()
     if args.mds_dump_inode and args.no_resolve_inodes:
         ap.error("--mds-dump-inode has no effect with --no-resolve-inodes")
+    if args.mds_dump_inode_interval < 0:
+        ap.error("--mds-dump-inode-interval must be non-negative")
 
     data = None
     if args.json_file:
@@ -983,6 +1000,7 @@ def main():
         meta_pool=args.meta_pool,
         data_pool=args.data_pool,
         mds_dump_inode=args.mds_dump_inode,
+        mds_dump_inode_interval=args.mds_dump_inode_interval,
         resolve=not args.no_resolve_inodes,
         cache_enabled=not args.no_inode_cache,
         cache_ttl=args.inode_cache_ttl,
@@ -1106,7 +1124,13 @@ def main():
         print("No ops found in input.", file=sys.stderr)
         return 1
 
-    cache_stats = {"dirty": False, "mds_queries": 0, "seen": {}, "mds_tried": {}}
+    cache_stats = {
+        "dirty": False,
+        "mds_queries": 0,
+        "mds_last_query": float("-inf"),  # time.monotonic() of the last one
+        "seen": {},
+        "mds_tried": {},
+    }
     print(HEADER)
     for rank, op in ops:
         print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats)
@@ -1114,13 +1138,29 @@ def main():
     if cache_file is not None and cache_stats["dirty"]:
         save_inode_cache(cache_file, inode_cache)
     any_stale = any(stale for _, stale in cache_stats["seen"].values())
+    unresolved = sum(path is None for path, _ in cache_stats["seen"].values())
+    hint_mds = unresolved and not cfg.mds_dump_inode
     if (
         cache_age is not None
         or client_cache_notes
         or cache_stats["mds_queries"]
         or any_stale
+        or hint_mds
     ):
         print(file=sys.stderr)
+    if hint_mds:
+        print(
+            f"(hint: {unresolved} inode(s) unresolved, typically because they were "
+            "created or renamed too recently for their backtrace to be in rados. "
+            "--mds-dump-inode asks the MDS instead"
+            + (
+                ", with --mds-rank naming the dump's rank"
+                if not dump_rank_known
+                else ""
+            )
+            + ", but `dump inode` loads the MDS and may crash it: use it sparingly)",
+            file=sys.stderr,
+        )
     if any_stale:
         print(
             f"({STALE_MARK.strip()}: path from an expired inode cache entry that rados "

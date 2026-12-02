@@ -28,6 +28,7 @@ def make_cfg(**kw):
         "meta_pool": META,
         "data_pool": DATA,
         "mds_dump_inode": False,
+        "mds_dump_inode_interval": 0,
         "resolve": True,
         "cache_enabled": False,
         "cache_ttl": 3600,
@@ -37,7 +38,13 @@ def make_cfg(**kw):
 
 
 def make_stats():
-    return {"dirty": False, "mds_queries": 0, "seen": {}, "mds_tried": {}}
+    return {
+        "dirty": False,
+        "mds_queries": 0,
+        "mds_last_query": float("-inf"),
+        "seen": {},
+        "mds_tried": {},
+    }
 
 
 class ResolveInodeTest(unittest.TestCase):
@@ -166,6 +173,33 @@ class ResolveInodeTest(unittest.TestCase):
         self.assertEqual(self.rados.call_count, 2)  # meta + data pool, once
         self.assertEqual(cache[KEY]["path"], "/on1")
         self.assertTrue(stats["dirty"])
+
+    def test_mds_queries_rate_limited(self):
+        self.rados.return_value = None
+        self.mds.return_value = None
+        clock = [100.0]
+        sleeps = []
+
+        def sleep(secs):
+            sleeps.append(secs)
+            clock[0] += secs
+
+        cfg, stats = (
+            make_cfg(mds_dump_inode=True, mds_dump_inode_interval=1.0),
+            make_stats(),
+        )
+        with (
+            mock.patch.object(mop.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(mop.time, "sleep", side_effect=sleep),
+        ):
+            mop.resolve_inode("0xa", 0, cfg, {}, stats)  # first query: no wait
+            clock[0] += 0.25
+            mop.resolve_inode("0xb", 0, cfg, {}, stats)  # 0.25 s later: waits 0.75 s
+            clock[0] += 5
+            mop.resolve_inode("0xc", 0, cfg, {}, stats)  # long after: no wait
+            mop.resolve_inode("0xc", 0, cfg, {}, stats)  # no query, so no wait
+        self.assertEqual(sleeps, [0.75])
+        self.assertEqual(stats["mds_queries"], 3)
 
     def test_failed_mds_lookup_not_repeated_within_run(self):
         self.rados.return_value = None
@@ -435,14 +469,20 @@ class JsonFileRankTest(unittest.TestCase):
                 .replace(b"@", b"\xe9")
             )
 
-    def main(self, *argv):
+    def main(self, *argv, real_resolve=False):
+        """Run main() on the fixture; resolve_inode is stubbed unless real_resolve."""
+        resolve = (
+            {"wraps": mop.resolve_inode}
+            if real_resolve
+            else {"return_value": ("/d", False)}
+        )
         with (
             mock.patch.object(
                 sys, "argv", ["mds-ops-pretty.py", "--json-file", self.path, *argv]
             ),
             mock.patch.object(mop, "load_client_ls_cached", return_value=({}, None)),
             mock.patch.object(mop, "default_data_pool", return_value=DATA),
-            mock.patch.object(mop, "resolve_inode", return_value=("/d", False)) as res,
+            mock.patch.object(mop, "resolve_inode", **resolve) as res,
             contextlib.redirect_stdout(io.StringIO()) as out,
             contextlib.redirect_stderr(io.StringIO()) as err,
         ):
@@ -469,6 +509,38 @@ class JsonFileRankTest(unittest.TestCase):
         rc, _ = self.main("--mds-dump-inode", "--no-resolve-inodes")
         self.assertEqual(rc, 2)
         self.assertIn("no effect with --no-resolve-inodes", self.err)
+
+    def test_mds_hint_when_inodes_unresolved(self):
+        with mock.patch.object(mop, "_lookup_inode", return_value=(None, False)):
+            rc, _ = self.main("--no-inode-cache", real_resolve=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.err.count("1 inode(s) unresolved"), 1)
+        self.assertIn("--mds-dump-inode asks the MDS", self.err)
+        self.assertIn("may crash it", self.err)
+        self.assertIn("with --mds-rank", self.err)  # a --json-file dump of unknown rank
+
+    def test_no_mds_hint_when_resolved_or_already_used(self):
+        with mock.patch.object(mop, "_lookup_inode", return_value=("/d", False)):
+            self.main("--no-inode-cache", real_resolve=True)
+        self.assertNotIn("hint", self.err)
+        with (
+            mock.patch.object(mop, "_lookup_inode", return_value=(None, False)),
+            mock.patch.object(mop, "_mds_inode_path", return_value=None),
+        ):
+            self.main(
+                "--mds-rank",
+                "0",
+                "--mds-dump-inode",
+                "--no-inode-cache",
+                real_resolve=True,
+            )
+        self.assertNotIn("hint", self.err)
+        self.assertIn("(MDS dump inode queries: 1)", self.err)  # it did run
+
+    def test_negative_rate_rejected(self):
+        rc, _ = self.main("--mds-dump-inode-interval", "-1")
+        self.assertEqual(rc, 2)
+        self.assertIn("--mds-dump-inode-interval must be non-negative", self.err)
 
     def test_stale_footnote_once(self):
         with (
