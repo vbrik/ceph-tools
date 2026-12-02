@@ -38,6 +38,7 @@ _LDAPSEARCH = shutil.which("ldapsearch")
 #                  2026-06-22T15:00:07.343938+0000 ASYNC caller_uid=55536, caller_gid=55536{...})
 #   client_request(client.X:N getattr AsXsFs #0x2008420f04a 2026-06-23T... caller_uid=...)
 #   client_request(client.X:N setattr size=0 mtime=2026-06-23T... #0x20171763dce 2026-06-23T... caller_uid=...)
+#   client_request(client.X:N getattr pAsLsXsFs #0x10 2026-06-23T... FWD=1 RETRY=2 caller_uid=...)
 # The number of tokens between action and timestamp varies by op type, so we capture them as
 # a single blob (args) and search for the inode within it.
 DESC_RE = re.compile(
@@ -46,7 +47,7 @@ DESC_RE = re.compile(
     r"(?P<action>\S+)\s+"
     r"(?P<args>.+?)"
     r"\s+\d{4}-\d{2}-\d{2}T\S+"
-    r"(?:\s+ASYNC)?"
+    r"(?:\s+[A-Z_]+(?:=\d+)?)*"  # FWD=n, RETRY=n, ASYNC, REPLAY, QUEUED_FOR_REPLAY
     r"(?:\s+caller_uid=(?P<uid>\d+),\s*caller_gid=(?P<gid>\d+))?"
 )
 
@@ -72,6 +73,8 @@ _W_FLAG = 20  # after stripping "submit entry: " prefix
 _W_ID = 12  # uid/gid: wide enough for a username or group name
 _W_CLIENT = 40  # client_id (ip, short-hostname)
 _W_INODE = 14  # 0x + up to 12 hex digits
+
+OP_TYPES = ("dump_blocked_ops", "dump_historic_ops", "dump_ops_in_flight")
 
 HEADER = (
     f"{'rank':<{_W_RANK}}"
@@ -113,6 +116,9 @@ class Config:
 
 _CONN_FAILED = object()  # sentinel: LDAP connection permanently failed
 
+# Seconds to wait for the LDAP server; without it a dead server stalls the run.
+LDAP_TIMEOUT = 5
+
 
 class LdapResolver:
     """Resolves numeric UID/GID to symbolic names via LDAP, with caching.
@@ -126,14 +132,21 @@ class LdapResolver:
         self._group_base = group_base
         self._cache = {}
         self._conn = None  # None = not yet attempted; _CONN_FAILED = gave up
+        self._ldapsearch_down = False
 
     def _ensure_conn(self):
         if self._conn is _CONN_FAILED:
             return False
         if self._conn is None:
             try:
-                srv = _ldap3.Server(self._server_url, get_info=_ldap3.NONE)
-                self._conn = _ldap3.Connection(srv, auto_bind=True)
+                srv = _ldap3.Server(
+                    self._server_url,
+                    get_info=_ldap3.NONE,
+                    connect_timeout=LDAP_TIMEOUT,
+                )
+                self._conn = _ldap3.Connection(
+                    srv, auto_bind=True, receive_timeout=LDAP_TIMEOUT
+                )
             except Exception as exc:  # noqa: BLE001 -- any failure falls back to ldapsearch
                 print(
                     f"warning: ldap3 connect to {self._server_url} failed"
@@ -157,11 +170,15 @@ class LdapResolver:
         return None
 
     def _lookup_ldapsearch(self, base, ldap_filter, attr):
+        if self._ldapsearch_down:
+            return None
         r = subprocess.run(
             [
                 "ldapsearch",
                 "-LLL",
                 "-x",
+                "-o",
+                f"nettimeout={LDAP_TIMEOUT}",
                 "-H",
                 self._server_url,
                 "-b",
@@ -173,6 +190,13 @@ class LdapResolver:
             text=True,
             check=False,
         )
+        if r.returncode == 255:  # LDAP_SERVER_DOWN (-1): don't wait on it again per id
+            print(
+                f"warning: ldapsearch can't contact {self._server_url}: "
+                f"{r.stderr.strip()}",
+                file=sys.stderr,
+            )
+            self._ldapsearch_down = True
         if r.returncode != 0:
             return None
         prefix = attr.lower() + ": "
@@ -210,23 +234,33 @@ class LdapResolver:
         return self._cache[key]
 
 
+# Seconds to wait for `ceph tell mds.N dump_*` / `client ls`. Without it, one
+# stuck MDS rank (the kind you're likely inspecting) would hang the whole run.
+MDS_TELL_TIMEOUT = 30
+
+
 def query_mds_dump(op_type, mds_rank, fatal=True):
     """Live `ceph tell mds.X dump_*` query. When only one rank is being queried,
     failure is fatal: there's no meaningful fallback when the ops data itself is
     unavailable. When querying multiple ranks, pass fatal=False so one rank's
-    failure doesn't take down the whole run; the caller gets None back and can
-    warn and continue."""
-    r = subprocess.run(
-        ["ceph", "tell", f"mds.{mds_rank}", op_type, "--format=json"],
-        capture_output=True,
-        text=True,
-        errors="replace",  # Ceph emits non-UTF-8 file names as raw bytes
-        check=False,
-    )
-    if r.returncode != 0:
+    failure (or timeout) doesn't take down the whole run; the caller gets None
+    back and can warn and continue."""
+    try:
+        r = subprocess.run(
+            ["ceph", "tell", f"mds.{mds_rank}", op_type, "--format=json"],
+            capture_output=True,
+            text=True,
+            errors="replace",  # Ceph emits non-UTF-8 file names as raw bytes
+            check=False,
+            timeout=MDS_TELL_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        r = None
+    if r is None or r.returncode != 0:
+        err = r.stderr.strip() if r else f"no answer within {MDS_TELL_TIMEOUT}s"
         print(
             f"{'error' if fatal else 'warning'}: ceph tell mds.{mds_rank} {op_type} "
-            f"failed: {r.stderr.strip()}",
+            f"failed: {err}",
             file=sys.stderr,
         )
         if fatal:
@@ -299,8 +333,10 @@ def query_client_ls_live(mds_rank):
             text=True,
             errors="replace",  # client metadata (e.g. mount root) may not be UTF-8
             check=False,
+            timeout=MDS_TELL_TIMEOUT,  # client ls needs the MDS lock, so a stuck MDS hangs it
         )
-    except OSError as exc:  # e.g. no `ceph` where a --json-file is replayed
+    # OSError: e.g. no `ceph` where a --json-file is replayed
+    except (OSError, subprocess.TimeoutExpired) as exc:
         print(
             f"warning: ceph tell mds.{mds_rank} client ls failed: {exc}",
             file=sys.stderr,
@@ -325,31 +361,37 @@ def default_client_cache_file(cache_dir, mds_rank):
     return os.path.join(cache_dir, f"client-ls.mds{mds_rank}.json")
 
 
-def _save_client_ls_cache(path, fsid, mds_rank, clients):
+def _write_json_atomic(path, obj):
+    """Write obj as JSON to path via a temp file and rename, so a reader never
+    sees a half-written file. Raises OSError; the temp file is then removed."""
     dir_path = os.path.dirname(path) or "."
-    tmp_path = None
+    os.makedirs(dir_path, mode=0o700, exist_ok=True)
+    # mkstemp avoids the symlink attack a predictable f'{path}.tmp' would invite in a shared /tmp.
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=dir_path)
     try:
-        os.makedirs(dir_path, mode=0o700, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=f".{os.path.basename(path)}.", dir=dir_path
-        )
         with os.fdopen(fd, "w") as f:
-            json.dump(
-                {
-                    "version": CLIENT_CACHE_VERSION,
-                    "fsid": fsid,
-                    "rank": mds_rank,
-                    "clients": clients,
-                },
-                f,
-            )
+            json.dump(obj, f)
         os.replace(tmp_path, path)
+    except BaseException:
+        os.unlink(tmp_path)
+        raise
+
+
+def _save_client_ls_cache(path, fsid, mds_rank, clients):
+    try:
+        _write_json_atomic(
+            path,
+            {
+                "version": CLIENT_CACHE_VERSION,
+                "fsid": fsid,
+                "rank": mds_rank,
+                "clients": clients,
+            },
+        )
     except OSError as exc:
         print(
             f"warning: failed to save client ls cache to {path}: {exc}", file=sys.stderr
         )
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
 
 
 def load_client_ls_cached(files, mds_rank, cache_ttl, cache_file, cache_dir):
@@ -552,35 +594,24 @@ def save_inode_cache(path, cache):
         for k, v in cache.items()
         if isinstance(v, dict) and v.get("path") is not None
     }
-    dir_path = os.path.dirname(path) or "."
-    tmp_path = None
+    # Merge with the current on-disk content (newer entry wins) so concurrent runs don't clobber each other.
     try:
-        os.makedirs(dir_path, mode=0o700, exist_ok=True)
-        # Merge with the current on-disk content (newer entry wins) so concurrent runs don't clobber each other.
-        try:
-            with open(path) as f:
-                on_disk = json.load(f)
-        except (OSError, ValueError):
-            on_disk = {}
-        if isinstance(on_disk, dict):
-            for k, v in on_disk.items():
-                if (
-                    isinstance(v, dict)
-                    and v.get("path") is not None
-                    and (k not in entries or v.get("ts", 0) > entries[k].get("ts", 0))
-                ):
-                    entries[k] = v
-        # mkstemp avoids the symlink attack a predictable f'{path}.tmp' would invite in a shared /tmp.
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=f".{os.path.basename(path)}.", dir=dir_path
-        )
-        with os.fdopen(fd, "w") as f:
-            json.dump(entries, f)
-        os.replace(tmp_path, path)
+        with open(path) as f:
+            on_disk = json.load(f)
+    except (OSError, ValueError):
+        on_disk = {}
+    if isinstance(on_disk, dict):
+        for k, v in on_disk.items():
+            if (
+                isinstance(v, dict)
+                and v.get("path") is not None
+                and (k not in entries or v.get("ts", 0) > entries[k].get("ts", 0))
+            ):
+                entries[k] = v
+    try:
+        _write_json_atomic(path, entries)
     except OSError as exc:
         print(f"warning: failed to save inode cache to {path}: {exc}", file=sys.stderr)
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
 
 
 def inode_cache_key(cfg, inode_hex):
@@ -700,11 +731,6 @@ def fmt_flag(flag):
     return flag[:_W_FLAG]
 
 
-def fmt_id(num_str, resolved):
-    """Return resolved name if available, else the numeric string."""
-    return resolved if resolved is not None else num_str
-
-
 _rdns_cache = {}
 
 
@@ -761,16 +787,9 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     ip = ci.get("ip") or "?"
     hostname = _short_host(ip, ci.get("hostname") or "?")
 
-    uid_str = (
-        fmt_id(uid_num, ldap.resolve_uid(uid_num))
-        if ldap and uid_num != "?"
-        else uid_num
-    )
-    gid_str = (
-        fmt_id(gid_num, ldap.resolve_gid(gid_num))
-        if ldap and gid_num != "?"
-        else gid_num
-    )
+    # LDAP name if found, else the number.
+    uid_str = (ldap and uid_num != "?" and ldap.resolve_uid(uid_num)) or uid_num
+    gid_str = (ldap and gid_num != "?" and ldap.resolve_gid(gid_num)) or gid_num
 
     im = INODE_ARGS_RE.search(args)
     if im:
@@ -824,7 +843,7 @@ def main():
     ap.add_argument(
         "op_type",
         nargs="?",
-        choices=["dump_blocked_ops", "dump_historic_ops", "dump_ops_in_flight"],
+        choices=OP_TYPES,
         default=None,
         help="Which MDS op dump to query live; required unless --json-file is given",
     )
@@ -968,6 +987,14 @@ def main():
         "defaults to --ldap-base with ou=People replaced by ou=Group",
     )
     args = ap.parse_args()
+    # --client-ls takes 1+ files, so `--client-ls a.json dump_blocked_ops` swallows op_type.
+    if (
+        args.op_type is None
+        and args.client_ls
+        and len(args.client_ls) > 1
+        and args.client_ls[-1] in OP_TYPES
+    ):
+        args.op_type = args.client_ls.pop()
     if args.mds_dump_inode and args.no_resolve_inodes:
         ap.error("--mds-dump-inode has no effect with --no-resolve-inodes")
     if args.mds_dump_inode_interval < 0:
@@ -1064,7 +1091,7 @@ def main():
             if cfg.resolve and cfg.data_pool is None
             else None
         )
-        if ldap:
+        if ldap and _LDAP3_AVAILABLE:
             pool.submit(ldap._ensure_conn)
 
         # Grouped by rank in `ranks` order (ascending); a rank that failed

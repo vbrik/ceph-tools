@@ -396,6 +396,82 @@ class PrintOpPathTest(unittest.TestCase):
         self.assertIsNone(self.res.call_args.args[1])
 
 
+class DescRegexTest(unittest.TestCase):
+    def test_flags_between_timestamp_and_caller(self):
+        m = mop.DESC_RE.match(
+            "client_request(client.7:1 getattr pAsLsXsFs #0x10 "
+            "2026-12-02T19:16:15.048+0000 FWD=1 RETRY=2 ASYNC "
+            "caller_uid=55536, caller_gid=1000{})"
+        )
+        self.assertEqual(
+            (m["uid"], m["gid"], m["args"]), ("55536", "1000", "pAsLsXsFs #0x10")
+        )
+
+
+class MdsTellTimeoutTest(unittest.TestCase):
+    """A stuck MDS rank must not hang the run."""
+
+    def setUp(self):
+        timeout = subprocess.TimeoutExpired("ceph", mop.MDS_TELL_TIMEOUT)
+        mock.patch.object(mop.subprocess, "run", side_effect=timeout).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_ops_dump_timeout_is_a_failure(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIsNone(mop.query_mds_dump("dump_ops_in_flight", 1, fatal=False))
+        self.assertIn("no answer within", err.getvalue())
+
+    def test_client_ls_timeout_is_a_failure(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(mop.query_client_ls_live(1))
+
+
+class LdapsearchTest(unittest.TestCase):
+    def test_unreachable_server_not_retried_per_id(self):
+        down = subprocess.CompletedProcess([], 255, "", "Can't contact LDAP server")
+        with (
+            mock.patch.object(mop, "_LDAP3_AVAILABLE", False),
+            mock.patch.object(mop, "_LDAPSEARCH", "/usr/bin/ldapsearch"),
+            mock.patch.object(mop.subprocess, "run", return_value=down) as run,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            ldap = mop.LdapResolver("ldap://x", "ou=People", "ou=Group")
+            self.assertIsNone(ldap.resolve_uid("1"))
+            self.assertIsNone(ldap.resolve_gid("2"))
+        run.assert_called_once()
+
+
+class ClientLsCacheTest(unittest.TestCase):
+    """The cache is used only if it's for the same cluster (fsid)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.live = mock.patch.object(
+            mop,
+            "query_client_ls_live",
+            return_value={7: {"ip": "1.2.3.4", "hostname": "live"}},
+        ).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def load(self, fsid):
+        with mock.patch.object(mop, "get_fsid", return_value=fsid):
+            return mop.load_client_ls_cached(None, 0, 600, None, self.dir)
+
+    def test_same_cluster_hits_other_cluster_misses(self):
+        self.load("A")  # writes the cache, stamped A
+        self.live.return_value = {7: {"ip": "1.2.3.4", "hostname": "new"}}
+        clients, info = self.load("A")
+        self.assertEqual(clients[7]["hostname"], "live")  # from cache
+        self.assertIsNotNone(info)
+        self.assertEqual(self.live.call_count, 1)
+        clients, info = self.load("B")
+        self.assertEqual(clients[7]["hostname"], "new")  # other cluster: live query
+        self.assertIsNone(info)
+        self.assertEqual(self.live.call_count, 2)
+
+
 class NonUtf8OutputTest(unittest.TestCase):
     """Ceph emits non-UTF-8 file names as raw bytes; one such op mustn't crash the run."""
 
@@ -556,6 +632,30 @@ class JsonFileRankTest(unittest.TestCase):
             self.assertEqual(mop.main(), 0)
         self.assertIn("(stale)", out.getvalue())
         self.assertEqual(err.getvalue().count("(stale): path from an expired"), 1)
+
+    def test_op_type_after_client_ls_files(self):
+        argv = [
+            "x",
+            "--client-ls",
+            "a.json",
+            "b.json",
+            "dump_blocked_ops",
+            "--mds-rank",
+            "0",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(mop, "query_mds_dump", return_value={"ops": []}) as dump,
+            mock.patch.object(
+                mop, "load_client_ls_cached", return_value=({}, None)
+            ) as cls,
+            mock.patch.object(mop, "default_data_pool", return_value=DATA),
+            mock.patch.object(mop, "get_fsid", return_value=None),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            mop.main()
+        self.assertEqual(dump.call_args.args[:2], ("dump_blocked_ops", 0))
+        self.assertEqual(cls.call_args.args[0], ["a.json", "b.json"])
 
     def test_rank_unknown_without_mds_rank(self):
         rc, lines = self.main("--no-inode-cache")
