@@ -21,7 +21,8 @@ last move may take an OSD well below the level.
 
 Left alone, and counted on stderr: PGs that are not active, or are degraded,
 undersized, recovering or peering (re-run once they settle), and PGs whose
-existing upmap pairs chain (A->B, B->C).
+existing upmap pairs chain (A->B, B->C; see docs/terms.md in the
+ceph-tools repository).
 
 backfill_toofull holds back the whole PG, so a moved shard also waits on any
 other shard of its PG heading for an OSD projected at or over

@@ -47,7 +47,9 @@ command or a dependency).
 
 Commands for inspecting and steering PG backfills. Run it as
 `backfillctl <command>` (or `python3 -m backfillctl <command>`), and see
-`<command> --help` for details.
+`<command> --help` for details. [docs/terms.md](docs/terms.md) defines the
+terms they use: pins, companions, blockers, stale, folded and chained upmap
+pairs, projected utilization.
 
 **Inspect**
 

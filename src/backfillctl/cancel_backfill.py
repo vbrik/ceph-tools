@@ -16,7 +16,8 @@ Remove the entries of backfills you want to keep, or pass their PGs to
 pgremapper cannot apply chained pairs (A->B, B->C). Without --osds, the last
 pin of a chain is kept and the backfills before it keep running; with
 --osds, a PG whose requested pin would chain is left out. Both are listed on
-stderr, with 'ceph osd pg-upmap-items' commands that pin everything.
+stderr, with 'ceph osd pg-upmap-items' commands that pin everything. docs/terms.md
+in the ceph-tools repository explains chains.
 
 With --osds, the NOTE column marks pins of backfills into other OSDs. In
 the JSON, each entry has its NOTE as 'note', plus 'shard' and 'role'
