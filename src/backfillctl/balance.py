@@ -83,7 +83,7 @@ from backfillctl.shared import (
     HelpFormatter,
     SnapshotStore,
     add_load_state_arg,
-    add_pgremapper_mappings_arg,
+    add_output_format_args,
     check_osds_exist,
     host_osds,
     parse_osd,
@@ -149,7 +149,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
         "(see below).",
     )
     add_max_target_util_arg(parser)
-    add_pgremapper_mappings_arg(parser)
+    add_output_format_args(parser)
     add_load_state_arg(parser, after_command=True)
     return parser
 
@@ -262,7 +262,7 @@ def render(result: BalanceResult, args: argparse.Namespace) -> None:
     )
     if not r.sources:
         stderr_para(f"No {cls} OSD is at or above the level: nothing to move.")
-        print_moves(r.moves, r.osd_host, r.osd_df, args)
+        print_moves(r.moves, r.existing, r.osd_host, r.osd_df, args)
         return
     targets = (
         f"the {cls} OSDs on {', '.join(r.target_hosts)}"
@@ -275,7 +275,7 @@ def render(result: BalanceResult, args: argparse.Namespace) -> None:
         + ", ending up below the level and their source. "
         + blockers_clause(r.ratios.nearfull)
     )
-    print_moves(r.moves, r.osd_host, r.osd_df, args)
+    print_moves(r.moves, r.existing, r.osd_host, r.osd_df, args)
     print_outcome(r, "the sources")
     if n := r.unpinned_count:
         stderr_para(

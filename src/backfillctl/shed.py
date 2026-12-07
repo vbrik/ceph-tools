@@ -122,12 +122,14 @@ from backfillctl.shared import (
     fetch_upmap_items,
     fold_pairs,
     format_projection,
+    live_pairs,
     osd_cells,
     osd_columns,
     pgid_pool_id,
     pgid_sort_key,
     pin_replica,
     print_table,
+    print_upmap_commands,
     print_upmap_entries,
     real_osd_set,
     upmap_entry,
@@ -998,6 +1000,7 @@ class ShedResult(NamedTuple):
     ratios: FullRatios
     osd_df: dict[int, dict]
     osd_host: dict[int, str]
+    existing: dict[str, list[tuple[int, int]]]  # see shared.live_pairs
 
     @property
     def still_above(self) -> list[tuple[int, float]]:
@@ -1141,6 +1144,7 @@ def shed(
         ratios=cluster.ratios,
         osd_df=cluster.osd_df,
         osd_host=cluster.osd_host,
+        existing=live_pairs(cluster.upmap_items, cluster.pgs),
     )
 
 
@@ -1203,13 +1207,21 @@ def print_pgremapper_mappings(moves: list[Move]) -> None:
 
 def print_moves(
     moves: list[Move],
+    existing: dict[str, list[tuple[int, int]]],
     osd_host: dict[int, str],
     osd_df: dict[int, dict],
     args: argparse.Namespace,
 ) -> None:
-    """Print the moves on stdout, in the format args asks for."""
+    """Print the moves on stdout, in the format args asks for.
+
+    existing: the PGs' existing upmap pairs (shared.live_pairs).
+    """
     if args.pgremapper_mappings:
         print_pgremapper_mappings(moves)
+    elif args.upmap_commands:
+        print_upmap_commands(
+            ((m.pgid, m.up_osd, m.target_osd) for m in moves), existing
+        )
     elif moves:
         print_table(COLUMNS, [format_row(m, osd_host, osd_df) for m in moves])
 

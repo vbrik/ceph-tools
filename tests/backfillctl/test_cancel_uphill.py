@@ -369,6 +369,7 @@ class RenderTest(unittest.TestCase):
                 "exclude_filter": None,
                 "osd_df": {},
                 "osd_host": {},
+                "existing": {},
             }
             | fields
         )
@@ -387,7 +388,9 @@ class RenderTest(unittest.TestCase):
         c = shared.Cancellation("19.1", 2, 20, 9, 1_000, "s", 50.0)
         both = io.StringIO()
         with contextlib.redirect_stdout(both), contextlib.redirect_stderr(both):
-            cu.render(cu.UphillResult([c], [], {}, None, {}, {}), parse_args(cu, []))
+            cu.render(
+                cu.UphillResult([c], [], {}, None, {}, {}, {}), parse_args(cu, [])
+            )
         text = both.getvalue()
         self.assertLess(text.index("PGID"), text.index("can be pinned back"))
 

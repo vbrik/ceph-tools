@@ -30,8 +30,9 @@ makes a PG's pairs chain: pgremapper would break them.
 Table groups: ACTING is where the data is ('none' if unknown, e.g. its OSD
 is out), UP where the stalled backfill is headed, TARGET the proposed OSD.
 
-Apply the output with pgremapper, not 'ceph osd pg-upmap-items', which
-replaces a PG's whole upmap entry:
+Apply the output with pgremapper, not hand-written 'ceph osd
+pg-upmap-items', which replaces a PG's whole upmap entry (--upmap-commands
+prints commands that keep the existing pairs):
 
     backfillctl divert-toofull --pgremapper-mappings > m.json
     pgremapper import-mappings m.json
@@ -72,9 +73,10 @@ from backfillctl.shared import (
     PgidFilter,
     SnapshotStore,
     add_load_state_arg,
-    add_pgremapper_mappings_arg,
+    add_output_format_args,
     check_host_failure_domain,
     check_known_pools,
+    live_pairs,
     pgid_sort_key,
 )
 from backfillctl.shed import (
@@ -110,7 +112,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
         metavar="PGID",
         help="Consider only these PGs.",
     )
-    add_pgremapper_mappings_arg(parser)
+    add_output_format_args(parser)
     add_load_state_arg(parser, after_command=True)
     return parser
 
@@ -316,6 +318,7 @@ class DivertResult(NamedTuple):
     pgs_filter: PgidFilter | None  # None without --pgs
     osd_df: dict[int, dict]
     osd_host: dict[int, str]
+    existing: dict[str, list[tuple[int, int]]]  # see shared.live_pairs
 
 
 def plan(args: argparse.Namespace, store: SnapshotStore) -> DivertResult:
@@ -391,6 +394,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> DivertResult:
         pgs_filter=pgs_filter,
         osd_df=cluster.osd_df,
         osd_host=cluster.osd_host,
+        existing=live_pairs(cluster.upmap_items, cluster.pgs),
     )
 
 
@@ -400,7 +404,7 @@ def render(result: DivertResult, args: argparse.Namespace) -> None:
     if not r.toofull_pg_count:
         among = " among --pgs" if r.pgs_filter is not None else ""
         stderr_para(f"No backfill_toofull PGs{among}.")
-        print_moves([], r.osd_host, r.osd_df, args)
+        print_moves([], r.existing, r.osd_host, r.osd_df, args)
         return
     by_class = ", ".join(
         f"{cls}={sum(r.osd_df[o]['utilization'] <= r.max_target_util for o in osds)}"
@@ -425,7 +429,7 @@ def render(result: DivertResult, args: argparse.Namespace) -> None:
         + ". Candidate OSDs at or below --max-target-util now / in all, per "
         f"device class: {by_class or 'none'}."
     )
-    print_moves(r.moves, r.osd_host, r.osd_df, args)
+    print_moves(r.moves, r.existing, r.osd_host, r.osd_df, args)
     print_outcome(r)
     if r.moves:
         print_balancer_warning()

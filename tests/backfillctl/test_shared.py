@@ -1094,6 +1094,52 @@ class ParseOsdTest(unittest.TestCase):
                 shared.parse_osd(text)
 
 
+class UpmapCommandsTest(unittest.TestCase):
+    def commands(self, pairs, existing) -> list[str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            shared.print_upmap_commands(pairs, existing)
+        return out.getvalue().splitlines()
+
+    def test_live_pairs_drop_stale_pairs_and_pgs_without_upmaps(self):
+        upmap_items = {"1.0": [{"from": 5, "to": 6}, {"from": 7, "to": 8}]}
+        pgs = [{"pgid": "1.0", "up": [6, 7]}, {"pgid": "1.1", "up": [1]}]
+        # 7->8 is stale: 7 is still in 'up'.
+        self.assertEqual(shared.live_pairs(upmap_items, pgs), {"1.0": [(5, 6)]})
+
+    def test_each_pg_gets_its_whole_entry_with_new_pairs_folded_in(self):
+        existing = {"1.0": [(5, 6), (1, 2)], "1.2": [(3, 4)]}
+        pairs = [("1.0", 6, 9), ("1.1", 10, 11), ("1.0", 20, 21), ("1.2", 4, 3)]
+        self.assertEqual(
+            shared.upmap_entries(pairs, existing),
+            {
+                # 6->9 rewrites 5->6 to 5->9; 1->2 is kept.
+                "1.0": [(1, 2), (5, 9), (20, 21)],
+                "1.1": [(10, 11)],
+                # 4->3 folds 3->4 back to 3->3: no pair is left.
+                "1.2": [],
+            },
+        )
+
+    def test_one_command_per_pg_and_rm_for_an_emptied_entry(self):
+        self.assertEqual(
+            self.commands([("1.0", 6, 9), ("1.2", 4, 3)], {"1.2": [(3, 4)]}),
+            ["ceph osd pg-upmap-items 1.0 6 9", "ceph osd rm-pg-upmap-items 1.2"],
+        )
+
+    def test_nothing_to_apply_prints_nothing(self):
+        self.assertEqual(self.commands([], {"1.0": [(5, 6)]}), [])
+
+    def test_upmap_commands_and_pgremapper_mappings_exclude_each_other(self):
+        parser = argparse.ArgumentParser()
+        shared.add_output_format_args(parser)
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            parser.parse_args(["--upmap-commands", "--pgremapper-mappings"])
+
+
 class FormatPairsTest(unittest.TestCase):
     def test_one_format_for_every_list_of_pairs(self):
         self.assertEqual(

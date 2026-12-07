@@ -908,6 +908,7 @@ class RenderTest(unittest.TestCase):
                 "exclude_filter": None,
                 "osd_df": {682: {"utilization": 88.0, "kb": 1000}},
                 "osd_host": {},
+                "existing": {},
             }
             | fields
         )
@@ -926,6 +927,12 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(len(out.splitlines()), 2 + 1)  # two header lines + 1 pin
         self.assertIn("ceph osd pg-upmap-items 19.f 20 30 682 20", err)
         self.assertIn("  would chain:\n    19.f(0)\n", err)
+
+    def test_upmap_commands_fold_into_existing_pairs_and_skip_chains(self):
+        # CRUSH maps 19.2's shard 0 to osd.5; an existing pair sends it to 682.
+        out, err = self.render("--upmap-commands", existing={"19.2": [(5, 682)]})
+        self.assertEqual(out, "ceph osd pg-upmap-items 19.2 5 8\n")
+        self.assertIn("ceph osd pg-upmap-items 19.f 20 30 682 20", err)
 
     def test_no_warning_without_chains(self):
         _, err = self.render(chained={}, skipped=[])

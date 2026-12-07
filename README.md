@@ -76,7 +76,10 @@ Commands for inspecting and steering PG backfills. Run it as
 The Remap and Cancel commands change nothing; they print upmap proposals.
 Apply them with [pgremapper](https://github.com/digitalocean/pgremapper)'s
 `import-mappings` (see `--pgremapper-mappings`), which, unlike
-`ceph osd pg-upmap-items`, keeps a PG's existing upmap pairs. Besides
+`ceph osd pg-upmap-items`, keeps a PG's existing upmap pairs. Or print
+`ceph osd pg-upmap-items` commands with `--upmap-commands`: each sets a PG's
+whole entry, its existing pairs as captured included, so run them before
+the PGs' upmaps change. Besides
 `pgid` and `mapping`, each JSON entry carries the table's `shard`, `role`
 and `note`; pgremapper ignores them, but they let you edit the proposal
 with `jq` first (e.g. keep a PG's `blocker` pins while dropping the rest;

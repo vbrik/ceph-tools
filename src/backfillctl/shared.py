@@ -42,6 +42,7 @@ from backfillctl.messages import (
     osd_list,
     print_query_failed,
     stderr_para,
+    upmap_items_command,
 )
 
 # Sentinel used by CRUSH/Ceph for "no OSD in this slot" (crush/crush.h).
@@ -830,12 +831,22 @@ def resolve_load_state(
     args.load_state = sub
 
 
-def add_pgremapper_mappings_arg(parser: argparse.ArgumentParser):
-    """Add --pgremapper-mappings."""
-    parser.add_argument(
+def add_output_format_args(parser: argparse.ArgumentParser):
+    """Add --pgremapper-mappings and --upmap-commands, the table's alternatives."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
         "--pgremapper-mappings",
         action="store_true",
         help="Print JSON for 'pgremapper import-mappings' instead of the table.",
+    )
+    group.add_argument(
+        "--upmap-commands",
+        action="store_true",
+        help="Print 'ceph osd pg-upmap-items' commands instead of the table, "
+        "one per PG, each setting the PG's whole upmap entry: its existing "
+        "pairs with the proposed ones folded in, as pgremapper would. Run "
+        "them before the PGs' upmaps change: they overwrite whatever is "
+        "there.",
     )
 
 
@@ -1438,6 +1449,56 @@ def fold_pins(
 ) -> tuple[list[Pair], list[Pair]]:
     """fold_pairs for pins: each pin's pair is up_osd->acting_osd."""
     return fold_pairs(existing, [(c.up_osd, c.acting_osd) for c in pins])
+
+
+def live_pairs(
+    upmap_items: dict[str, list[dict]], pg_stats: Iterable[dict]
+) -> dict[str, list[Pair]]:
+    """Return {pgid: existing upmap pairs} for pg_stats' PGs, stale pairs left out.
+
+    A pair whose 'from' is still in 'up' is stale: Ceph skips it, and
+    pgremapper removes it before adding pairs.
+    """
+    return {
+        pg["pgid"]: [
+            (m["from"], m["to"])
+            for m in upmap_items[pg["pgid"]]
+            if m["from"] not in pg["up"]
+        ]
+        for pg in pg_stats
+        if pg["pgid"] in upmap_items
+    }
+
+
+def upmap_entries(
+    pairs: Iterable[tuple[str, int, int]], existing: dict[str, list[Pair]]
+) -> dict[str, list[Pair]]:
+    """Return {pgid: whole upmap entry} with (pgid, from, to) pairs applied.
+
+    Each entry is the PG's existing pairs (live_pairs) with the new ones
+    folded in (fold_pairs); a pair folded back to A->A is dropped, as
+    pgremapper does. The pairs must not chain (avoid_chains).
+    """
+    by_pg: dict[str, list[Pair]] = {}
+    for pgid, from_osd, to_osd in pairs:
+        by_pg.setdefault(pgid, []).append((from_osd, to_osd))
+    entries = {}
+    for pgid, new in by_pg.items():
+        rest, effective = fold_pairs(existing.get(pgid, []), new)
+        entries[pgid] = [p for p in rest + effective if p[0] != p[1]]
+    return entries
+
+
+def print_upmap_commands(
+    pairs: Iterable[tuple[str, int, int]], existing: dict[str, list[Pair]]
+) -> None:
+    """Print a 'ceph osd' command per PG that sets its whole upmap_entries() entry.
+
+    'ceph osd pg-upmap-items' replaces a PG's whole entry, hence not just
+    the new pairs; a PG left with none gets 'rm-pg-upmap-items'.
+    """
+    for pgid, entry in upmap_entries(pairs, existing).items():
+        print(upmap_items_command(pgid, entry))
 
 
 def chain_link(pairs: list[Pair]) -> tuple[Pair, Pair] | None:

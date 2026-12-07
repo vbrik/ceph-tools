@@ -64,7 +64,7 @@ from backfillctl.shared import (
     HelpFormatter,
     SnapshotStore,
     add_load_state_arg,
-    add_pgremapper_mappings_arg,
+    add_output_format_args,
     check_osds_exist,
     host_osds,
     parse_osd,
@@ -106,7 +106,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
     )
     add_until_util_arg(parser)
     add_max_target_util_arg(parser)
-    add_pgremapper_mappings_arg(parser)
+    add_output_format_args(parser)
     add_load_state_arg(parser, after_command=True)
     return parser
 
@@ -144,7 +144,7 @@ def render(r: ShedResult, args: argparse.Namespace) -> None:
             + (f"; {leaving} already moving off." if leaving else ".")
             + left_alone
         )
-        print_moves(r.moves, r.osd_host, r.osd_df, args)
+        print_moves(r.moves, r.existing, r.osd_host, r.osd_df, args)
         return
     to_level = (
         "" if r.level is None else f" to below --until-util {level_text(r.level)}"
@@ -158,7 +158,7 @@ def render(r: ShedResult, args: argparse.Namespace) -> None:
         + blockers_clause(r.ratios.nearfull)
         + left_alone
     )
-    print_moves(r.moves, r.osd_host, r.osd_df, args)
+    print_moves(r.moves, r.existing, r.osd_host, r.osd_df, args)
     print_outcome(r, "the drained OSDs")
     if r.level is not None and (unsized := unsized_sources(r)):
         stderr_para(

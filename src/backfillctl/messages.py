@@ -221,9 +221,15 @@ def warn_chains(chained: dict[str, list[tuple[int, int]]]) -> None:
         "changes the PG."
     )
     for pgid, pairs in chained.items():
-        flat_pairs = " ".join(f"{f} {t}" for f, t in pairs)
         # Not wrapped: for copy-pasting.
-        print(f"  ceph osd pg-upmap-items {pgid} {flat_pairs}", file=sys.stderr)
+        print(f"  {upmap_items_command(pgid, pairs)}", file=sys.stderr)
+
+
+def upmap_items_command(pgid: str, pairs: list[tuple[int, int]]) -> str:
+    """Return the command that sets the PG's whole upmap entry to pairs."""
+    if not pairs:
+        return f"ceph osd rm-pg-upmap-items {pgid}"
+    return f"ceph osd pg-upmap-items {pgid} " + " ".join(f"{f} {t}" for f, t in pairs)
 
 
 # For any command that proposes upmaps.

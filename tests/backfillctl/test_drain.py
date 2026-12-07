@@ -283,6 +283,18 @@ class RenderTest(unittest.TestCase):
         )
 
 
+class UpmapCommandsTest(unittest.TestCase):
+    def test_commands_keep_the_pgs_existing_pairs(self):
+        c = Cluster()
+        c.util[31] = 10.0
+        c.util[41] = 20.0
+        # CRUSH chose 31 for shard 2; an existing upmap sends it to 20.
+        c.upmaps.append({"pgid": "1.0", "mappings": [{"from": 31, "to": 20}]})
+        c.pg("1.0", [0, 10, 20])
+        out, _ = c.rendered(0, "--upmap-commands")
+        self.assertEqual(out, "ceph osd pg-upmap-items 1.0 31 20 0 41\n")
+
+
 class FixtureInvariants:
     """Drain part of the capture in FIXTURE_DIR and check every proposal is sane.
 

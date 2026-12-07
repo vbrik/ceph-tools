@@ -41,7 +41,7 @@ from backfillctl.shared import (
     SnapshotStore,
     add_exclude_pgs_arg,
     add_load_state_arg,
-    add_pgremapper_mappings_arg,
+    add_output_format_args,
     avoid_chains,
     check_host_failure_domain,
     check_known_pools,
@@ -56,6 +56,7 @@ from backfillctl.shared import (
     fetch_remapped_pg_stats,
     fetch_upmap_items,
     format_row,
+    live_pairs,
     order_moves,
     percentage_points,
     pg_progress_pct,
@@ -64,6 +65,7 @@ from backfillctl.shared import (
     pin_replica,
     print_pgremapper_mappings,
     print_table,
+    print_upmap_commands,
     real_osd_set,
     shard_size_bytes,
     skipped_sort_key,
@@ -103,7 +105,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
         "many percentage points more utilized (default: %(default)g).",
     )
     add_exclude_pgs_arg(parser)
-    add_pgremapper_mappings_arg(parser)
+    add_output_format_args(parser)
     add_load_state_arg(parser, after_command=True)
     return parser
 
@@ -286,6 +288,7 @@ class UphillResult(NamedTuple):
     exclude_filter: PgidFilter | None  # None without --exclude-pgs
     osd_df: dict[int, dict]
     osd_host: dict[int, str]
+    existing: dict[str, list[Pair]]  # see shared.live_pairs
 
 
 def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
@@ -319,12 +322,14 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
         args.min_delta,
     )
     # A PG's uphill shards go together (plan_cancellations), so no partial.
+    upmap_items = fetch_upmap_items(store)
     resolved = avoid_chains(
-        cancellations, fetch_upmap_items(store), pg_stats, osd_host, partial=False
+        cancellations, upmap_items, pg_stats, osd_host, partial=False
     )
     cancellations = resolved.cancellations
     skipped = sorted(skipped + resolved.skipped, key=skipped_sort_key)
-    if not args.pgremapper_mappings:  # JSON has no PROGRESS: skip the queries
+    # JSON and commands have no PROGRESS: skip the queries.
+    if not (args.pgremapper_mappings or args.upmap_commands):
         cancellations = with_exact_progress(store, cancellations, pg_stats, pools)
     return UphillResult(
         cancellations=cancellations,
@@ -333,6 +338,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
         exclude_filter=exclude_filter,
         osd_df=osd_df,
         osd_host=osd_host,
+        existing=live_pairs(upmap_items, pg_stats),
     )
 
 
@@ -347,13 +353,18 @@ def render(result: UphillResult, args: argparse.Namespace) -> None:
 
     if args.pgremapper_mappings:
         print_pgremapper_mappings(cancellations)
+    elif args.upmap_commands:
+        print_upmap_commands(
+            ((c.pgid, c.up_osd, c.acting_osd) for c in cancellations),
+            result.existing,
+        )
     elif cancellations:
         print_table(
             COLUMNS,
             [format_row(c, result.osd_df, result.osd_host) for c in cancellations],
         )
     print_summary(cancellations, result.skipped)
-    if not args.pgremapper_mappings:  # JSON has no PROGRESS
+    if not (args.pgremapper_mappings or args.upmap_commands):  # no PROGRESS
         print_progress_note((c.progress_pct, c.progress_exact) for c in cancellations)
     print_pin_footer(result.chained)
 
