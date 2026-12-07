@@ -92,7 +92,7 @@ class FormatTest(unittest.TestCase):
 
     def test_row_progress(self):
         def progress(p):
-            return op.format_row(Row(0, 1, 2), PG, p, {}, {}, [])[7]
+            return op.format_row(Row(0, 1, 2), PG, p, {}, {}, [], {})[8]
 
         self.assertEqual("-", progress(None))  # not remapped (see plan())
         self.assertEqual("-", progress(shared.Progress(None, True)))
@@ -102,14 +102,25 @@ class FormatTest(unittest.TestCase):
         self.assertEqual("99%", progress(shared.Progress(99.7, True)))
 
     def test_row_marks_each_side_s_own_primary(self):
-        row = op.format_row(Row(0, 712, 59), PG, None, {}, {}, [])
+        row = op.format_row(Row(0, 712, 59), PG, None, {}, {}, [], {})
         self.assertEqual(("712*", "59*"), (row[1], row[4]))
-        row = op.format_row(Row(0, 59, 712), PG, None, {}, {}, [])
+        row = op.format_row(Row(0, 59, 712), PG, None, {}, {}, [], {})
         self.assertEqual(("59", "712"), (row[1], row[4]))
 
     def test_row_empty_slot(self):
-        row = op.format_row(Row(3, None, 9), PG, None, {}, {}, [])
+        row = op.format_row(Row(3, None, 9), PG, None, {}, {}, [], {})
         self.assertEqual(["none", "-", "-"], row[1:4])
+        # ...and an empty UP slot has no PROJ either.
+        row = op.format_row(Row(3, 9, None), PG, None, {}, {}, [], {9: 50.0})
+        self.assertEqual(["none", "-", "-", "-"], row[4:8])
+
+    def test_row_projection_of_the_up_osd(self):
+        projected = {712: 90.04, 59: 87.25}
+        row = op.format_row(Row(0, 712, 59), PG, None, {}, {}, [], projected)
+        self.assertEqual("87.2%", row[6])
+        # An OSD without a projection (no capacity in 'ceph osd df') reads '-'.
+        row = op.format_row(Row(0, 712, 8), PG, None, {}, {}, [], projected)
+        self.assertEqual("-", row[6])
 
 
 PG = {"up_primary": 59, "acting_primary": 712}
@@ -130,10 +141,17 @@ class TableTest(unittest.TestCase):
         }
         host = {712: "h4", 226: "h9", 59: "h12"}
         pairs = [{"from": 226, "to": 59}]
+        proj = {712: 88.1, 59: 89.6}
         rows = [
-            op.format_row(Row(0, 712, 712), PG, None, util, host, pairs),
+            op.format_row(Row(0, 712, 712), PG, None, util, host, pairs, proj),
             op.format_row(
-                Row(3, 226, 59), PG, shared.Progress(41.0, True), util, host, pairs
+                Row(3, 226, 59),
+                PG,
+                shared.Progress(41.0, True),
+                util,
+                host,
+                pairs,
+                proj,
             ),
         ]
         lines = self.render(rows)
@@ -142,15 +160,15 @@ class TableTest(unittest.TestCase):
         self.assertIn("-- ACTING --", group)
         self.assertIn("-- UP --", group)
         self.assertEqual(
-            "SHARD    OSD   UTIL   HOST    OSD  UTIL   HOST    PROGRESS  UPMAPS",
+            "SHARD    OSD   UTIL   HOST    OSD  UTIL   PROJ   HOST    PROGRESS  UPMAPS",
             header,
         )
         self.assertEqual(
-            "0        712*  88.1%  h4      712  88.1%  h4      -         -",
+            "0        712*  88.1%  h4      712  88.1%  88.1%  h4      -         -",
             first,
         )
         self.assertEqual(
-            "3        226   92.5%  h9      59*  85.0%  h12     41%       226->59",
+            "3        226   92.5%  h9      59*  85.0%  89.6%  h12     41%       226->59",
             second,
         )
         # The group name sits over the first column of its group.
@@ -171,7 +189,7 @@ class RenderFootnoteTest(unittest.TestCase):
         view = op.PgView("1.0", pg, rows, [None, None], [])
         both = io.StringIO()
         with contextlib.redirect_stdout(both), contextlib.redirect_stderr(both):
-            op.render(op.ShowResult([view], {}, {}))
+            op.render(op.ShowResult([view], {}, {}, {}))
         return " ".join(both.getvalue().split())
 
     def test_primary_note_when_a_primary_is_shown(self):
@@ -230,7 +248,11 @@ class MainTest(unittest.TestCase):
                 "up_primary": 1,
                 "acting": [1, 2],
                 "acting_primary": 1,
-                "stat_sum": {"num_objects": 100, "num_objects_misplaced": 50},
+                "stat_sum": {
+                    "num_objects": 100,
+                    "num_objects_misplaced": 50,
+                    "num_bytes": 100 * 1024,  # 10% of an OSD below
+                },
             }
         ]
     }
@@ -247,11 +269,12 @@ class MainTest(unittest.TestCase):
                 {"id": 4, "type": "osd"},
             ]
         },
+        # 1000 KiB each; kb_used matches utilization.
         "osd_df": {
             "nodes": [
-                {"id": 1, "utilization": 50.0},
-                {"id": 2, "utilization": 91.0},
-                {"id": 4, "utilization": 20.0},
+                {"id": 1, "utilization": 50.0, "kb": 1000, "kb_used": 500},
+                {"id": 2, "utilization": 91.0, "kb": 1000, "kb_used": 910},
+                {"id": 4, "utilization": 20.0, "kb": 1000, "kb_used": 200},
             ]
         },
         "osd_dump": {
@@ -271,7 +294,7 @@ class MainTest(unittest.TestCase):
         "up_primary": 2,
         "acting": [2, 4],
         "acting_primary": 2,
-        "stat_sum": {"num_objects": 10, "num_objects_misplaced": 0},
+        "stat_sum": {"num_objects": 10, "num_objects_misplaced": 0, "num_bytes": 0},
     }
 
     def write_snapshots(self, tmp, snaps=None):
@@ -306,6 +329,9 @@ class MainTest(unittest.TestCase):
         self.assertEqual([None, shared.Progress(50.0, False)], view.progress)
         self.assertEqual([{"from": 2, "to": 4}], view.upmap_pairs)
         self.assertEqual("ceph1-2", result.osd_host[4])
+        # osd.4 gains the whole 10% (no backfill_positions.json); osd.1
+        # keeps its 50%. osd.2 is not in up, so is not projected.
+        self.assertEqual({1: 50.0, 4: 30.0}, result.projected)
 
     def test_saved_state_renders_one_line_per_row(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -347,12 +373,17 @@ class MainTest(unittest.TestCase):
             mock.patch.object(
                 shared.SnapshotStore, "json", lambda store, key: self.SNAPSHOTS[key]
             ),
-            mock.patch.object(shared, "query_backfill_positions") as query,
+            mock.patch.object(
+                shared, "query_backfill_positions", return_value={}
+            ) as query,
         ):
             args = parse_args(op, ["5.3"])
-            (view,) = op.plan(args, shared.SnapshotStore(op.SNAPSHOT_COMMANDS)).pgs
-        query.assert_not_called()
+            result = op.plan(args, shared.SnapshotStore(op.SNAPSHOT_COMMANDS))
+        (view,) = result.pgs
+        self.assertEqual([], list(query.call_args.args[0]))
         self.assertEqual([None, shared.Progress(50.0, True)], view.progress)
+        # The same position halves what osd.4's projection still adds.
+        self.assertEqual({1: 50.0, 4: 25.0}, result.projected)
 
     def test_load_state_reports_a_pgid_missing_from_the_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -454,7 +485,6 @@ class MainTest(unittest.TestCase):
         self.assertIn("PG 5.4  state: active+clean", out)
         pg_queries = [k for k in requested if k.startswith("pg_query_")]
         self.assertEqual(["pg_query_5.3", "pg_query_5.4"], pg_queries)
-        self.assertNotIn("pg_dump_pgs", requested)
 
     def test_live_command_per_pgid(self):
         args = parse_args(op, ["5.3", "5.4"])

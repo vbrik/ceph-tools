@@ -7,6 +7,9 @@ EC shards are paired by position. Replicated OSDs in both sets share a row;
 the rest are paired in id order. '*' marks each set's primary; 'none' an
 empty slot.
 
+PROJ is the UP OSD's utilization once every backfill in motion is done, as
+in show-backfill; it needs every PG in motion ('ceph pg dump pgs') and a
+'ceph pg query' of each PG arriving on the UP OSDs.
 PROGRESS is a remapped shard's backfill progress, as in show-backfill.
 UPMAPS lists the PG's pg_upmap_items pairs that involve the row's OSDs.
 """
@@ -17,18 +20,22 @@ from itertools import zip_longest
 from typing import NamedTuple
 
 from backfillctl.messages import (
+    PROJECTION_QUERY_EFFECT,
     print_progress_note,
     stderr_para,
 )
+from backfillctl.placement import arriving_pgids, project_usage
 from backfillctl.shared import (
     NOT_APPLICABLE,
     HelpFormatter,
     Progress,
     SnapshotStore,
     add_load_state_arg,
+    check_known_pools,
     copy_progress,
     extract_backfill_positions,
     fetch_backfill_positions,
+    fetch_ec_profiles,
     fetch_osd_df,
     fetch_osd_hosts,
     fetch_pg_stats,
@@ -36,6 +43,7 @@ from backfillctl.shared import (
     fetch_upmap_items,
     format_pairs,
     format_progress,
+    format_projection,
     is_erasure,
     osd_cells,
     osd_columns,
@@ -47,7 +55,7 @@ from backfillctl.shared import (
     target_peer,
 )
 
-# run() adds a 'pg query' per PG; --load-state reads pg_dump_pgs instead.
+# run() adds a 'pg query' per PG, which --load-state reads from pg_dump_pgs.
 SNAPSHOT_COMMANDS: dict[str, list[str]] = {
     "osd_tree": ["ceph", "osd", "tree", "--format", "json"],
     "osd_df": ["ceph", "osd", "df", "--format", "json"],
@@ -61,7 +69,10 @@ SNAPSHOT_COMMANDS: dict[str, list[str]] = {
 COLUMNS = [
     ("", "SHARD"),
     *osd_columns("ACTING"),
-    *osd_columns("UP"),
+    ("UP", "OSD"),
+    ("UP", "UTIL"),
+    ("UP", "PROJ"),
+    ("UP", "HOST"),
     ("", "PROGRESS"),
     ("", "UPMAPS"),
 ]
@@ -188,6 +199,35 @@ class ShowResult(NamedTuple):
     pgs: list[PgView]  # in the order given, deduplicated
     osd_df: dict[int, dict]
     osd_host: dict[int, str]
+    projected: dict[int, float]  # UP OSDs' PROJ; an OSD without a capacity has none
+
+
+def project_up_osds(
+    store: SnapshotStore,
+    pools: dict[int, dict],
+    osd_df: dict[int, dict],
+    pgs: dict[str, dict],
+    up_osds: set[int],
+) -> dict[int, float]:
+    """Return {osd: final utilization} for up_osds (placement.project_usage).
+
+    Every PG in motion counts. pgs' own backfill positions (fetch_pg_info)
+    are reused; only the other PGs arriving on up_osds are queried.
+    """
+    in_motion = [
+        pg for pg in fetch_pg_stats(store, "pg_dump_pgs") if pg["up"] != pg["acting"]
+    ]
+    check_known_pools((pg["pgid"] for pg in in_motion), pools, "PGs in motion")
+    positions = {pgid: pg["backfill_positions"] for pgid, pg in pgs.items()}
+    positions |= fetch_backfill_positions(
+        store,
+        arriving_pgids(in_motion, pools, up_osds) - positions.keys(),
+        PROJECTION_QUERY_EFFECT,
+    )
+    final = project_usage(
+        osd_df, in_motion, pools, fetch_ec_profiles(store), positions
+    )[1]
+    return {o: final.utilization(o) for o in up_osds if final.knows(o)}
 
 
 def plan(args: argparse.Namespace, store: SnapshotStore) -> ShowResult:
@@ -216,7 +256,9 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> ShowResult:
             for row in rows
         ]
         views.append(PgView(pgid, pg, rows, progress, upmap_items.get(pgid, [])))
-    return ShowResult(views, osd_df, osd_host)
+    up_osds = {r.up for view in views for r in view.rows if r.up is not None}
+    projected = project_up_osds(store, pools, osd_df, pgs, up_osds)
+    return ShowResult(views, osd_df, osd_host, projected)
 
 
 # ---------------------------------------------------------------------------
@@ -238,12 +280,16 @@ def format_row(
     osd_df: dict[int, dict],
     osd_host: dict[int, str],
     pairs: list[dict],
+    projected: dict[int, float],
 ) -> list[str]:
     """Return one table row's cells; progress is None for a row not remapped."""
+    up = osd_cells(osd_df, osd_host, row.up, pg["up_primary"])
     return [
         str(row.shard),
         *osd_cells(osd_df, osd_host, row.acting, pg["acting_primary"]),
-        *osd_cells(osd_df, osd_host, row.up, pg["up_primary"]),
+        *up[:2],
+        format_projection(projected.get(row.up)),
+        up[2],
         format_progress(*progress) if progress else format_progress(None),
         format_upmaps(pairs, row),
     ]
@@ -278,7 +324,13 @@ def render(result: ShowResult) -> None:
             COLUMNS,
             [
                 format_row(
-                    r, view.pg, p, result.osd_df, result.osd_host, view.upmap_pairs
+                    r,
+                    view.pg,
+                    p,
+                    result.osd_df,
+                    result.osd_host,
+                    view.upmap_pairs,
+                    result.projected,
                 )
                 for r, p in zip(view.rows, view.progress, strict=True)
             ],
