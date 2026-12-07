@@ -700,7 +700,7 @@ class Planner:
                 ArrivingShard(pgid, "-", blocker.up_osd, blocker.acting_osd, [], size)
             ]
         if why is not None:
-            return [], why
+            return [], why.text
 
         pinned_back: Counter[int] = Counter()  # bytes kept on each source
         for pin in pins:

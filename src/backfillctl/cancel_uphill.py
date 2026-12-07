@@ -220,8 +220,8 @@ def plan_cancellations(
 
         if is_ec:
             pins = {shard: acting_osd for shard, acting_osd, _ in candidates}
-            closed, why = close_pins(up, acting, pins, osd_host)
-            moves = []
+            closed, refusal = close_pins(up, acting, pins, osd_host)
+            moves, why = [], refusal and refusal.reason
             if why is None:
                 moves, why = order_moves([(s, up[s], a) for s, a in closed.items()])
             if why is not None:
@@ -243,9 +243,9 @@ def plan_cancellations(
         else:
             # find_uphill_shards yields at most one replicated candidate.
             ((shard, source, destination),) = candidates
-            why = pin_replica(up, destination, source, osd_host)
-            if why is not None:
-                skipped.append(Skipped(pgid, shard, why))
+            refusal = pin_replica(up, destination, source, osd_host)
+            if refusal is not None:
+                skipped.append(Skipped(pgid, shard, refusal.reason))
                 continue
             cancellations.append(
                 Cancellation(

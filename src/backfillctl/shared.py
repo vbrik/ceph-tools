@@ -1304,9 +1304,16 @@ def same_place(a: int, b: int, osd_host: dict[int, str]) -> bool:
     return a == b or (host is not None and host == osd_host.get(b))
 
 
+class PinRefusal(NamedTuple):
+    """Why a pin cannot be made: in general, and for this PG."""
+
+    reason: str  # the same for every PG, to group them under
+    text: str  # with this PG's OSDs and shards
+
+
 def close_pins(
     up: list, acting: list, pins: dict[int, int], osd_host: dict[int, str]
-) -> tuple[dict[int, int], str | None]:
+) -> tuple[dict[int, int], PinRefusal | None]:
     """Extend pins ({shard: acting_osd}) until the resulting up set is valid.
 
     Ceph silently drops an upmap that puts two shards of a PG on one host or
@@ -1318,7 +1325,7 @@ def close_pins(
     fine: Ceph checks the up set, and acting switches to up only once all of
     the PG's backfills finish.
 
-    Returns (pins, None), given pins first, or ({}, reason) if a clashing
+    Returns (pins, None), given pins first, or ({}, refusal) if a clashing
     shard cannot be pinned (not moving, or no acting OSD).
     """
     pins = dict(pins)
@@ -1334,9 +1341,11 @@ def close_pins(
                 companion = slot(acting, j)
                 if companion is None or companion == up[j]:
                     why = "has no acting OSD" if companion is None else "is not moving"
-                    return {}, (
+                    return {}, PinRefusal(
+                        f"an acting OSD shares a host with another shard, which "
+                        f"{why} so cannot be pinned too",
                         f"acting osd.{new_up[i]} shares a host with shard {j} "
-                        f"(osd.{other}), which {why} so cannot be pinned too"
+                        f"(osd.{other}), which {why} so cannot be pinned too",
                     )
                 added[j] = companion
         if not added:
@@ -1346,7 +1355,7 @@ def close_pins(
 
 def pin_replica(
     up: list, osd: int, acting_osd: int, osd_host: dict[int, str]
-) -> str | None:
+) -> PinRefusal | None:
     """Return why replacing osd with acting_osd in up is invalid, or None.
 
     Only for a PG with a single replica moving (the caller's check), so a
@@ -1358,9 +1367,10 @@ def pin_replica(
             and is_real_osd(other)
             and same_place(acting_osd, other, osd_host)
         ):
-            return (
+            return PinRefusal(
+                "the acting OSD shares a host with a replica that is not moving",
                 f"acting osd.{acting_osd} shares a host with replica "
-                f"osd.{other}, which is not moving"
+                f"osd.{other}, which is not moving",
             )
     return None
 
@@ -1381,8 +1391,7 @@ def order_moves(
             if not any(other[1] == move[2] for other in remaining if other is not move):
                 break
         else:
-            ring = format_pairs((f, t) for _, f, t in remaining)
-            return [], f"the pins form a cycle ({ring}), which upmaps cannot express"
+            return [], "the pins form a cycle, which upmaps cannot express"
         ordered.append(move)
         remaining.remove(move)
     return ordered, None
@@ -1462,15 +1471,8 @@ def format_pairs(pairs: Iterable[Pair]) -> str:
     return ", ".join(f"{f}->{t}" for f, t in pairs)
 
 
-def format_link(first: Pair, second: Pair) -> str:
-    """Format two chained pairs (format_pairs)."""
-    return format_pairs([first, second])
-
-
-def host_clash(
-    up: list, pins: list[Cancellation], osd_host: dict[int, str]
-) -> str | None:
-    """Return why applying pins to up puts two shards on one host, or None."""
+def host_clash(up: list, pins: list[Cancellation], osd_host: dict[int, str]) -> bool:
+    """True if applying pins to up puts two shards on one host."""
     new_up, pinned = list(up), {}
     for c in pins:
         i = c.shard if isinstance(c.shard, int) else new_up.index(c.up_osd)
@@ -1479,8 +1481,8 @@ def host_clash(
     for i, osd in pinned.items():
         for j, other in enumerate(new_up):
             if j != i and is_real_osd(other) and same_place(osd, other, osd_host):
-                return f"acting osd.{osd} would share a host with osd.{other}"
-    return None
+                return True
+    return False
 
 
 def avoid_chains(
@@ -1517,10 +1519,10 @@ def avoid_chains(
     for pgid, cs in by_pg.items():
         existing = [(m["from"], m["to"]) for m in upmap_items.get(pgid, [])]
         pins, dropped, why = cs, [], None
-        if link := chain_link(existing):
+        if chain_link(existing):
             why = (
-                f"its existing upmap pairs chain ({format_link(*link)}), "
-                "which pgremapper would break"
+                "its existing upmap pairs chain (A->B, B->C), which pgremapper "
+                "would break"
             )
         else:
             # A pair whose 'from' is still in 'up' is stale: Ceph skips it,
@@ -1529,18 +1531,20 @@ def avoid_chains(
         # One pass drops every head; the loop only guards against folds
         # changing as pins go.
         while why is None and (heads := chain_heads(existing, pins)):
-            for pin, successor in heads:
+            for pin, _ in heads:
                 reason = (
-                    f"{format_link((pin.up_osd, pin.acting_osd), successor)} "
-                    "would chain, which pgremapper cannot apply"
+                    "the pin would chain (A->B, B->C), which pgremapper cannot apply"
                 )
                 if pin.companion_of is None and not partial:
                     why = reason
                     break
                 dropped.append((pin, reason))
             pins = [c for c in pins if c not in {pin for pin, _ in heads}]
-        if why is None and dropped and (clash := host_clash(ups[pgid], pins, osd_host)):
-            why = f"leaving a chained pin out: {clash}"
+        if why is None and dropped and host_clash(ups[pgid], pins, osd_host):
+            why = (
+                "leaving a chained pin out, an acting OSD would share a host "
+                "with another shard"
+            )
         if not dropped and why is None:
             kept.extend(cs)
             continue

@@ -257,7 +257,8 @@ def print_pin_summary(
     share: str = "",
     unjudged: bool = False,
 ) -> None:
-    """Sum up a cancel command's pins on stderr, and list what cannot be pinned.
+    """Sum up a cancel command's pins on stderr, and list what cannot be pinned,
+    grouped by reason (skipped_by_reason).
 
     intro names the requested shards ('12 uphill shard(s) in 9 PG(s)'); share
     follows their size (', 3.1% of its capacity'). With unjudged, skipped
@@ -277,7 +278,31 @@ def print_pin_summary(
             else ""
         )
     )
-    stderr_items(f"cannot pin {s.pgid} shard {s.shard}: {s.reason}" for s in skipped)
+    sys.stdout.flush()
+    for reason, pgs in skipped_by_reason(skipped).items():
+        print(wrap_text(f"{reason}:", indent="  "), file=sys.stderr)
+        print(wrap_text(", ".join(pgs), indent="    "), file=sys.stderr)
+
+
+def skipped_by_reason(skipped: "Iterable[Skipped]") -> dict[str, list[str]]:
+    """Group skipped shards by reason, in order of first appearance.
+
+    Returns {reason: PG entries}, e.g. ['24.d7(1,4)', '7.2']: a PG's shards
+    are merged into one entry, unbroken when wrapped; a replicated PG's ('-')
+    are left out.
+    """
+    groups: dict[str, dict[str, list[str]]] = {}
+    for s in skipped:
+        shards = groups.setdefault(s.reason, {}).setdefault(s.pgid, [])
+        if s.shard != "-":
+            shards.append(str(s.shard))
+    return {
+        reason: [
+            f"{pgid}({','.join(shards)})" if shards else pgid
+            for pgid, shards in pgs.items()
+        ]
+        for reason, pgs in groups.items()
+    }
 
 
 def print_pin_footer(

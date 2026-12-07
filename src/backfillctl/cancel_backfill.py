@@ -310,8 +310,8 @@ def cancel_whole_pg(
                 pins[i] = current
         if not pins:
             return [], skipped
-        closed, why = close_pins(up, acting, pins, osd_host)
-        moves = []
+        closed, refusal = close_pins(up, acting, pins, osd_host)
+        moves, why = [], refusal and refusal.reason
         if why is None:
             moves, why = order_moves([(s, up[s], a) for s, a in closed.items()])
         if why is not None:
@@ -323,14 +323,14 @@ def cancel_whole_pg(
     departing = sorted(acting_set - up_set)
     pairs = list(zip(arriving, departing))
     skipped = [
-        ("-", f"no acting OSD to pin osd.{osd} to (missing replica)")
-        for osd in arriving[len(pairs) :]
+        ("-", "no acting OSD to pin to (missing replica)")
+        for _ in arriving[len(pairs) :]
     ]
     new_up = (up_set - {a for a, _ in pairs}) | {d for _, d in pairs}
     for _, to_osd in pairs:
         for other in new_up:
             if other != to_osd and same_place(to_osd, other, osd_host):
-                why = f"acting osd.{to_osd} shares a host with replica osd.{other}"
+                why = "an acting OSD would share a host with another replica"
                 return [], skipped + [("-", why) for _ in pairs]
     return [("-", a, d) for a, d in pairs], skipped
 
@@ -408,7 +408,10 @@ def plan_cancellations(
         blocker_of: dict[int, int] = {}
         moves = []
         if is_ec:
-            resolved, why = close_pins(up, acting, {s: a for s, _, a in pins}, osd_host)
+            resolved, refusal = close_pins(
+                up, acting, {s: a for s, _, a in pins}, osd_host
+            )
+            why = refusal and refusal.reason
             if why is None and blockers_enabled:
                 for blocker in find_blockers(
                     up, acting, resolved, projection, backfillfull_pct
@@ -416,7 +419,8 @@ def plan_cancellations(
                     if blocker in resolved:  # already pulled in as a companion
                         continue
                     trial = {**resolved, blocker: acting[blocker]}
-                    closed, blocker_why = close_pins(up, acting, trial, osd_host)
+                    closed, refusal = close_pins(up, acting, trial, osd_host)
+                    blocker_why = refusal and refusal.reason
                     if blocker_why is None:
                         _, blocker_why = order_moves(
                             [(s, up[s], a) for s, a in closed.items()]
@@ -433,7 +437,8 @@ def plan_cancellations(
                 moves, why = order_moves([(s, up[s], a) for s, a in resolved.items()])
         else:
             ((shard, up_osd, acting_osd),) = pins
-            why = pin_replica(up, up_osd, acting_osd, osd_host)
+            refusal = pin_replica(up, up_osd, acting_osd, osd_host)
+            why = refusal and refusal.reason
             moves = [(shard, up_osd, acting_osd)]
         if why is not None:
             skipped.extend(Skipped(pgid, s, why) for s in requested)

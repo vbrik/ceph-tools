@@ -151,13 +151,14 @@ class PinWithCompanionsTest(unittest.TestCase):
     def test_clashing_shard_that_is_not_moving_blocks_the_pin(self):
         pins, why = self.pin([OSD, 2, 3], [9, 2, 3], 0, {9: "H", 2: "H"})
         self.assertEqual(pins, {})
-        self.assertIn("shard 1", why)
-        self.assertIn("not moving", why)
+        self.assertIn("shard 1", why.text)
+        self.assertIn("not moving", why.reason)
+        self.assertNotIn("osd.", why.reason)  # the same for every PG
 
     def test_clashing_shard_without_acting_osd_blocks_the_pin(self):
         pins, why = self.pin([OSD, 2, 149], [627, 2, NONE], 0, {627: "H", 149: "H"})
         self.assertEqual(pins, {})
-        self.assertIn("no acting OSD", why)
+        self.assertIn("no acting OSD", why.reason)
 
     def test_nothing_partial_is_returned_when_a_chain_breaks(self):
         # shard 1 clashes and could be pinned, but then clashes with the
@@ -176,7 +177,9 @@ class PinReplicaTest(unittest.TestCase):
 
     def test_clash_with_another_replica(self):
         why = cb.pin_replica([1, 2, OSD], OSD, 9, {9: "H", 2: "H"})
-        self.assertIn("shares a host", why)
+        self.assertIn("osd.9 shares a host with replica osd.2", why.text)
+        self.assertIn("shares a host", why.reason)
+        self.assertNotIn("osd.", why.reason)
 
     def test_the_replaced_replica_itself_is_not_a_clash(self):
         # osd and acting_osd may share a host: the swap removes one of them.
@@ -622,7 +625,7 @@ class AvoidChainsTest(unittest.TestCase):
         self.assertEqual(result.cancellations, [tail])
         ((pgid, shard, reason),) = result.skipped
         self.assertEqual((pgid, shard), ("19.9", 0))
-        self.assertIn("682->20, 20->30 would chain", reason)
+        self.assertIn("would chain", reason)
         self.assertEqual(result.chained, {"19.9": [(20, 30), (682, 20)]})
 
     def test_only_the_last_pin_of_a_longer_chain_stays(self):
@@ -674,7 +677,8 @@ class AvoidChainsTest(unittest.TestCase):
         self.assertEqual(result.cancellations, [])
         ((_, shard, reason),) = result.skipped
         self.assertEqual(shard, 1)
-        self.assertIn("osd.30 would share a host with osd.31", reason)
+        self.assertIn("leaving a chained pin out", reason)
+        self.assertIn("share a host", reason)
 
     def test_partial_leaves_the_pg_out_when_the_rest_would_clash(self):
         tail, head = self.chain()
@@ -734,7 +738,7 @@ class AvoidChainsTest(unittest.TestCase):
         )
         self.assertEqual(result.cancellations, [])
         ((_, _, reason),) = result.skipped
-        self.assertIn("existing upmap pairs chain (890->110, 110->753)", reason)
+        self.assertIn("existing upmap pairs chain", reason)
         self.assertEqual(
             result.chained["19.3a4"], [(302, 723), (110, 753), (890, 110), (256, 816)]
         )
@@ -921,7 +925,7 @@ class RenderTest(unittest.TestCase):
         out, err = self.render()
         self.assertEqual(len(out.splitlines()), 2 + 1)  # two header lines + 1 pin
         self.assertIn("ceph osd pg-upmap-items 19.f 20 30 682 20", err)
-        self.assertIn("cannot pin 19.f shard 0: would chain", err)
+        self.assertIn("  would chain:\n    19.f(0)\n", err)
 
     def test_no_warning_without_chains(self):
         _, err = self.render(chained={}, skipped=[])
@@ -2127,7 +2131,8 @@ class CancelWholePgTest(unittest.TestCase):
         )
         self.assertEqual(moves, [])
         self.assertEqual([s for s, _ in skipped], [1, 0])
-        self.assertIn("shares a host with shard 1", skipped[1][1])
+        self.assertIn("shares a host with another shard", skipped[1][1])
+        self.assertIn("no acting OSD", skipped[1][1])
 
     def test_a_chain_comes_out_in_apply_order(self):
         # shard 0 goes back to osd.20, which 'up' still has for shard 1, so
@@ -2151,7 +2156,6 @@ class CancelWholePgTest(unittest.TestCase):
         moves, skipped = self.cancel([1, 30, 40], [1, 3, NONE], is_ec=False)
         self.assertEqual(moves, [("-", 30, 3)])
         self.assertEqual(len(skipped), 1)
-        self.assertIn("osd.40", skipped[0][1])
         self.assertIn("missing replica", skipped[0][1])
 
     def test_a_replicated_clash_skips_the_whole_pg(self):
@@ -2161,7 +2165,7 @@ class CancelWholePgTest(unittest.TestCase):
         )
         self.assertEqual(moves, [])
         self.assertEqual(len(skipped), 2)
-        self.assertIn("acting osd.3 shares a host with replica osd.40", skipped[1][1])
+        self.assertIn("share a host with another replica", skipped[1][1])
 
 
 def run_plan_all(pgs, **kwargs):

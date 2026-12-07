@@ -171,14 +171,45 @@ class PinSummaryTest(unittest.TestCase):
             )
         )
 
-    def test_skipped_are_counted_then_listed(self):
+    def test_skipped_are_counted_then_listed_by_reason(self):
         skipped = [shared.Skipped("7.2", "-", "why"), shared.Skipped("19.1", 3, "x")]
         self.assertEqual(
             self.summary(totals(), skipped),
             "2 moving shard(s) can be pinned back, ~3.0 GiB of data; "
-            "2 cannot be pinned. cannot pin 7.2 shard -: why "
-            "cannot pin 19.1 shard 3: x",
+            "2 cannot be pinned. why: 7.2 x: 19.1(3)",
         )
+
+    def test_one_line_per_reason_then_its_pgs(self):
+        err = io.StringIO()
+        skipped = [
+            shared.Skipped("7.2", "-", "a"),
+            shared.Skipped("19.1", 3, "b"),
+            shared.Skipped("19.1", 5, "b"),
+            shared.Skipped("19.2", 0, "a"),
+        ]
+        with contextlib.redirect_stderr(err):
+            messages.print_pin_summary("4 moving shard(s)", totals(), skipped)
+        self.assertTrue(
+            err.getvalue().endswith("\n  a:\n    7.2, 19.2(0)\n  b:\n    19.1(3,5)\n")
+        )
+
+
+class SkippedByReasonTest(unittest.TestCase):
+    def test_reasons_in_first_appearance_order_with_a_pgs_shards_merged(self):
+        skipped = [
+            shared.Skipped("7.2", "-", "a"),
+            shared.Skipped("7.2", "-", "a"),  # two missing replicas of one PG
+            shared.Skipped("19.1", 3, "b"),
+            shared.Skipped("19.1", 5, "b"),
+            shared.Skipped("19.1", 7, "a"),
+        ]
+        self.assertEqual(
+            messages.skipped_by_reason(skipped),
+            {"a": ["7.2", "19.1(7)"], "b": ["19.1(3,5)"]},
+        )
+
+    def test_none(self):
+        self.assertEqual(messages.skipped_by_reason([]), {})
 
 
 class TtyStringIO(io.StringIO):
