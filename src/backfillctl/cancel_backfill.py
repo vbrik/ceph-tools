@@ -54,8 +54,13 @@ import sys
 from typing import NamedTuple
 
 from backfillctl.messages import (
+    HOST_CLASH_EFFECT,
     PROGRESS_AND_PROJECTION_QUERY_EFFECT,
+    ambiguous_pairing_skip,
+    degraded_skip,
+    missing_replica_skip,
     osd_list,
+    place_of,
     print_pgid_filter,
     print_pin_footer,
     print_pin_summary,
@@ -190,12 +195,12 @@ def fetch_backfillfull_pct(store: SnapshotStore) -> float | None:
 
 def find_arrivals(
     up: list, acting: list, osds: set[int], is_ec: bool
-) -> tuple[list[tuple["int | str", int, int]], list[tuple["int | str", str]]]:
+) -> tuple[list[tuple["int | str", int, int]], list[tuple["int | str", str, str]]]:
     """Return the shards arriving on any of osds as (pins, skipped).
 
     pins: (shard, up_osd, acting_osd) for shards with an OSD to pin back to
     (valid or not, see close_pins); a replicated PG yields at most one.
-    skipped: (shard, reason) for the rest. shard is the EC shard index, or
+    skipped: (shard, reason, example) for the rest. shard is the EC shard index, or
     '-' for replicated pools.
     """
     pins, skipped = [], []
@@ -208,7 +213,7 @@ def find_arrivals(
             if acting_osd == up_osd:
                 continue
             if acting_osd is None:
-                skipped.append((i, "no acting OSD for this shard (degraded)"))
+                skipped.append(degraded_skip(i, up_osd))
             else:
                 pins.append((i, up_osd, acting_osd))
         return pins, skipped
@@ -221,9 +226,9 @@ def find_arrivals(
     if len(arriving) == 1 and len(departing) == 1:
         pins.append(("-", next(iter(arriving)), next(iter(departing))))
     elif not departing:
-        skipped.append(("-", "no acting OSD to pin to (missing replica)"))
+        skipped.append(missing_replica_skip(min(arriving & osds)))
     else:
-        skipped.append(("-", "several replicas moving, pairing is ambiguous"))
+        skipped.append(ambiguous_pairing_skip(arriving, departing))
     return pins, skipped
 
 
@@ -294,11 +299,12 @@ def arrival_projection(
 
 def cancel_whole_pg(
     up: list, acting: list, is_ec: bool, osd_host: dict[int, str]
-) -> tuple[list[tuple["int | str", int, int]], list[tuple["int | str", str]]]:
+) -> tuple[list[tuple["int | str", int, int]], list[tuple["int | str", str, str]]]:
     """Pin every moving shard of a PG back to its acting OSD (no --osds).
 
     Returns (moves, skipped): moves are (shard, up_osd, acting_osd) in apply
-    order (order_moves); skipped are (shard, reason). All-or-nothing per PG.
+    order (order_moves); skipped are (shard, reason, example). All-or-nothing
+    per PG.
 
     Replicated OSDs are paired in sorted order: with every replica pinned,
     any pairing restores the acting set.
@@ -310,33 +316,35 @@ def cancel_whole_pg(
             if not is_real_osd(target) or current == target:
                 continue
             if current is None:
-                skipped.append((i, "no acting OSD for this shard (degraded)"))
+                skipped.append(degraded_skip(i, target))
             else:
                 pins[i] = current
         if not pins:
             return [], skipped
         closed, refusal = close_pins(up, acting, pins, osd_host)
-        moves, why = [], refusal and refusal.reason
-        if why is None:
-            moves, why = order_moves([(s, up[s], a) for s, a in closed.items()])
-        if why is not None:
-            return [], skipped + [(s, why) for s in pins]
+        moves = []
+        if refusal is None:
+            moves, refusal = order_moves([(s, up[s], a) for s, a in closed.items()])
+        if refusal is not None:
+            return [], skipped + [(s, refusal.reason, refusal.example) for s in pins]
         return moves, skipped
 
     up_set, acting_set = real_osd_set(up), real_osd_set(acting)
     arriving = sorted(up_set - acting_set)
     departing = sorted(acting_set - up_set)
     pairs = list(zip(arriving, departing))
-    skipped = [
-        ("-", "no acting OSD to pin to (missing replica)")
-        for _ in arriving[len(pairs) :]
-    ]
+    skipped = [missing_replica_skip(a) for a in arriving[len(pairs) :]]
     new_up = (up_set - {a for a, _ in pairs}) | {d for _, d in pairs}
-    for _, to_osd in pairs:
+    for from_osd, to_osd in pairs:
         for other in new_up:
             if other != to_osd and same_place(to_osd, other, osd_host):
                 why = "an acting OSD would share a host with another replica"
-                return [], skipped + [("-", why) for _ in pairs]
+                example = (
+                    f"pinning osd.{from_osd} back to osd.{to_osd} would put it on "
+                    f"{place_of(to_osd, osd_host)} with replica osd.{other}. "
+                    + HOST_CLASH_EFFECT
+                )
+                return [], skipped + [("-", why, example) for _ in pairs]
     return [("-", a, d) for a, d in pairs], skipped
 
 
@@ -396,14 +404,14 @@ def plan_cancellations(
         )
         if not osds:
             moves, unpinnable = cancel_whole_pg(up, acting, is_ec, osd_host)
-            skipped.extend(Skipped(pgid, shard, why) for shard, why in unpinnable)
+            skipped.extend(Skipped(pgid, *u) for u in unpinnable)
             cancellations.extend(
                 Cancellation(pgid, s, from_osd, to_osd, size, pg["state"], progress)
                 for s, from_osd, to_osd in moves
             )
             continue
         pins, unpinnable = find_arrivals(up, acting, osds, is_ec)
-        skipped.extend(Skipped(pgid, shard, why) for shard, why in unpinnable)
+        skipped.extend(Skipped(pgid, *u) for u in unpinnable)
         if not pins:
             continue
         requested = [shard for shard, _, _ in pins]
@@ -416,37 +424,43 @@ def plan_cancellations(
             resolved, refusal = close_pins(
                 up, acting, {s: a for s, _, a in pins}, osd_host
             )
-            why = refusal and refusal.reason
-            if why is None and blockers_enabled:
+            if refusal is None and blockers_enabled:
                 for blocker in find_blockers(
                     up, acting, resolved, projection, backfillfull_pct
                 ):
                     if blocker in resolved:  # already pulled in as a companion
                         continue
                     trial = {**resolved, blocker: acting[blocker]}
-                    closed, refusal = close_pins(up, acting, trial, osd_host)
-                    blocker_why = refusal and refusal.reason
-                    if blocker_why is None:
-                        _, blocker_why = order_moves(
+                    closed, blocked = close_pins(up, acting, trial, osd_host)
+                    if blocked is None:
+                        _, blocked = order_moves(
                             [(s, up[s], a) for s, a in closed.items()]
                         )
-                    if blocker_why is None:
+                    if blocked is None:
                         for s in closed.keys() - resolved.keys() - {blocker}:
                             blocker_of[s] = blocker
                         resolved = closed
                     else:
                         skipped.append(
-                            Skipped(pgid, blocker, f"blocker: {blocker_why}")
+                            Skipped(
+                                pgid,
+                                blocker,
+                                f"blocker: {blocked.reason}",
+                                blocked.example,
+                            )
                         )
-            if why is None:
-                moves, why = order_moves([(s, up[s], a) for s, a in resolved.items()])
+            if refusal is None:
+                moves, refusal = order_moves(
+                    [(s, up[s], a) for s, a in resolved.items()]
+                )
         else:
             ((shard, up_osd, acting_osd),) = pins
             refusal = pin_replica(up, up_osd, acting_osd, osd_host)
-            why = refusal and refusal.reason
             moves = [(shard, up_osd, acting_osd)]
-        if why is not None:
-            skipped.extend(Skipped(pgid, s, why) for s in requested)
+        if refusal is not None:
+            skipped.extend(
+                Skipped(pgid, s, refusal.reason, refusal.example) for s in requested
+            )
             continue
         for s, from_osd, to_osd in moves:
             projected = None

@@ -35,11 +35,13 @@ from typing import NamedTuple
 import shtab
 
 from backfillctl.messages import (
+    HOST_CLASH_EFFECT,
     PROGRESS_QUERY_EFFECT,
     blocking_reason,
     companion_note,
     format_bytes,
     osd_list,
+    place_of,
     print_query_failed,
     stderr_para,
     upmap_items_command,
@@ -1282,7 +1284,8 @@ class Skipped(NamedTuple):
 
     pgid: str
     shard: "int | str"
-    reason: str
+    reason: str  # the same for every PG, to group them under
+    example: str = ""  # this PG's case: what pinning it would do
 
 
 class PinTotals(NamedTuple):
@@ -1320,6 +1323,7 @@ class PinRefusal(NamedTuple):
 
     reason: str  # the same for every PG, to group them under
     text: str  # with this PG's OSDs and shards
+    example: str  # text, as what pinning anyway would do (Skipped.example)
 
 
 def close_pins(
@@ -1357,6 +1361,10 @@ def close_pins(
                         f"{why} so cannot be pinned too",
                         f"acting osd.{new_up[i]} shares a host with shard {j} "
                         f"(osd.{other}), which {why} so cannot be pinned too",
+                        f"pinning shard {i} back to osd.{new_up[i]} would put it on "
+                        f"{place_of(new_up[i], osd_host)} with shard {j} "
+                        f"(osd.{other}), which {why}, so cannot be pinned too. "
+                        + HOST_CLASH_EFFECT,
                     )
                 added[j] = companion
         if not added:
@@ -1382,18 +1390,21 @@ def pin_replica(
                 "the acting OSD shares a host with a replica that is not moving",
                 f"acting osd.{acting_osd} shares a host with replica "
                 f"osd.{other}, which is not moving",
+                f"pinning osd.{osd} back to osd.{acting_osd} would put it on "
+                f"{place_of(acting_osd, osd_host)} with replica osd.{other}, "
+                "which is not moving. " + HOST_CLASH_EFFECT,
             )
     return None
 
 
 def order_moves(
     moves: list[tuple[int, int, int]],
-) -> tuple[list[tuple[int, int, int]], str | None]:
+) -> tuple[list[tuple[int, int, int]], PinRefusal | None]:
     """Order (shard, from_osd, to_osd) moves so Ceph applies all of them.
 
     Ceph applies an entry's pairs in order and skips one whose 'to' is still
     in the mapping, so A->B must follow B->C. Otherwise shard order is kept.
-    A cycle (A->B, B->A) cannot be expressed: returns ([], reason).
+    A cycle (A->B, B->A) cannot be expressed: returns ([], refusal).
     """
     remaining = sorted(moves, key=lambda move: move[0])
     ordered = []
@@ -1402,7 +1413,13 @@ def order_moves(
             if not any(other[1] == move[2] for other in remaining if other is not move):
                 break
         else:
-            return [], "the pins form a cycle, which upmaps cannot express"
+            text = "pins " + ", ".join(f"{f}->{t} (shard {s})" for s, f, t in remaining)
+            return [], PinRefusal(
+                "the pins form a cycle, which upmaps cannot express",
+                text,
+                f"{text}: each pin's target is still in the set when it is "
+                "applied, so Ceph would skip the pins in any order.",
+            )
         ordered.append(move)
         remaining.remove(move)
     return ordered, None
@@ -1532,8 +1549,10 @@ def format_pairs(pairs: Iterable[Pair]) -> str:
     return ", ".join(f"{f}->{t}" for f, t in pairs)
 
 
-def host_clash(up: list, pins: list[Cancellation], osd_host: dict[int, str]) -> bool:
-    """True if applying pins to up puts two shards on one host."""
+def host_clash(
+    up: list, pins: list[Cancellation], osd_host: dict[int, str]
+) -> str | None:
+    """Return how applying pins to up puts two shards on one host, or None."""
     new_up, pinned = list(up), {}
     for c in pins:
         i = c.shard if isinstance(c.shard, int) else new_up.index(c.up_osd)
@@ -1542,8 +1561,11 @@ def host_clash(up: list, pins: list[Cancellation], osd_host: dict[int, str]) -> 
     for i, osd in pinned.items():
         for j, other in enumerate(new_up):
             if j != i and is_real_osd(other) and same_place(osd, other, osd_host):
-                return True
-    return False
+                return (
+                    f"osd.{osd} (shard {i}) would share {place_of(osd, osd_host)} "
+                    f"with osd.{other} (shard {j})"
+                )
+    return None
 
 
 def avoid_chains(
@@ -1579,11 +1601,15 @@ def avoid_chains(
     kept, skipped, chained = [], [], {}
     for pgid, cs in by_pg.items():
         existing = [(m["from"], m["to"]) for m in upmap_items.get(pgid, [])]
-        pins, dropped, why = cs, [], None
-        if chain_link(existing):
+        pins, dropped, why, example = cs, [], None, ""
+        if link := chain_link(existing):
             why = (
                 "its existing upmap pairs chain (A->B, B->C), which pgremapper "
                 "would break"
+            )
+            example = (
+                f"existing pairs {format_pairs(link)}. Changing the PG, pgremapper "
+                "would remove one link as stale, moving a shard nobody asked to move."
             )
         else:
             # A pair whose 'from' is still in 'up' is stale: Ceph skips it,
@@ -1592,20 +1618,28 @@ def avoid_chains(
         # One pass drops every head; the loop only guards against folds
         # changing as pins go.
         while why is None and (heads := chain_heads(existing, pins)):
-            for pin, _ in heads:
+            for pin, pair in heads:
                 reason = (
                     "the pin would chain (A->B, B->C), which pgremapper cannot apply"
                 )
+                pin_example = (
+                    f"pin {pin.up_osd}->{pin.acting_osd} (shard {pin.shard}) "
+                    f"chains with pair {format_pairs([pair])}. Importing it, "
+                    "pgremapper would panic, aborting the whole import, or fold "
+                    "the chain into a wrong pair."
+                )
                 if pin.companion_of is None and not partial:
-                    why = reason
+                    why, example = reason, pin_example
                     break
-                dropped.append((pin, reason))
+                dropped.append((pin, reason, pin_example))
             pins = [c for c in pins if c not in {pin for pin, _ in heads}]
-        if why is None and dropped and host_clash(ups[pgid], pins, osd_host):
+        if why is None and dropped and (clash := host_clash(ups[pgid], pins, osd_host)):
             why = (
                 "leaving a chained pin out, an acting OSD would share a host "
                 "with another shard"
             )
+            left_out = ", ".join(f"{p.up_osd}->{p.acting_osd}" for p, _, _ in dropped)
+            example = f"leaving out pin {left_out}, {clash}. {HOST_CLASH_EFFECT}"
         if not dropped and why is None:
             kept.extend(cs)
             continue
@@ -1613,13 +1647,15 @@ def avoid_chains(
         chained[pgid] = existing + [(c.up_osd, c.acting_osd) for c in cs]
         if why is not None:
             skipped.extend(
-                Skipped(pgid, c.shard, why) for c in cs if c.companion_of is None
+                Skipped(pgid, c.shard, why, example)
+                for c in cs
+                if c.companion_of is None
             )
             continue
         kept.extend(pins)
-        for pin, reason in dropped:
+        for pin, reason, pin_example in dropped:
             prefix = "blocker: " if pin.blocker_util is not None else ""
-            skipped.append(Skipped(pgid, pin.shard, prefix + reason))
+            skipped.append(Skipped(pgid, pin.shard, prefix + reason, pin_example))
     return ChainResolution(kept, skipped, chained)
 
 

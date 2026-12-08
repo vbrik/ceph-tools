@@ -93,7 +93,7 @@ class EcUphillShardsTest(unittest.TestCase):
         )
         self.assertEqual(candidates, [])
         self.assertEqual(len(skipped), 1)
-        shard, reason = skipped[0]
+        shard, reason, _ = skipped[0]
         self.assertEqual(shard, 2)
         self.assertIn("utilization unknown", reason)
 
@@ -102,7 +102,9 @@ class EcUphillShardsTest(unittest.TestCase):
             [1, 2, 20, 4], [1, 2, NONE, 4], {20: util(80.0)}
         )
         self.assertEqual(candidates, [])
-        self.assertEqual(skipped, [(2, "no acting OSD for this shard (degraded)")])
+        self.assertEqual(
+            [s[:2] for s in skipped], [(2, "no acting OSD for this shard (degraded)")]
+        )
 
     def test_shard_not_moving_is_ignored(self):
         candidates, skipped = self.find([1, 2, 9, 4], [1, 2, 9, 4], {9: util(10.0)})
@@ -152,8 +154,10 @@ class ReplicatedUphillShardsTest(unittest.TestCase):
         )
         self.assertEqual(candidates, [])
         self.assertEqual(
-            skipped, [("-", "several replicas moving, pairing is ambiguous")]
+            [s[:2] for s in skipped],
+            [("-", "several replicas moving, pairing is ambiguous")],
         )
+        self.assertIn("arrive on osd.30, osd.40 and leave osd.8, osd.9", skipped[0][2])
 
     def test_clean_pg_is_not_reported(self):
         candidates, skipped = self.find([1, 2, 3], [1, 2, 3], {})
@@ -165,7 +169,11 @@ class ReplicatedUphillShardsTest(unittest.TestCase):
         # against, so this is not a move and not "ambiguous pairing" either.
         candidates, skipped = self.find([1, 2, 30], [1, 2], {30: util(90.0)})
         self.assertEqual(candidates, [])
-        self.assertEqual(skipped, [("-", "no acting OSD to pin to (missing replica)")])
+        self.assertEqual(
+            [s[:2] for s in skipped],
+            [("-", "no acting OSD to pin to (missing replica)")],
+        )
+        self.assertIn("osd.30 is getting a replica", skipped[0][2])
 
     def test_replica_departing_with_none_arriving_is_not_reported(self):
         # PG shrinking: a replica is leaving but nothing is backfilling in,

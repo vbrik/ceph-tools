@@ -193,6 +193,18 @@ class PinSummaryTest(unittest.TestCase):
             err.getvalue().endswith("\n  a:\n    7.2, 19.2(0)\n  b:\n    19.1(3,5)\n")
         )
 
+    def test_the_first_pgs_example_goes_under_its_reason(self):
+        err = io.StringIO()
+        skipped = [
+            shared.Skipped("7.2", "-", "a", "first"),
+            shared.Skipped("19.2", 0, "a", "second"),
+        ]
+        with contextlib.redirect_stderr(err):
+            messages.print_pin_summary("2 moving shard(s)", totals(), skipped)
+        self.assertTrue(
+            err.getvalue().endswith("\n  a:\n    e.g. 7.2: first\n    7.2, 19.2(0)\n")
+        )
+
 
 class SkippedByReasonTest(unittest.TestCase):
     def test_reasons_in_first_appearance_order_with_a_pgs_shards_merged(self):

@@ -23,6 +23,9 @@ import argparse
 from typing import NamedTuple
 
 from backfillctl.messages import (
+    ambiguous_pairing_skip,
+    degraded_skip,
+    missing_replica_skip,
     print_pgid_filter,
     print_pin_footer,
     print_pin_summary,
@@ -121,11 +124,11 @@ def find_uphill_shards(
     is_ec: bool,
     osd_df: dict[int, dict],
     min_delta: float = 1.0,
-) -> tuple[list[tuple["int | str", int, int]], list[tuple["int | str", str]]]:
+) -> tuple[list[tuple["int | str", int, int]], list[tuple["int | str", str, str]]]:
     """Return (candidates, skipped) for a PG's uphill shards.
 
     candidates: (shard, acting_osd, up_osd) where up is at least min_delta
-    points more utilized. skipped: (shard, reason) where that cannot be
+    points more utilized. skipped: (shard, reason, example) where that cannot be
     decided (unknown utilization, no acting OSD, ambiguous replica pairing).
     Shards that are not uphill appear in neither.
     """
@@ -134,19 +137,21 @@ def find_uphill_shards(
         return osd_df.get(osd_id, {}).get("utilization")
 
     candidates: list[tuple[int | str, int, int]] = []
-    skipped: list[tuple[int | str, str]] = []
+    skipped: list[tuple[int | str, str, str]] = []
 
     if is_ec:
         for shard, source, destination in ec_shard_moves(up, acting):
             if source is None:
-                skipped.append((shard, "no acting OSD for this shard (degraded)"))
+                skipped.append(degraded_skip(shard, destination))
                 continue
             source_util, dest_util = utilization(source), utilization(destination)
             if source_util is None or dest_util is None:
+                # The reason names the OSDs: an example would only repeat it.
                 skipped.append(
                     (
                         shard,
                         f"utilization unknown for osd.{source} or osd.{destination}",
+                        "",
                     )
                 )
             elif dest_util - source_util >= min_delta:
@@ -160,18 +165,18 @@ def find_uphill_shards(
         source_util, dest_util = utilization(source), utilization(destination)
         if source_util is None or dest_util is None:
             skipped.append(
-                ("-", f"utilization unknown for osd.{source} or osd.{destination}")
+                ("-", f"utilization unknown for osd.{source} or osd.{destination}", "")
             )
         elif dest_util - source_util >= min_delta:
             candidates.append(("-", source, destination))
     elif not departing:
         # Replicas only being added have nothing to pin back to.
         if arriving:
-            skipped.append(("-", "no acting OSD to pin to (missing replica)"))
+            skipped.append(missing_replica_skip(min(arriving)))
     elif not arriving:
         pass  # replicas only being removed: nothing to cancel
     else:
-        skipped.append(("-", "several replicas moving, pairing is ambiguous"))
+        skipped.append(ambiguous_pairing_skip(arriving, departing))
     return candidates, skipped
 
 
@@ -213,7 +218,7 @@ def plan_cancellations(
         candidates, unpinnable = find_uphill_shards(
             up, acting, is_ec, osd_df, min_delta
         )
-        skipped.extend(Skipped(pgid, shard, why) for shard, why in unpinnable)
+        skipped.extend(Skipped(pgid, *u) for u in unpinnable)
         if not candidates:
             continue
 
@@ -223,11 +228,13 @@ def plan_cancellations(
         if is_ec:
             pins = {shard: acting_osd for shard, acting_osd, _ in candidates}
             closed, refusal = close_pins(up, acting, pins, osd_host)
-            moves, why = [], refusal and refusal.reason
-            if why is None:
-                moves, why = order_moves([(s, up[s], a) for s, a in closed.items()])
-            if why is not None:
-                skipped.extend(Skipped(pgid, s, why) for s in requested)
+            moves = []
+            if refusal is None:
+                moves, refusal = order_moves([(s, up[s], a) for s, a in closed.items()])
+            if refusal is not None:
+                skipped.extend(
+                    Skipped(pgid, s, refusal.reason, refusal.example) for s in requested
+                )
                 continue
             cancellations.extend(
                 Cancellation(
@@ -247,7 +254,7 @@ def plan_cancellations(
             ((shard, source, destination),) = candidates
             refusal = pin_replica(up, destination, source, osd_host)
             if refusal is not None:
-                skipped.append(Skipped(pgid, shard, refusal.reason))
+                skipped.append(Skipped(pgid, shard, refusal.reason, refusal.example))
                 continue
             cancellations.append(
                 Cancellation(

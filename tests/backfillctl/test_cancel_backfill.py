@@ -68,12 +68,12 @@ class EcArrivalsTest(unittest.TestCase):
     def test_empty_acting_slot_cannot_be_pinned(self):
         pins, skipped = self.find([1, 2, OSD, 4], [1, 2, NONE, 4])
         self.assertEqual(pins, [])
-        self.assertEqual([shard for shard, _ in skipped], [2])
+        self.assertEqual([shard for shard, _, _ in skipped], [2])
 
     def test_acting_slot_missing_from_short_acting_list(self):
         pins, skipped = self.find([1, 2, OSD], [1, 2])
         self.assertEqual(pins, [])
-        self.assertEqual([shard for shard, _ in skipped], [2])
+        self.assertEqual([shard for shard, _, _ in skipped], [2])
 
     def test_acting_osd_elsewhere_in_up_is_left_to_the_resolver(self):
         # Pinning shard 2 back to 9 would put 9 in the mapping twice;
@@ -105,12 +105,12 @@ class ReplicatedArrivalsTest(unittest.TestCase):
     def test_several_replicas_moving_is_ambiguous(self):
         pins, skipped = self.find([1, OSD, 700], [1, 9, 10])
         self.assertEqual(pins, [])
-        self.assertEqual([shard for shard, _ in skipped], ["-"])
+        self.assertEqual([shard for shard, _, _ in skipped], ["-"])
 
     def test_missing_replica_has_no_acting_osd_to_pin_to(self):
         pins, skipped = self.find([1, 2, OSD], [1, 2, NONE])
         self.assertEqual(pins, [])
-        self.assertEqual([shard for shard, _ in skipped], ["-"])
+        self.assertEqual([shard for shard, _, _ in skipped], ["-"])
 
     def test_osd_not_arriving(self):
         self.assertEqual(self.find([1, 2, 3], [1, 2, 9]), ([], []))
@@ -513,12 +513,12 @@ class OrderMovesTest(unittest.TestCase):
     def test_a_ring_cannot_be_expressed(self):
         ordered, why = cb.order_moves([(0, 1, 2), (1, 2, 1)])
         self.assertEqual(ordered, [])
-        self.assertIn("cycle", why)
+        self.assertIn("cycle", why.reason)
 
     def test_a_ring_inside_a_longer_list_is_still_found(self):
         ordered, why = cb.order_moves([(0, 10, 11), (1, 1, 2), (2, 2, 3), (3, 3, 1)])
         self.assertEqual(ordered, [])
-        self.assertIn("cycle", why)
+        self.assertIn("cycle", why.reason)
 
     def test_empty_and_single(self):
         self.assertEqual(cb.order_moves([]), ([], None))
@@ -623,9 +623,10 @@ class AvoidChainsTest(unittest.TestCase):
         tail, head = self.chain()
         result = self.avoid([tail, head], self.CHAIN_UP)
         self.assertEqual(result.cancellations, [tail])
-        ((pgid, shard, reason),) = result.skipped
+        ((pgid, shard, reason, example),) = result.skipped
         self.assertEqual((pgid, shard), ("19.9", 0))
         self.assertIn("would chain", reason)
+        self.assertIn("pin 682->20 (shard 0) chains with pair 20->30", example)
         self.assertEqual(result.chained, {"19.9": [(20, 30), (682, 20)]})
 
     def test_only_the_last_pin_of_a_longer_chain_stays(self):
@@ -658,7 +659,7 @@ class AvoidChainsTest(unittest.TestCase):
             [requested, tail, head], {"19.9": [5, 20, 682, 4]}, partial=False
         )
         self.assertEqual(result.cancellations, [requested, tail])
-        ((_, shard, reason),) = result.skipped
+        ((_, shard, reason, _),) = result.skipped
         self.assertEqual(shard, 2)
         self.assertTrue(reason.startswith("blocker: "), reason)
 
@@ -675,10 +676,15 @@ class AvoidChainsTest(unittest.TestCase):
             partial=False,
         )
         self.assertEqual(result.cancellations, [])
-        ((_, shard, reason),) = result.skipped
+        ((_, shard, reason, example),) = result.skipped
         self.assertEqual(shard, 1)
         self.assertIn("leaving a chained pin out", reason)
         self.assertIn("share a host", reason)
+        self.assertIn(
+            "leaving out pin 31->20, osd.30 (shard 1) would share host H with "
+            "osd.31 (shard 0)",
+            example,
+        )
 
     def test_partial_leaves_the_pg_out_when_the_rest_would_clash(self):
         tail, head = self.chain()
@@ -737,8 +743,9 @@ class AvoidChainsTest(unittest.TestCase):
             upmaps={"19.3a4": [(302, 723), (110, 753), (890, 110)]},
         )
         self.assertEqual(result.cancellations, [])
-        ((_, _, reason),) = result.skipped
+        ((_, _, reason, example),) = result.skipped
         self.assertIn("existing upmap pairs chain", reason)
+        self.assertIn("existing pairs 890->110, 110->753", example)
         self.assertEqual(
             result.chained["19.3a4"], [(302, 723), (110, 753), (890, 110), (256, 816)]
         )
@@ -2127,8 +2134,11 @@ class CancelWholePgTest(unittest.TestCase):
     def test_a_degraded_shard_is_skipped_and_the_others_still_pinned(self):
         moves, skipped = self.cancel([10, 20, 3], [1, NONE, 3])
         self.assertEqual(moves, [(0, 10, 1)])
-        self.assertEqual([s for s, _ in skipped], [1])
+        self.assertEqual([s for s, _, _ in skipped], [1])
         self.assertIn("degraded", skipped[0][1])
+        self.assertIn(
+            "shard 1 has no acting OSD; its backfill onto osd.20", skipped[0][2]
+        )
 
     def test_a_clash_with_a_degraded_shard_skips_the_whole_pg(self):
         # shard 0 goes back to osd.1 on host H, but degraded shard 1 is still
@@ -2137,9 +2147,14 @@ class CancelWholePgTest(unittest.TestCase):
             [10, 20, 3], [1, NONE, 3], osd_host={1: "H", 20: "H"}
         )
         self.assertEqual(moves, [])
-        self.assertEqual([s for s, _ in skipped], [1, 0])
+        self.assertEqual([s for s, _, _ in skipped], [1, 0])
         self.assertIn("shares a host with another shard", skipped[1][1])
         self.assertIn("no acting OSD", skipped[1][1])
+        self.assertIn(
+            "pinning shard 0 back to osd.1 would put it on host H with shard 1 "
+            "(osd.20), which has no acting OSD",
+            skipped[1][2],
+        )
 
     def test_a_chain_comes_out_in_apply_order(self):
         # shard 0 goes back to osd.20, which 'up' still has for shard 1, so
@@ -2150,8 +2165,9 @@ class CancelWholePgTest(unittest.TestCase):
     def test_a_ring_skips_every_pin_of_the_pg(self):
         moves, skipped = self.cancel([2, 1, 3], [1, 2, 3])
         self.assertEqual(moves, [])
-        self.assertEqual([s for s, _ in skipped], [0, 1])
+        self.assertEqual([s for s, _, _ in skipped], [0, 1])
         self.assertIn("cycle", skipped[0][1])
+        self.assertIn("pins 2->1 (shard 0), 1->2 (shard 1)", skipped[0][2])
 
     def test_several_replicas_are_paired_in_sorted_order(self):
         # find_arrivals calls this ambiguous; cancelling all of them is not
@@ -2173,6 +2189,10 @@ class CancelWholePgTest(unittest.TestCase):
         self.assertEqual(moves, [])
         self.assertEqual(len(skipped), 2)
         self.assertIn("share a host with another replica", skipped[1][1])
+        self.assertIn(
+            "pinning osd.30 back to osd.3 would put it on host H with replica osd.40",
+            skipped[1][2],
+        )
 
 
 def run_plan_all(pgs, **kwargs):

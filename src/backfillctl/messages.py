@@ -254,6 +254,60 @@ def print_balancer_warning() -> None:
 
 CANCEL_NOTE = "NOTE: cancelling a running backfill discards its progress."
 
+# Ends the example of a pin refused because it puts two shards on one host.
+HOST_CLASH_EFFECT = (
+    "Ceph silently drops an upmap that breaks the PG's host failure domain, so "
+    "the pin would not hold."
+)
+
+
+def place_of(osd: int, osd_host: dict[int, str]) -> str:
+    """Name where osd is for a host clash: its host, or itself if unknown."""
+    return f"host {osd_host[osd]}" if osd in osd_host else f"osd.{osd}"
+
+
+# Why a shard cannot be pinned, as (shard, reason, example) for Skipped.
+
+
+def degraded_skip(shard: int, up_osd: int) -> tuple[int, str, str]:
+    """An EC shard with no acting OSD: its backfill rebuilds it."""
+    return (
+        shard,
+        "no acting OSD for this shard (degraded)",
+        (
+            f"shard {shard} has no acting OSD; its backfill onto osd.{up_osd} "
+            "rebuilds it. A pin needs an OSD to send the shard back to, and stopping "
+            "the rebuild would leave the PG degraded."
+        ),
+    )
+
+
+def missing_replica_skip(up_osd: int) -> tuple[str, str, str]:
+    """A replica arriving with none departing."""
+    return (
+        "-",
+        "no acting OSD to pin to (missing replica)",
+        (
+            f"osd.{up_osd} is getting a replica that no OSD gives up. A pin needs an "
+            "OSD to send it back to, and stopping the backfill would leave the PG a "
+            "replica short."
+        ),
+    )
+
+
+def ambiguous_pairing_skip(
+    arriving: Iterable[int], departing: Iterable[int]
+) -> tuple[str, str, str]:
+    """Several replicas arriving and departing."""
+    return (
+        "-",
+        "several replicas moving, pairing is ambiguous",
+        (
+            f"replicas arrive on {osd_list(arriving)} and leave {osd_list(departing)}; "
+            "nothing says which departing OSD each arrival would be pinned back to."
+        ),
+    )
+
 
 def print_pin_summary(
     intro: str,
@@ -264,7 +318,7 @@ def print_pin_summary(
     unjudged: bool = False,
 ) -> None:
     """Sum up a cancel command's pins on stderr, and list what cannot be pinned,
-    grouped by reason (skipped_by_reason).
+    grouped by reason (skipped_by_reason), each with its first PG's example.
 
     intro names the requested shards ('12 uphill shard(s) in 9 PG(s)'); share
     follows their size (', 3.1% of its capacity'). With unjudged, skipped
@@ -285,8 +339,14 @@ def print_pin_summary(
         )
     )
     sys.stdout.flush()
+    examples: dict[str, str] = {}  # reason: its first PG's example
+    for s in skipped:
+        if s.example:
+            examples.setdefault(s.reason, f"e.g. {s.pgid}: {s.example}")
     for reason, pgs in skipped_by_reason(skipped).items():
         print(wrap_text(f"{reason}:", indent="  "), file=sys.stderr)
+        if reason in examples:
+            print(wrap_text(examples[reason], indent="    "), file=sys.stderr)
         print(wrap_text(", ".join(pgs), indent="    "), file=sys.stderr)
 
 
