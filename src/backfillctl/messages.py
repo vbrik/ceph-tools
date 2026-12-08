@@ -347,15 +347,15 @@ def print_pin_summary(
         print(wrap_text(f"{reason}:", indent="  "), file=sys.stderr)
         if reason in examples:
             print(wrap_text(examples[reason], indent="    "), file=sys.stderr)
-        print(wrap_text(", ".join(pgs), indent="    "), file=sys.stderr)
+        # Not wrapped: one line, to copy or grep.
+        print("    " + ", ".join(pgs), file=sys.stderr)
 
 
 def skipped_by_reason(skipped: "Iterable[Skipped]") -> dict[str, list[str]]:
     """Group skipped shards by reason, in order of first appearance.
 
     Returns {reason: PG entries}, e.g. ['24.d7(1,4)', '7.2']: a PG's shards
-    are merged into one entry, unbroken when wrapped; a replicated PG's ('-')
-    are left out.
+    are merged into one entry; a replicated PG's ('-') are left out.
     """
     groups: dict[str, dict[str, list[str]]] = {}
     for s in skipped:

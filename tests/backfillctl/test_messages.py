@@ -193,6 +193,14 @@ class PinSummaryTest(unittest.TestCase):
             err.getvalue().endswith("\n  a:\n    7.2, 19.2(0)\n  b:\n    19.1(3,5)\n")
         )
 
+    def test_a_long_pg_list_stays_on_one_line(self):
+        err = io.StringIO()
+        skipped = [shared.Skipped(f"19.{i:x}", 0, "a") for i in range(100)]
+        with contextlib.redirect_stderr(err):
+            messages.print_pin_summary("1 moving shard(s)", totals(), skipped)
+        last = err.getvalue().splitlines()[-1]
+        self.assertEqual(last, "    " + ", ".join(f"19.{i:x}(0)" for i in range(100)))
+
     def test_the_first_pgs_example_goes_under_its_reason(self):
         err = io.StringIO()
         skipped = [
