@@ -575,6 +575,7 @@ class FixtureInvariantTest(unittest.TestCase):
     """Replay balance on real captures and check every proposal is sane."""
 
     FIXTURES: ClassVar = [
+        "ceph1-16-down-network-flapping",
         "ceph1-resumed-backfills-exact-progress",
         "ceph2-37-filling-with-partial-backfills",
         "ceph2-just-added-ceph2-38-all-pgs-pinned-in-place-no-backfills",

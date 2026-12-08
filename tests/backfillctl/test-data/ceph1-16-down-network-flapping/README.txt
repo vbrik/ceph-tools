@@ -18,3 +18,5 @@ degraded, 3000 undersized), 2 of them backfill_toofull; 3.18% of objects
 degraded, 0.34% misplaced; recovery 8.4 GiB/s, 4.44k objects/s.
 backfill_positions.json holds the positions of all 3013 remapped PGs;
 'show-backfill' counts 3523 copy movements.
+
+tests/backfillctl/test_balance.py replays it (FixtureInvariantTest).
