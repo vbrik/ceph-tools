@@ -151,20 +151,28 @@ def print_progress_note(progress: Iterable[tuple[float | None, bool]]) -> None:
 
 
 def print_progress_held(max_pct: float, held: "ProgressHeld") -> None:
-    """Report on stderr how many PGs --max-progress left running, and why,
-    naming the first few of each (named_list).
+    """Report on stderr the shards --max-progress kept running, if any: how
+    many, and the first few PGs' (named_list of pg_entries).
     """
     groups = [
         (held.past, f"further than {max_pct:g}%"),
         (held.estimated, "with progress only from Ceph's counters"),
     ]
-    clauses = [
-        f"{len(pgids)} PG(s) {why} ({named_list(pgids)})"
-        for pgids, why in groups
-        if pgids
-    ]
+    clauses = []
+    for pins, why in groups:
+        if pins:
+            entries = pg_entries((c.pgid, c.shard) for c in pins)
+            clauses.append(
+                f"{len(pins)} shard(s) in {len(entries)} PG(s) {why} "
+                f"({named_list(entries)})"
+            )
     if clauses:
-        stderr_para("NOTE: --max-progress left running " + "; ".join(clauses) + ".")
+        stderr_para(
+            "NOTE: --max-progress kept running "
+            + "; ".join(clauses)
+            + ". Pinning other shards of the same PGs does not cost these their "
+            "progress: they resume where they were once the PG re-peers."
+        )
 
 
 # What a failed 'pg query' costs (print_query_failed's effect): PROGRESS
@@ -369,24 +377,27 @@ def print_pin_summary(
         print("    " + ", ".join(pgs), file=sys.stderr)
 
 
+def pg_entries(shards: "Iterable[tuple[str, int | str]]") -> list[str]:
+    """Merge (pgid, shard) into one entry per PG, in order of first appearance,
+    e.g. ['24.d7(1,4)', '7.2']: a replicated PG's shards ('-') are left out.
+    """
+    by_pg: dict[str, list[str]] = {}
+    for pgid, shard in shards:
+        listed = by_pg.setdefault(pgid, [])
+        if shard != "-":
+            listed.append(str(shard))
+    return [f"{pgid}({','.join(s)})" if s else pgid for pgid, s in by_pg.items()]
+
+
 def skipped_by_reason(skipped: "Iterable[Skipped]") -> dict[str, list[str]]:
     """Group skipped shards by reason, in order of first appearance.
 
-    Returns {reason: PG entries}, e.g. ['24.d7(1,4)', '7.2']: a PG's shards
-    are merged into one entry; a replicated PG's ('-') are left out.
+    Returns {reason: PG entries} (pg_entries).
     """
-    groups: dict[str, dict[str, list[str]]] = {}
+    groups: dict[str, list[tuple[str, int | str]]] = {}
     for s in skipped:
-        shards = groups.setdefault(s.reason, {}).setdefault(s.pgid, [])
-        if s.shard != "-":
-            shards.append(str(s.shard))
-    return {
-        reason: [
-            f"{pgid}({','.join(shards)})" if shards else pgid
-            for pgid, shards in pgs.items()
-        ]
-        for reason, pgs in groups.items()
-    }
+        groups.setdefault(s.reason, []).append((s.pgid, s.shard))
+    return {reason: pg_entries(shards) for reason, shards in groups.items()}
 
 
 def print_pin_footer(

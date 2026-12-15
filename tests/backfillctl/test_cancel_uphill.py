@@ -515,22 +515,33 @@ class ExactProgressTest(unittest.TestCase):
 class MaxProgressTest(unittest.TestCase):
     """--max-progress on the captures with and without backfill positions."""
 
-    def test_only_pgs_at_or_below_the_threshold_are_pinned(self):
-        everything = plan_from_state(cu, FIXTURE_RESUMED).cancellations
+    FIXTURE = FIXTURE_RESUMED
+
+    def test_pins_only_shards_at_or_below_the_threshold(self):
         result = plan_from_state(cu, FIXTURE_RESUMED, "--max-progress", "50")
         self.assertTrue(result.cancellations)
         self.assertTrue(all(c.progress_pct <= 50 for c in result.cancellations))
-        self.assertIn("18.1d", result.held.past)  # 98.2%
+        self.assertIn("18.1d", {c.pgid for c in result.held.past})  # 98.2%
         self.assertEqual(result.held.estimated, [])
-        # Every PG pinned without the filter is pinned or held with it. Not
-        # equal: held before avoid_chains, a PG it would drop may be held.
+
+    def test_each_unfiltered_pin_is_pinned_held_or_reported(self):
+        everything = plan_from_state(cu, self.FIXTURE)
+        result = plan_from_state(cu, self.FIXTURE, "--max-progress", "50")
+        shards = lambda items: {(i.pgid, i.shard) for i in items}
         self.assertLessEqual(
-            {c.pgid for c in everything},
-            {c.pgid for c in result.cancellations} | set(result.held.past),
+            shards(everything.cancellations),
+            shards(result.cancellations)
+            | shards(result.held.past + result.held.estimated)
+            | shards(result.skipped)
+            | {
+                (c.pgid, c.shard)
+                for c in everything.cancellations
+                if c.pgid in result.chained
+            },
         )
 
-    def test_filters_json_output_too(self):
-        # JSON has no PROGRESS column, but the filter still needs the queries.
+    def test_holds_json_output_too(self):
+        # JSON has no PROGRESS column, but holding still needs the queries.
         result = plan_from_state(
             cu, FIXTURE_RESUMED, "--max-progress", "50", "--pgremapper-mappings"
         )
@@ -544,7 +555,7 @@ class MaxProgressTest(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         text = flat(err.getvalue())
         self.assertNotIn("No uphill backfills", text)
-        self.assertIn("NOTE: --max-progress left", text)
+        self.assertIn("NOTE: --max-progress kept running", text)
         self.assertIn("progress only from Ceph's counters", text)
 
 

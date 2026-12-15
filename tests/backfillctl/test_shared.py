@@ -22,7 +22,17 @@ import unittest
 from typing import ClassVar
 from unittest import mock
 
-from _support import NONE, FakeStore, real_query_backfill_positions, shared
+from _support import (
+    EC_POOL_DETAIL,
+    EC_PROFILES,
+    NONE,
+    REP_POOL_DETAIL,
+    RULES,
+    FakeStore,
+    pg_stat,
+    real_query_backfill_positions,
+    shared,
+)
 
 
 def pg(num_objects: int, misplaced: int = 0, degraded: int = 0) -> dict:
@@ -381,35 +391,117 @@ class WithExactProgressTest(unittest.TestCase):
         )
 
 
-class FilterByProgressTest(unittest.TestCase):
-    """--max-progress: a PG is cancelled only if every pin is exactly <= PCT."""
+class HoldByProgressTest(unittest.TestCase):
+    """--max-progress: each pin is judged by its own progress."""
 
     @staticmethod
     def pin(pgid, shard, pct, exact=True):
         return shared.Cancellation(pgid, shard, 1, 2, 0, "s", pct, progress_exact=exact)
 
-    def test_pg_is_judged_by_all_its_pins(self):
-        cancellations = [
-            self.pin("1.1", 0, 10.0),
-            self.pin("1.1", 1, 20.0),  # at the threshold: kept
-            self.pin("1.2", 0, 5.0),
-            self.pin("1.2", 1, 20.1),  # one pin past it holds the whole PG
-            self.pin("1.3", 0, 0.0),
-            self.pin("1.3", 1, 0.0, exact=False),  # an estimate holds it too
-            self.pin("1.4", "-", None, exact=False),  # no progress at all
-            self.pin("1.5", 0, 90.0),
-            self.pin("1.5", 1, 1.0, exact=False),  # past beats estimated
-        ]
-        kept, held = shared.filter_by_progress(cancellations, 20.0)
-        self.assertEqual([(c.pgid, c.shard) for c in kept], [("1.1", 0), ("1.1", 1)])
-        self.assertEqual(held, shared.ProgressHeld(["1.2", "1.5"], ["1.3", "1.4"]))
+    def test_each_pin_on_its_own(self):
+        at, past = self.pin("1.1", 0, 20.0), self.pin("1.1", 1, 20.1)
+        estimate = self.pin("1.1", 2, 0.0, exact=False)  # may be far along
+        unknown = self.pin("1.2", "-", None, exact=False)
+        below = self.pin("1.3", 0, 5.0)
+        held = shared.hold_by_progress([at, past, estimate, unknown, below], 20.0)
+        # at the threshold is not held, nor are a held pin's PG-mates
+        self.assertEqual(held, shared.ProgressHeld([past], [estimate, unknown]))
+        self.assertEqual(held.keys(), {("1.1", 1, 1), ("1.1", 2, 1), ("1.2", "-", 1)})
 
-    def test_zero_keeps_only_backfills_not_started(self):
-        kept, held = shared.filter_by_progress(
+    def test_zero_holds_every_backfill_started(self):
+        held = shared.hold_by_progress(
             [self.pin("1.1", 0, 0.0), self.pin("1.2", 0, 0.1)], 0.0
         )
-        self.assertEqual([c.pgid for c in kept], ["1.1"])
-        self.assertEqual(held.past, ["1.2"])
+        self.assertEqual([c.pgid for c in held.past], ["1.2"])
+
+
+class CountAsArrivedTest(unittest.TestCase):
+    def test_ec_shard_takes_its_up_osd(self):
+        acting, ec_held = shared.count_as_arrived([10, 11, 2], [20, 21, 2], [(0, 10)])
+        self.assertEqual((acting, ec_held), ([10, 21, 2], {0}))
+
+    def test_replica_replaces_a_departing_osd(self):
+        acting, ec_held = shared.count_as_arrived([10, 11, 3], [20, 21, 3], [("-", 10)])
+        self.assertEqual((sorted(acting), ec_held), ([3, 10, 21], set()))
+
+    def test_replica_with_none_departing_is_added(self):
+        acting, _ = shared.count_as_arrived([10, 2, 3], [2, 3], [("-", 10)])
+        self.assertEqual(sorted(acting), [2, 3, 10])
+
+    def test_nothing_held_leaves_acting_alone(self):
+        acting = [20, 21, 2]
+        self.assertEqual(
+            shared.count_as_arrived([10, 11, 2], acting, []), (acting, set())
+        )
+
+
+class PlanWithProgressTest(unittest.TestCase):
+    """--max-progress through plan_with_progress, on cancel-backfill's planner
+    (no --osds): positions put each target at MAX (100%) or MIN (0%).
+    """
+
+    # Positions are read against pg_num.
+    POOLS: ClassVar[dict] = {19: EC_POOL_DETAIL, 7: {**REP_POOL_DETAIL, "pg_num": 16}}
+
+    def plan(self, pgs, positions, osd_host=None, max_pct=50.0):
+        from backfillctl import cancel_backfill as cb
+
+        def replan(held):
+            return cb.plan_cancellations(
+                pgs, self.POOLS, EC_PROFILES, set(), osd_host or {}, RULES, held=held
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, shared.BACKFILL_POSITIONS_FILE).write_text(
+                json.dumps(positions)
+            )
+            store = FakeStore({}, load_dir=pathlib.Path(tmp))
+            return shared.plan_with_progress(
+                store, replan, pgs, self.POOLS, max_pct, want_progress=False
+            )
+
+    def test_only_the_shard_further_along_keeps_running(self):
+        pg = pg_stat("19.1", [10, 11, 2, 3, 4, 5], [20, 21, 2, 3, 4, 5])
+        cancellations, skipped, held = self.plan(
+            [pg], {"19.1": {"10(0)": "MAX", "11(1)": "MIN"}}
+        )
+        self.assertEqual([(c.shard, c.up_osd) for c in cancellations], [(1, 11)])
+        self.assertEqual([(c.shard, c.up_osd) for c in held.past], [(0, 10)])
+        self.assertEqual((held.estimated, skipped), ([], []))
+
+    def test_shard_needing_a_held_companion_keeps_running_too(self):
+        # Pinning shard 1 back to osd.21 puts it on host a with shard 0's
+        # target osd.10, so shard 0 would have to be pinned too; it is held.
+        pg = pg_stat("19.1", [10, 11, 2, 3, 4, 5], [20, 21, 2, 3, 4, 5])
+        cancellations, skipped, held = self.plan(
+            [pg], {"19.1": {"10(0)": "MAX", "11(1)": "MIN"}}, {10: "a", 21: "a"}
+        )
+        self.assertEqual(cancellations, [])
+        self.assertEqual([c.shard for c in held.past], [0])
+        (skip,) = skipped
+        self.assertEqual((skip.pgid, skip.shard), ("19.1", 1))
+        self.assertIn("--max-progress keeps running", skip.reason)
+        self.assertIn("shard 0 would have to be pinned too", skip.example)
+
+    def test_counter_estimates_keep_running(self):
+        pg = pg_stat("19.1", [10, 11, 2, 3, 4, 5], [20, 21, 2, 3, 4, 5])
+        cancellations, _, held = self.plan([pg], {"19.1": {"11(1)": "MIN"}})
+        self.assertEqual([c.shard for c in cancellations], [1])
+        self.assertEqual([c.shard for c in held.estimated], [0])
+
+    def test_replicas_on_their_own(self):
+        pg = pg_stat("7.1", [10, 11, 3], [20, 21, 3])
+        cancellations, _, held = self.plan([pg], {"7.1": {"10": "MAX", "11": "MIN"}})
+        self.assertEqual([(c.up_osd, c.acting_osd) for c in cancellations], [(11, 21)])
+        self.assertEqual([c.up_osd for c in held.past], [10])
+
+    def test_without_max_progress_nothing_is_held(self):
+        pg = pg_stat("19.1", [10, 11, 2, 3, 4, 5], [20, 21, 2, 3, 4, 5])
+        cancellations, _, held = self.plan(
+            [pg], {"19.1": {"10(0)": "MAX", "11(1)": "MIN"}}, max_pct=None
+        )
+        self.assertEqual(len(cancellations), 2)
+        self.assertIsNone(held)
 
 
 class PinTotalsTest(unittest.TestCase):

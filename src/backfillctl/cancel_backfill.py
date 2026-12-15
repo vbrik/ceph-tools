@@ -11,9 +11,17 @@ want. Without --osds, this stops every backfill it can pin, so you can let
 them through selectively.
 
 Remove the entries of backfills you want to keep, or pass their PGs to
---exclude-pgs. Cancelling a running backfill discards its progress; to keep
-those well along, --max-progress cancels only PGs whose every pin is at most
-that far. Every pin counts, companions and blockers too.
+--exclude-pgs. Cancelling a backfill discards what it has copied, but only
+for the shards pinned: pinning re-peers the PG, and its other backfills
+resume where they were.
+
+--max-progress PCT pins only the shards whose backfill has copied at most
+PCT%, by its position in 'ceph pg query'; the rest keep running, even in a
+PG some of whose shards are pinned. A shard whose progress comes only from
+Ceph's counters keeps running too: the counters can read near 0 for a
+backfill far along. Every pin is judged, companions and blockers included, so a shard
+whose pin would need a companion that keeps running keeps running too; it
+is listed with the shards that cannot be pinned.
 
 pgremapper cannot apply chained pairs (A->B, B->C). Without --osds, the last
 pin of a chain is kept and the backfills before it keep running; with
@@ -82,6 +90,7 @@ from backfillctl.shared import (
     KIB,
     POOL_TYPE_ERASURE,
     Cancellation,
+    CopyKey,
     HelpFormatter,
     Pair,
     PgidFilter,
@@ -99,6 +108,7 @@ from backfillctl.shared import (
     check_osds_exist,
     close_pins,
     copies_moving,
+    count_as_arrived,
     fetch_backfill_positions,
     fetch_crush_rules,
     fetch_ec_profiles,
@@ -107,9 +117,9 @@ from backfillctl.shared import (
     fetch_pools,
     fetch_remapped_pg_stats,
     fetch_upmap_items,
-    filter_by_progress,
     format_row,
     format_utilization,
+    held_by_pg,
     is_erasure,
     is_real_osd,
     live_pairs,
@@ -119,6 +129,7 @@ from backfillctl.shared import (
     pgid_pool_id,
     pgid_sort_key,
     pin_replica,
+    plan_with_progress,
     print_pgremapper_mappings,
     print_table,
     print_upmap_commands,
@@ -127,7 +138,6 @@ from backfillctl.shared import (
     shard_size_bytes,
     skipped_sort_key,
     slot,
-    with_exact_progress,
 )
 
 # Live runs read pg_ls_remapped; --load-state filters pg_dump_pgs instead
@@ -305,13 +315,18 @@ def arrival_projection(
 
 
 def cancel_whole_pg(
-    up: list, acting: list, is_ec: bool, osd_host: dict[int, str]
+    up: list,
+    acting: list,
+    is_ec: bool,
+    osd_host: dict[int, str],
+    held: frozenset[int] | set[int] = frozenset(),
 ) -> tuple[list[tuple["int | str", int, int]], list[tuple["int | str", str, str]]]:
     """Pin every moving shard of a PG back to its acting OSD (no --osds).
 
     Returns (moves, skipped): moves are (shard, up_osd, acting_osd) in apply
     order (order_moves); skipped are (shard, reason, example). All-or-nothing
-    per PG.
+    per PG. held: EC shards --max-progress keeps running, already counted as
+    arrived in acting (count_as_arrived), for close_pins.
 
     Replicated OSDs are paired in sorted order: with every replica pinned,
     any pairing restores the acting set.
@@ -328,7 +343,7 @@ def cancel_whole_pg(
                 pins[i] = current
         if not pins:
             return [], skipped
-        closed, refusal = close_pins(up, acting, pins, osd_host)
+        closed, refusal = close_pins(up, acting, pins, osd_host, held)
         moves = []
         if refusal is None:
             moves, refusal = order_moves([(s, up[s], a) for s, a in closed.items()])
@@ -367,6 +382,7 @@ def plan_cancellations(
     pin_blockers: bool = False,
     exclude_pgs: frozenset[str] | set[str] = frozenset(),
     positions: dict[str, dict[str, str]] | None = None,
+    held: frozenset[CopyKey] = frozenset(),
 ) -> tuple[list[Cancellation], list[Skipped]]:
     """Return (cancellations, skipped) for the backfills into osds, in PG order.
 
@@ -375,7 +391,10 @@ def plan_cancellations(
     (close_pins), all or none, and, with pin_blockers, its blockers
     (find_blockers). A blocker that cannot be pinned is skipped; the
     requested pins stay. PGs in exclude_pgs are ignored. positions: the
-    backfill positions of pg_stats, for the blockers' projection.
+    backfill positions of pg_stats, for the blockers' projection. held: the
+    copies --max-progress keeps running (hold_by_progress), counted as
+    arrived (count_as_arrived), so never pinned; the projection still counts
+    them.
 
     Exits with an error if a pool is unknown or its failure domain is not
     host.
@@ -399,6 +418,7 @@ def plan_cancellations(
     check_known_pools(pgids, pools, which)
     check_host_failure_domain(pgids, pools, crush_rules, which)
 
+    held_in = held_by_pg(held)
     cancellations, skipped = [], []
     for pg in pg_stats:
         up, acting = pg["up"], pg["acting"]
@@ -409,8 +429,9 @@ def plan_cancellations(
         progress = pg_progress_pct(
             pg, copies_moving(up, acting, is_ec, pool.get("size", 0))
         )
+        acting, ec_held = count_as_arrived(up, acting, held_in.get(pgid, []))
         if not osds:
-            moves, unpinnable = cancel_whole_pg(up, acting, is_ec, osd_host)
+            moves, unpinnable = cancel_whole_pg(up, acting, is_ec, osd_host, ec_held)
             skipped.extend(Skipped(pgid, *u) for u in unpinnable)
             cancellations.extend(
                 Cancellation(pgid, s, from_osd, to_osd, size, pg["state"], progress)
@@ -429,7 +450,7 @@ def plan_cancellations(
         moves = []
         if is_ec:
             resolved, refusal = close_pins(
-                up, acting, {s: a for s, _, a in pins}, osd_host
+                up, acting, {s: a for s, _, a in pins}, osd_host, ec_held
             )
             if refusal is None and blockers_enabled:
                 for blocker in find_blockers(
@@ -438,7 +459,7 @@ def plan_cancellations(
                     if blocker in resolved:  # already pulled in as a companion
                         continue
                     trial = {**resolved, blocker: acting[blocker]}
-                    closed, blocked = close_pins(up, acting, trial, osd_host)
+                    closed, blocked = close_pins(up, acting, trial, osd_host, ec_held)
                     if blocked is None:
                         _, blocked = order_moves(
                             [(s, up[s], a) for s, a in closed.items()]
@@ -606,30 +627,30 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
         if args.pin_blockers and backfillfull_pct is not None
         else None
     )
-    cancellations, skipped = plan_cancellations(
+    # Before avoid_chains: which pins chain depends on which are held.
+    cancellations, skipped, held = plan_with_progress(
+        store,
+        lambda held: plan_cancellations(
+            pg_stats,
+            pools,
+            ec_profiles,
+            osds,
+            osd_host,
+            crush_rules,
+            osd_df,
+            backfillfull_pct,
+            args.pin_blockers,
+            exclude_pgs,
+            positions,
+            held,
+        ),
         pg_stats,
         pools,
-        ec_profiles,
-        osds,
-        osd_host,
-        crush_rules,
-        osd_df,
-        backfillfull_pct,
-        args.pin_blockers,
-        exclude_pgs,
-        positions,
+        args.max_progress,
+        # JSON and commands have no PROGRESS: skip the queries unless holding.
+        want_progress=not (args.pgremapper_mappings or args.upmap_commands),
+        positions=positions,
     )
-    # JSON and commands have no PROGRESS: skip the queries unless filtering.
-    held = None
-    if args.max_progress is not None or not (
-        args.pgremapper_mappings or args.upmap_commands
-    ):
-        cancellations = with_exact_progress(
-            store, cancellations, pg_stats, pools, positions
-        )
-    # Before avoid_chains: which pins chain depends on which PGs are pinned.
-    if args.max_progress is not None:
-        cancellations, held = filter_by_progress(cancellations, args.max_progress)
     # Without --osds every pin is wanted for itself, so a chain's last pin
     # stays even when the one before it cannot.
     upmap_items = fetch_upmap_items(store)

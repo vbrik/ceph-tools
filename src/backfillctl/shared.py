@@ -864,14 +864,15 @@ def add_exclude_pgs_arg(parser: argparse.ArgumentParser):
 
 
 def add_max_progress_arg(parser: argparse.ArgumentParser):
-    """Add --max-progress (see filter_by_progress)."""
+    """Add --max-progress (see hold_by_progress)."""
     parser.add_argument(
         "--max-progress",
         type=percentage_points,
         metavar="PCT",
-        help="Cancel only PGs whose every pinned shard has copied at most PCT%% "
-        "by its backfill position. A PG with a shard further along, or with "
-        "progress only from Ceph's counters, keeps running.",
+        help="Pin only shards whose backfill has copied at most PCT%%, by its "
+        "position. The rest keep running, and keep their progress even where "
+        "other shards of their PG are pinned. A shard with progress only from "
+        "Ceph's counters keeps running.",
     )
 
 
@@ -1291,34 +1292,72 @@ def with_exact_progress(
     return result
 
 
+# A moving copy (EC shard or replica) as (pgid, shard, up_osd); shard is '-'
+# for replicated pools.
+CopyKey = tuple[str, int | str, int]
+
+
 class ProgressHeld(NamedTuple):
-    """PGs that filter_by_progress left running, in PG order."""
+    """Pins that --max-progress keeps running (hold_by_progress), in PG order."""
 
-    past: list[str]  # a pin's exact progress is above the threshold
-    estimated: list[str]  # otherwise, a pin's progress is not exact
+    past: list[Cancellation]  # exact progress above the threshold
+    estimated: list[Cancellation]  # progress not exact: from counters, or none
+
+    def keys(self) -> frozenset[CopyKey]:
+        """Return the held copies, as plan_cancellations' held takes them."""
+        return frozenset(
+            (c.pgid, c.shard, c.up_osd) for c in self.past + self.estimated
+        )
 
 
-def filter_by_progress(
-    cancellations: list[Cancellation], max_pct: float
-) -> tuple[list[Cancellation], ProgressHeld]:
-    """Keep the PGs all of whose pins have exact progress at most max_pct.
+def hold_by_progress(cancellations: list[Cancellation], max_pct: float) -> ProgressHeld:
+    """Return the pins whose own progress is not exactly at most max_pct.
 
-    Per PG, since a PG's pins go together. Counter estimates can read near 0
-    for a backfill far along, so a PG with one is held, not judged by it.
-    cancellations need progress from with_exact_progress.
+    Per shard: pinning a shard re-peers its PG, but the PG's other backfills
+    resume from their targets' last_backfill, so they keep their progress.
+    Counter estimates can read near 0 for a backfill far along, so a pin
+    with one is held, not judged by it. cancellations need progress from
+    with_exact_progress.
     """
-    by_pg: dict[str, list[Cancellation]] = {}
+    held = ProgressHeld([], [])
     for c in cancellations:
-        by_pg.setdefault(c.pgid, []).append(c)
-    kept, held = [], ProgressHeld([], [])
-    for pgid, cs in by_pg.items():
-        if any(c.progress_exact and c.progress_pct > max_pct for c in cs):
-            held.past.append(pgid)
-        elif not all(c.progress_exact and c.progress_pct is not None for c in cs):
-            held.estimated.append(pgid)
+        if not c.progress_exact or c.progress_pct is None:
+            held.estimated.append(c)
+        elif c.progress_pct > max_pct:
+            held.past.append(c)
+    return held
+
+
+def held_by_pg(held: Iterable[CopyKey]) -> dict[str, list[tuple[int | str, int]]]:
+    """Group held copies by PG, as {pgid: [(shard, up_osd)]}."""
+    by_pg: dict[str, list[tuple[int | str, int]]] = {}
+    for pgid, shard, up_osd in held:
+        by_pg.setdefault(pgid, []).append((shard, up_osd))
+    return by_pg
+
+
+def count_as_arrived(
+    up: list, acting: list, held: list[tuple[int | str, int]]
+) -> tuple[list, set[int]]:
+    """Return (acting with the held copies (shard, up_osd) counted as arrived,
+    the held EC shards, for close_pins).
+
+    Planning on the result sees them as not moving, so it proposes no pin for
+    them. A held replica takes the place of a departing OSD, any one: each
+    has a full copy.
+    """
+    ec_held = {shard for shard, _ in held if shard != "-"}
+    acting = list(acting)
+    for shard, up_osd in held:
+        if shard != "-":
+            acting[shard] = up_osd
+            continue
+        departing = sorted(real_osd_set(acting) - real_osd_set(up))
+        if departing:
+            acting[acting.index(departing[0])] = up_osd
         else:
-            kept.extend(cs)
-    return kept, held
+            acting.append(up_osd)
+    return acting, ec_held
 
 
 class Skipped(NamedTuple):
@@ -1328,6 +1367,48 @@ class Skipped(NamedTuple):
     shard: "int | str"
     reason: str  # the same for every PG, to group them under
     example: str = ""  # this PG's case: what pinning it would do
+
+
+def plan_with_progress(
+    store: "SnapshotStore",
+    replan: Callable[[frozenset[CopyKey]], tuple[list[Cancellation], list[Skipped]]],
+    pg_stats: list[dict],
+    pools: dict[int, dict],
+    max_pct: float | None,
+    want_progress: bool,
+    positions: dict[str, dict[str, str]] | None = None,
+) -> tuple[list[Cancellation], list[Skipped], ProgressHeld | None]:
+    """Plan a cancel command's pins, with progress if wanted or max_pct is given.
+
+    replan(held) is the command's plan_cancellations, returning
+    (cancellations, skipped). With max_pct (--max-progress), the pins
+    hold_by_progress picks are planned again as held, so they keep running,
+    and so do the pins that would need one of them as a companion (skipped,
+    see close_pins). positions: those of the proposed PGs, if already
+    fetched; one 'pg query' per PG serves both plans.
+
+    Returns (cancellations, skipped, held); held is None without max_pct.
+    """
+    cancellations, skipped = replan(frozenset())
+    if max_pct is None and not want_progress:
+        return cancellations, skipped, None
+    if positions is None:
+        positions = fetch_backfill_positions(store, {c.pgid for c in cancellations})
+    cancellations = with_exact_progress(
+        store, cancellations, pg_stats, pools, positions
+    )
+    if max_pct is None:
+        return cancellations, skipped, None
+    held = ProgressHeld([], [])
+    # Until no pin is past max_pct. Holding only takes pins away, so this
+    # ends, and positions covers the PGs still pinned.
+    while (more := hold_by_progress(cancellations, max_pct)).keys():
+        held = ProgressHeld(held.past + more.past, held.estimated + more.estimated)
+        cancellations, skipped = replan(held.keys())
+        cancellations = with_exact_progress(
+            store, cancellations, pg_stats, pools, positions
+        )
+    return cancellations, skipped, held
 
 
 class PinTotals(NamedTuple):
@@ -1369,7 +1450,11 @@ class PinRefusal(NamedTuple):
 
 
 def close_pins(
-    up: list, acting: list, pins: dict[int, int], osd_host: dict[int, str]
+    up: list,
+    acting: list,
+    pins: dict[int, int],
+    osd_host: dict[int, str],
+    held: frozenset[int] | set[int] = frozenset(),
 ) -> tuple[dict[int, int], PinRefusal | None]:
     """Extend pins ({shard: acting_osd}) until the resulting up set is valid.
 
@@ -1383,7 +1468,8 @@ def close_pins(
     the PG's backfills finish.
 
     Returns (pins, None), given pins first, or ({}, refusal) if a clashing
-    shard cannot be pinned (not moving, or no acting OSD).
+    shard cannot be pinned: not moving, no acting OSD, or in held, the shards
+    --max-progress keeps running (count_as_arrived).
     """
     pins = dict(pins)
     while True:
@@ -1396,6 +1482,17 @@ def close_pins(
                 if not same_place(new_up[i], other, osd_host):
                     continue
                 companion = slot(acting, j)
+                if j in held:
+                    return {}, PinRefusal(
+                        "an acting OSD shares a host with another shard, which "
+                        "--max-progress keeps running",
+                        f"acting osd.{new_up[i]} shares a host with shard {j} "
+                        f"(osd.{other}), which --max-progress keeps running",
+                        f"pinning shard {i} back to osd.{new_up[i]} would put it on "
+                        f"{place_of(new_up[i], osd_host)} with shard {j} "
+                        f"(osd.{other}), so shard {j} would have to be pinned too, "
+                        "but --max-progress keeps it running. " + HOST_CLASH_EFFECT,
+                    )
                 if companion is None or companion == up[j]:
                     why = "has no acting OSD" if companion is None else "is not moving"
                     return {}, PinRefusal(

@@ -1141,19 +1141,38 @@ class ParseArgsCliTest(unittest.TestCase):
 
 
 class MaxProgressTest(unittest.TestCase):
-    """--max-progress on a capture with backfill positions (see its README.txt)."""
+    """--max-progress on a capture with backfill positions (see its README.txt).
+    Per-shard cases with mixed progress in one PG are in test_shared.
+    """
 
     FIXTURE = TEST_DATA / "ceph1-resumed-backfills-exact-progress"
 
-    def test_whole_pgs_at_or_below_the_threshold_are_pinned(self):
+    def test_pins_only_shards_at_or_below_the_threshold(self):
         result = plan_from_state(cb, self.FIXTURE, "--max-progress", "50")
         self.assertTrue(result.cancellations)
-        self.assertTrue(all(c.progress_pct <= 50 for c in result.cancellations))
-        self.assertIn("18.1d", result.held.past)  # 98.2%
-        self.assertFalse({c.pgid for c in result.cancellations} & set(result.held.past))
+        self.assertTrue(
+            all(c.progress_exact and c.progress_pct <= 50 for c in result.cancellations)
+        )
+        self.assertIn("18.1d", {c.pgid for c in result.held.past})  # 98.2%
+        self.assertTrue(all(c.progress_pct > 50 for c in result.held.past))
 
-    def test_blockers_count(self):
-        # Every pin of a PG counts, so a PG is held if any of them is past.
+    def test_each_unfiltered_pin_is_pinned_held_or_reported(self):
+        everything = plan_from_state(cb, self.FIXTURE)
+        result = plan_from_state(cb, self.FIXTURE, "--max-progress", "50")
+        shards = lambda items: {(i.pgid, i.shard) for i in items}
+        self.assertLessEqual(
+            shards(everything.cancellations),
+            shards(result.cancellations)
+            | shards(result.held.past + result.held.estimated)
+            | shards(result.skipped)
+            | {
+                (c.pgid, c.shard)
+                for c in everything.cancellations
+                if c.pgid in result.chained
+            },
+        )
+
+    def test_blockers_and_companions_are_judged_too(self):
         result = plan_from_state(
             cb, self.FIXTURE, "--osds", "38", "--pin-blockers", "--max-progress", "50"
         )
@@ -1166,7 +1185,7 @@ class MaxProgressTest(unittest.TestCase):
             cb.run(args)
         text = flat(err.getvalue())
         self.assertNotIn("No backfills", text)
-        self.assertIn("NOTE: --max-progress left", text)
+        self.assertIn("NOTE: --max-progress kept running", text)
 
 
 def osd_df_node(osd_id, util, kb=1_000_000):

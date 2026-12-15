@@ -96,16 +96,27 @@ class ProgressNoteTest(unittest.TestCase):
 
 
 class ProgressHeldNoteTest(unittest.TestCase):
-    def test_counts_each_group_and_names_its_first_few(self):
-        past = [f"1.{i}" for i in range(messages.MAX_NAMED + 2)]
-        held = shared.ProgressHeld(past, ["2.1"])
+    @staticmethod
+    def pin(pgid, shard):
+        return shared.Cancellation(pgid, shard, 1, 2, 0, "s", 90.0)
+
+    def test_counts_shards_and_names_their_pgs(self):
+        past = [self.pin("1.1", 0), self.pin("1.1", 4), self.pin("7.2", "-")]
+        held = shared.ProgressHeld(past, [self.pin("2.1", 3)])
         self.assertEqual(
             stderr_of(messages.print_progress_held, 20.0, held),
-            f"NOTE: --max-progress left running {len(past)} PG(s) further than "
-            f"20% ({messages.named_list(past)}); 1 PG(s) with progress only "
-            "from Ceph's counters (2.1).",
+            "NOTE: --max-progress kept running 3 shard(s) in 2 PG(s) further than "
+            "20% (1.1(0,4), 7.2); 1 shard(s) in 1 PG(s) with progress only from "
+            "Ceph's counters (2.1(3)). Pinning other shards of the same PGs does not cost these "
+            "their progress: they resume where they were once the PG re-peers.",
         )
-        self.assertIn(", and 2 more)", messages.named_list(past) + ")")
+
+    def test_names_at_most_max_named_pgs(self):
+        past = [self.pin(f"1.{i}", 0) for i in range(messages.MAX_NAMED + 2)]
+        text = stderr_of(
+            messages.print_progress_held, 20.0, shared.ProgressHeld(past, [])
+        )
+        self.assertIn(", and 2 more)", text)
 
     def test_silent_when_nothing_held(self):
         held = shared.ProgressHeld([], [])

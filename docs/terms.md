@@ -39,7 +39,10 @@ backfill under way adds only what it has yet to copy, by its position in
 
 **Pin.** A pair *up OSD → acting OSD*: it sends a moving shard back to where
 its data is, cancelling its backfill. A cancelled backfill loses its
-progress.
+progress, but only the pinned shard's: pinning re-peers the PG, and its
+other backfills resume from their targets' saved position
+(`last_backfill`). So a PG's shards can be pinned one by one, as
+`--max-progress` does; only companions must go together.
 
 **Requested, companion, blocker.** The *role* of a proposal (the JSON's
 `role` key):

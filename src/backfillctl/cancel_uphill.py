@@ -6,7 +6,7 @@ OSD change.
 
 Each uphill shard is pinned to the OSD that holds it now, with any companions
 it needs (see cancel-backfill). A PG's uphill shards are pinned together or
-not at all.
+not at all, leaving aside those --max-progress keeps running.
 
 A destination's utilization includes what the backfill has copied so far,
 while the source keeps its copy until the PG is clean, so a move can look
@@ -14,7 +14,9 @@ uphill once partly done. --min-delta filters out such small differences.
 
 A PG whose pins would chain is left out (see cancel-backfill).
 
---max-progress keeps backfills well along running, as in cancel-backfill.
+--max-progress PCT keeps running the shards whose backfill has copied more
+than PCT%, while still pinning the PG's other uphill shards; see
+cancel-backfill.
 
 Apply the output as with cancel-backfill. Turn off the upmap balancer ('ceph
 balancer off') for as long as the pins should hold, or it may undo them.
@@ -39,6 +41,7 @@ from backfillctl.shared import (
     COLUMNS,
     POOL_TYPE_ERASURE,
     Cancellation,
+    CopyKey,
     HelpFormatter,
     Pair,
     PgidFilter,
@@ -55,6 +58,7 @@ from backfillctl.shared import (
     check_known_pools,
     close_pins,
     copies_moving,
+    count_as_arrived,
     ec_shard_moves,
     fetch_crush_rules,
     fetch_ec_profiles,
@@ -63,8 +67,8 @@ from backfillctl.shared import (
     fetch_pools,
     fetch_remapped_pg_stats,
     fetch_upmap_items,
-    filter_by_progress,
     format_row,
+    held_by_pg,
     live_pairs,
     order_moves,
     percentage_points,
@@ -72,13 +76,13 @@ from backfillctl.shared import (
     pgid_pool_id,
     pgid_sort_key,
     pin_replica,
+    plan_with_progress,
     print_pgremapper_mappings,
     print_table,
     print_upmap_commands,
     real_osd_set,
     shard_size_bytes,
     skipped_sort_key,
-    with_exact_progress,
 )
 
 # Same as cancel-backfill's.
@@ -196,12 +200,15 @@ def plan_cancellations(
     osd_df: dict[int, dict],
     exclude_pgs: frozenset[str] | set[str] = frozenset(),
     min_delta: float = 1.0,
+    held: frozenset[CopyKey] = frozenset(),
 ) -> tuple[list[Cancellation], list[Skipped]]:
     """Return (cancellations, skipped) for every PG's uphill shards.
 
     A PG's uphill shards (find_uphill_shards) are pinned in one close_pins
     pass, so companions and chain order stay consistent; if that fails, all
-    of them are skipped. PGs in exclude_pgs are ignored.
+    of them are skipped. PGs in exclude_pgs are ignored. held: the copies
+    --max-progress keeps running (hold_by_progress), counted as arrived
+    (count_as_arrived), so never pinned.
 
     Exits with an error if a pool is unknown or its failure domain is not
     host.
@@ -211,6 +218,7 @@ def plan_cancellations(
     check_known_pools(pgids, pools, "remapped PGs")
     check_host_failure_domain(pgids, pools, crush_rules, "remapped PGs")
 
+    held_in = held_by_pg(held)
     cancellations, skipped = [], []
     for pg in pg_stats:
         up, acting = pg["up"], pg["acting"]
@@ -221,6 +229,7 @@ def plan_cancellations(
         progress = pg_progress_pct(
             pg, copies_moving(up, acting, is_ec, pool.get("size", 0))
         )
+        acting, ec_held = count_as_arrived(up, acting, held_in.get(pgid, []))
 
         candidates, unpinnable = find_uphill_shards(
             up, acting, is_ec, osd_df, min_delta
@@ -234,7 +243,7 @@ def plan_cancellations(
 
         if is_ec:
             pins = {shard: acting_osd for shard, acting_osd, _ in candidates}
-            closed, refusal = close_pins(up, acting, pins, osd_host)
+            closed, refusal = close_pins(up, acting, pins, osd_host, ec_held)
             moves = []
             if refusal is None:
                 moves, refusal = order_moves([(s, up[s], a) for s, a in closed.items()])
@@ -326,25 +335,26 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
             "not remapped",
         )
 
-    cancellations, skipped = plan_cancellations(
+    # Before avoid_chains: which pins chain depends on which are held.
+    cancellations, skipped, held = plan_with_progress(
+        store,
+        lambda held: plan_cancellations(
+            pg_stats,
+            pools,
+            ec_profiles,
+            osd_host,
+            crush_rules,
+            osd_df,
+            exclude_pgs,
+            args.min_delta,
+            held,
+        ),
         pg_stats,
         pools,
-        ec_profiles,
-        osd_host,
-        crush_rules,
-        osd_df,
-        exclude_pgs,
-        args.min_delta,
+        args.max_progress,
+        # JSON and commands have no PROGRESS: skip the queries unless holding.
+        want_progress=not (args.pgremapper_mappings or args.upmap_commands),
     )
-    # JSON and commands have no PROGRESS: skip the queries unless filtering.
-    held = None
-    if args.max_progress is not None or not (
-        args.pgremapper_mappings or args.upmap_commands
-    ):
-        cancellations = with_exact_progress(store, cancellations, pg_stats, pools)
-    # Before avoid_chains: which pins chain depends on which PGs are pinned.
-    if args.max_progress is not None:
-        cancellations, held = filter_by_progress(cancellations, args.max_progress)
     # A PG's uphill shards go together (plan_cancellations), so no partial.
     upmap_items = fetch_upmap_items(store)
     resolved = avoid_chains(
