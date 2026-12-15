@@ -149,18 +149,26 @@ def print_progress_note(progress: Iterable[tuple[float | None, bool]]) -> None:
         stderr_para(f"NOTE: {PROGRESS_APPROX_NOTE}")
 
 
+def first_few(items: list[str], n: int = 5) -> str:
+    """Join the first n of items, with ', ...' if there are more."""
+    return ", ".join(items[:n]) + (", ..." if len(items) > n else "")
+
+
 def print_progress_held(max_pct: float, held: "ProgressHeld") -> None:
-    """Report on stderr the PGs --max-progress left running, if any."""
+    """Report on stderr how many PGs --max-progress left running, and why,
+    naming the first few of each (first_few).
+    """
     groups = [
         (held.past, f"further than {max_pct:g}%"),
-        (held.estimated, "progress only from Ceph's counters"),
+        (held.estimated, "with progress only from Ceph's counters"),
     ]
-    clauses = [f"{why}: {', '.join(pgids)}" for pgids, why in groups if pgids]
+    clauses = [
+        f"{len(pgids)} PG(s) {why} ({first_few(pgids)})"
+        for pgids, why in groups
+        if pgids
+    ]
     if clauses:
-        n = len(held.past) + len(held.estimated)
-        stderr_para(
-            f"NOTE: --max-progress left {n} PG(s) running; " + "; ".join(clauses) + "."
-        )
+        stderr_para("NOTE: --max-progress left running " + "; ".join(clauses) + ".")
 
 
 # What a failed 'pg query' costs (print_query_failed's effect): PROGRESS
@@ -186,7 +194,7 @@ def print_query_failed(failed: Iterable[str], total: int, effect: str) -> None:
     if failed:
         stderr_para(
             f"NOTE: 'ceph pg query' failed for {len(failed)} of {total} PG(s) "
-            f"({', '.join(failed[:5])}{', ...' if len(failed) > 5 else ''}); "
+            f"({first_few(failed)}); "
             f"{effect}."
         )
 

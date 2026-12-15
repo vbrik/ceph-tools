@@ -96,12 +96,14 @@ class ProgressNoteTest(unittest.TestCase):
 
 
 class ProgressHeldNoteTest(unittest.TestCase):
-    def test_names_each_group(self):
-        held = shared.ProgressHeld(["1.2", "1.5"], ["1.3"])
+    def test_counts_each_group_and_names_its_first_few(self):
+        past = [f"1.{i}" for i in range(6)]
+        held = shared.ProgressHeld(past, ["2.1"])
         self.assertEqual(
             stderr_of(messages.print_progress_held, 20.0, held),
-            "NOTE: --max-progress left 3 PG(s) running; further than 20%: 1.2, 1.5; "
-            "progress only from Ceph's counters: 1.3.",
+            "NOTE: --max-progress left running 6 PG(s) further than 20% "
+            "(1.0, 1.1, 1.2, 1.3, 1.4, ...); 1 PG(s) with progress only from "
+            "Ceph's counters (2.1).",
         )
 
     def test_silent_when_nothing_held(self):
