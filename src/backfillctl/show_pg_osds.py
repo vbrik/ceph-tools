@@ -19,19 +19,14 @@ import sys
 from itertools import zip_longest
 from typing import NamedTuple
 
-from backfillctl.messages import (
-    PROJECTION_QUERY_EFFECT,
-    print_progress_note,
-    stderr_para,
-)
-from backfillctl.placement import arriving_pgids, project_usage
+from backfillctl.messages import print_progress_note, stderr_para
+from backfillctl.placement import project_final_utilization
 from backfillctl.shared import (
     NOT_APPLICABLE,
     HelpFormatter,
     Progress,
     SnapshotStore,
     add_load_state_arg,
-    check_known_pools,
     copy_progress,
     extract_backfill_positions,
     fetch_backfill_positions,
@@ -209,7 +204,7 @@ def project_up_osds(
     pgs: dict[str, dict],
     up_osds: set[int],
 ) -> dict[int, float]:
-    """Return {osd: final utilization} for up_osds (placement.project_usage).
+    """Return {osd: final utilization} for up_osds (project_final_utilization).
 
     Every PG in motion counts. pgs' own backfill positions (fetch_pg_info)
     are reused; only the other PGs arriving on up_osds are queried.
@@ -217,17 +212,15 @@ def project_up_osds(
     in_motion = [
         pg for pg in fetch_pg_stats(store, "pg_dump_pgs") if pg["up"] != pg["acting"]
     ]
-    check_known_pools((pg["pgid"] for pg in in_motion), pools, "PGs in motion")
-    positions = {pgid: pg["backfill_positions"] for pgid, pg in pgs.items()}
-    positions |= fetch_backfill_positions(
+    return project_final_utilization(
         store,
-        arriving_pgids(in_motion, pools, up_osds) - positions.keys(),
-        PROJECTION_QUERY_EFFECT,
+        in_motion,
+        pools,
+        fetch_ec_profiles(store),
+        osd_df,
+        up_osds,
+        {pgid: pg["backfill_positions"] for pgid, pg in pgs.items()},
     )
-    final = project_usage(
-        osd_df, in_motion, pools, fetch_ec_profiles(store), positions
-    )[1]
-    return {o: final.utilization(o) for o in up_osds if final.knows(o)}
 
 
 def plan(args: argparse.Namespace, store: SnapshotStore) -> ShowResult:

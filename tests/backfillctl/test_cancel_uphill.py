@@ -496,6 +496,24 @@ class ExactProgressTest(unittest.TestCase):
         (pct,) = {c.progress_pct for c in cancellations if c.pgid == "18.1d"}
         self.assertAlmostEqual(98.2, pct, 1)
 
+    def test_proj_is_show_backfills_for_each_pins_up_osd(self):
+        from backfillctl import show_backfill as sb
+
+        result = plan_from_state(cu, FIXTURE_RESUMED)
+        shown = {
+            r.up_osd: r.up_projected for r in plan_from_state(sb, FIXTURE_RESUMED).rows
+        }
+        self.assertGreater(len(result.projected), 0)
+        self.assertEqual(
+            result.projected,
+            {c.up_osd: shown[c.up_osd] for c in result.cancellations},
+        )
+
+    def test_no_projection_without_a_table(self):
+        for flag in ("--pgremapper-mappings", "--upmap-commands"):
+            with self.subTest(flag=flag):
+                self.assertIsNone(plan_from_state(cu, FIXTURE_RESUMED, flag).projected)
+
     def test_no_approx_note(self):
         err = io.StringIO()
         args = parse_args(cu, [], load_state=str(FIXTURE_RESUMED))

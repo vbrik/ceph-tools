@@ -11,6 +11,8 @@ not at all, leaving aside those --max-progress keeps running.
 A destination's utilization includes what the backfill has copied so far,
 while the source keeps its copy until the PG is clean, so a move can look
 uphill once partly done. --min-delta filters out such small differences.
+PROJ is the UP OSD's utilization once every backfill is done, the pins
+aside (see cancel-backfill).
 
 A PG whose pins would chain is left out (see cancel-backfill).
 
@@ -37,6 +39,7 @@ from backfillctl.messages import (
     print_progress_note,
     stderr_para,
 )
+from backfillctl.placement import project_final_utilization
 from backfillctl.shared import (
     COLUMNS,
     POOL_TYPE_ERASURE,
@@ -313,6 +316,7 @@ class UphillResult(NamedTuple):
     osd_host: dict[int, str]
     existing: dict[str, list[Pair]]  # see shared.live_pairs
     held: ProgressHeld | None = None  # None without --max-progress
+    projected: dict[int, float] | None = None  # PROJ; None without a table
 
 
 def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
@@ -335,8 +339,10 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
             "not remapped",
         )
 
+    # JSON and commands have no PROGRESS or PROJ: skip their queries.
+    table = not (args.pgremapper_mappings or args.upmap_commands)
     # Before avoid_chains: which pins chain depends on which are held.
-    cancellations, skipped, held = plan_with_progress(
+    cancellations, skipped, held, positions = plan_with_progress(
         store,
         lambda held: plan_cancellations(
             pg_stats,
@@ -352,8 +358,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
         pg_stats,
         pools,
         args.max_progress,
-        # JSON and commands have no PROGRESS: skip the queries unless holding.
-        want_progress=not (args.pgremapper_mappings or args.upmap_commands),
+        want_progress=table,  # queried anyway if holding
     )
     # A PG's uphill shards go together (plan_cancellations), so no partial.
     upmap_items = fetch_upmap_items(store)
@@ -362,6 +367,19 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
     )
     cancellations = resolved.cancellations
     skipped = sorted(skipped + resolved.skipped, key=skipped_sort_key)
+    projected = (
+        project_final_utilization(
+            store,
+            pg_stats,
+            pools,
+            ec_profiles,
+            osd_df,
+            {c.up_osd for c in cancellations},
+            positions,
+        )
+        if table and cancellations
+        else None
+    )
     return UphillResult(
         cancellations=cancellations,
         skipped=skipped,
@@ -371,6 +389,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
         osd_host=osd_host,
         existing=live_pairs(upmap_items, pg_stats),
         held=held,
+        projected=projected,
     )
 
 
@@ -394,7 +413,10 @@ def render(result: UphillResult, args: argparse.Namespace) -> None:
     elif cancellations:
         print_table(
             COLUMNS,
-            [format_row(c, result.osd_df, result.osd_host) for c in cancellations],
+            [
+                format_row(c, result.osd_df, result.osd_host, result.projected or {})
+                for c in cancellations
+            ],
         )
     print_summary(cancellations, result.skipped)
     if held is not None:

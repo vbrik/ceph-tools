@@ -888,11 +888,15 @@ class OutputTest(unittest.TestCase):
         return cb.Cancellation("19.7e9", 3, 149, 497, 1_000, "s", 50.0, companion_of)
 
     def test_row_marks_companions_in_the_note_column(self):
-        cells = dict(zip(column_names(), cb.format_row(self.cancellation(0), {}, {})))
+        cells = dict(
+            zip(column_names(), cb.format_row(self.cancellation(0), {}, {}, {}))
+        )
         self.assertEqual(cells["UP OSD"], "149")
         self.assertEqual((cells["UP UTIL"], cells["UP HOST"]), ("?", "?"))
         self.assertEqual(cells["NOTE"], "companion of shard 0")
-        plain = dict(zip(column_names(), cb.format_row(self.cancellation(), {}, {})))
+        plain = dict(
+            zip(column_names(), cb.format_row(self.cancellation(), {}, {}, {}))
+        )
         self.assertEqual(plain["NOTE"], "")
 
 
@@ -984,10 +988,12 @@ class UpAndActingColumnsTest(unittest.TestCase):
     def test_each_osd_gets_its_own_utilization_and_host(self):
         c = cb.Cancellation("19.1", 0, 5, 7, 1_000, "s", None)
         osd_df = {5: {"utilization": 91.25}, 7: {"utilization": 80.0}}
-        cells = dict(zip(column_names(), cb.format_row(c, osd_df, {5: "hu", 7: "ha"})))
+        cells = dict(
+            zip(column_names(), cb.format_row(c, osd_df, {5: "hu", 7: "ha"}, {5: 93.5}))
+        )
         self.assertEqual(
-            (cells["UP OSD"], cells["UP UTIL"], cells["UP HOST"]),
-            ("5", "91.2%", "hu"),
+            (cells["UP OSD"], cells["UP UTIL"], cells["UP PROJ"], cells["UP HOST"]),
+            ("5", "91.2%", "93.5%", "hu"),
         )
         self.assertEqual(
             (cells["ACTING OSD"], cells["ACTING UTIL"], cells["ACTING HOST"]),
@@ -996,13 +1002,14 @@ class UpAndActingColumnsTest(unittest.TestCase):
 
     def test_acting_columns_come_before_up_columns(self):
         self.assertEqual(
-            column_names()[2:8],
+            column_names()[2:9],
             [
                 "ACTING OSD",
                 "ACTING UTIL",
                 "ACTING HOST",
                 "UP OSD",
                 "UP UTIL",
+                "UP PROJ",
                 "UP HOST",
             ],
         )
@@ -1011,12 +1018,13 @@ class UpAndActingColumnsTest(unittest.TestCase):
         c = cb.Cancellation(
             "19.1", 0, 5, 7, 1_000, "active+remapped+backfill_wait", None
         )
-        cells = dict(zip(column_names(), cb.format_row(c, {}, {})))
+        cells = dict(zip(column_names(), cb.format_row(c, {}, {}, {})))
         self.assertEqual(cells["STATE"], "act+remap+bkfl_wt")
 
     def test_missing_figures_show_a_question_mark(self):
         c = cb.Cancellation("19.1", 0, 5, 7, 1_000, "s", None)
-        cells = dict(zip(column_names(), cb.format_row(c, {}, {})))
+        cells = dict(zip(column_names(), cb.format_row(c, {}, {}, {})))
+        self.assertEqual(cells["UP PROJ"], "-")
         self.assertEqual(
             [cells[k] for k in ("UP UTIL", "UP HOST", "ACTING UTIL", "ACTING HOST")],
             ["?"] * 4,
@@ -1086,7 +1094,7 @@ class PrintTableTest(unittest.TestCase):
         self.assertEqual(group_line.replace("-", " ").split(), ["ACTING", "UP"])
 
     def test_group_names_are_centered_in_dashes_over_their_columns(self):
-        row = ["19.1", "0", "77", "80.0%", "host07", "55", "91.2%", "host05"]
+        row = ["19.1", "0", "77", "80.0%", "host07", "55", "91.2%", "93.0%", "host05"]
         row += ["1.0 GiB", "50%", "active+remapped+backfilling", ""]
         group_line, label_line, data_line = self.printed([row])
         # each group's name sits centered in dashes over its OSD..HOST columns
@@ -1291,6 +1299,16 @@ class MainTest(unittest.TestCase):
         # the unpinnable shard is reported, not silently dropped
         self.assertEqual([(s.pgid, s.shard) for s in result.skipped], [("19.a", 0)])
 
+    def test_plan_projects_each_pins_up_osd(self):
+        # osd.682 (880 KiB used of 1000) gets 3 shards of 1000 B: 19.9's,
+        # 19.a's and 19.d's. osd.9 has no 'osd df' entry, so no PROJ.
+        result = self.plan("--osds", "682")
+        self.assertEqual(result.projected.keys(), {OSD})
+        self.assertAlmostEqual(
+            result.projected[OSD], (880 * 1024 + 3_000) / (1000 * 1024) * 100
+        )
+        self.assertIsNone(self.plan("--osds", "682", "--upmap-commands").projected)
+
     def test_table_shows_acting_osd_state_and_host(self):
         out, _ = self.run_main("--osds", "682")
         lines = out.splitlines()
@@ -1300,7 +1318,7 @@ class MainTest(unittest.TestCase):
             self.assertIn(cell, lines[2])
         # the acting OSD (8) comes first, then the UP OSD (682) with its own
         # utilization and host; both are bare ids
-        self.assertRegex(lines[2], r"\s8\s+90\.5%\s+h2\s+682\s+88\.0%\s+h1")
+        self.assertRegex(lines[2], r"\s8\s+90\.5%\s+h2\s+682\s+88\.0%\s+[\d.]+%\s+h1")
         self.assertIn("companion of shard 0", lines[4])
 
     def test_approx_note_appears_when_progress_comes_from_counters(self):
@@ -1369,7 +1387,7 @@ class MainTest(unittest.TestCase):
         query = mock.Mock(return_value={})
         with mock.patch.object(shared, "query_backfill_positions", query):
             self.plan("--osds", "682", "--pin-blockers", pgs=pgs)
-        self.assertEqual({"19.5", "19.6"}, set(query.call_args.args[0]))
+        self.assertEqual({"19.5", "19.6"}, set(query.call_args_list[0].args[0]))
 
     def test_pgremapper_mappings_is_json_with_every_pair_and_no_warning(self):
         out, err = self.run_main("--pgremapper-mappings", "--osds", "682")
@@ -1732,6 +1750,8 @@ class LoadStateCliTest(unittest.TestCase):
         (self.state / "pg_dump_pgs.json").write_text(
             json.dumps(snaps["pg_ls_remapped"])
         )
+        # As save-state writes it; the live queries find no targets either.
+        (self.state / shared.BACKFILL_POSITIONS_FILE).write_text("{}")
 
     def test_load_state_reproduces_the_live_output(self):
         live = run_cli(

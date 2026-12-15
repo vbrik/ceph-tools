@@ -1377,7 +1377,9 @@ def plan_with_progress(
     max_pct: float | None,
     want_progress: bool,
     positions: dict[str, dict[str, str]] | None = None,
-) -> tuple[list[Cancellation], list[Skipped], ProgressHeld | None]:
+) -> tuple[
+    list[Cancellation], list[Skipped], ProgressHeld | None, dict[str, dict[str, str]]
+]:
     """Plan a cancel command's pins, with progress if wanted or max_pct is given.
 
     replan(held) is the command's plan_cancellations, returning
@@ -1387,18 +1389,19 @@ def plan_with_progress(
     see close_pins). positions: those of the proposed PGs, if already
     fetched; one 'pg query' per PG serves both plans.
 
-    Returns (cancellations, skipped, held); held is None without max_pct.
+    Returns (cancellations, skipped, held, positions); held is None without
+    max_pct; positions are those given or fetched, {} if neither.
     """
     cancellations, skipped = replan(frozenset())
     if max_pct is None and not want_progress:
-        return cancellations, skipped, None
+        return cancellations, skipped, None, positions or {}
     if positions is None:
         positions = fetch_backfill_positions(store, {c.pgid for c in cancellations})
     cancellations = with_exact_progress(
         store, cancellations, pg_stats, pools, positions
     )
     if max_pct is None:
-        return cancellations, skipped, None
+        return cancellations, skipped, None, positions
     held = ProgressHeld([], [])
     # Until no pin is past max_pct. Holding only takes pins away, so this
     # ends, and positions covers the PGs still pinned.
@@ -1408,7 +1411,7 @@ def plan_with_progress(
         cancellations = with_exact_progress(
             store, cancellations, pg_stats, pools, positions
         )
-    return cancellations, skipped, held
+    return cancellations, skipped, held, positions
 
 
 class PinTotals(NamedTuple):
@@ -1811,12 +1814,16 @@ def format_note(c: Cancellation) -> str:
 
 
 # (group, label). ACTING is where the data is (the pair's 'to'), UP where
-# CRUSH wants it (the 'from').
+# CRUSH wants it (the 'from'). PROJ: the UP OSD's utilization once every
+# backfill in motion is done, the pins aside (placement.project_final_utilization).
 COLUMNS = [
     ("", "PGID"),
     ("", "SHARD"),
     *osd_columns("ACTING"),
-    *osd_columns("UP"),
+    ("UP", "OSD"),
+    ("UP", "UTIL"),
+    ("UP", "PROJ"),
+    ("UP", "HOST"),
     ("", "SIZE"),
     ("", "PROGRESS"),
     ("", "STATE"),
@@ -1825,13 +1832,20 @@ COLUMNS = [
 
 
 def format_row(
-    c: Cancellation, osd_df: dict[int, dict], osd_host: dict[int, str]
+    c: Cancellation,
+    osd_df: dict[int, dict],
+    osd_host: dict[int, str],
+    projected: dict[int, float],
 ) -> list[str]:
+    """Return one table row's cells; projected is {osd: PROJ}."""
+    up = osd_cells(osd_df, osd_host, c.up_osd)
     return [
         c.pgid,
         str(c.shard),
         *osd_cells(osd_df, osd_host, c.acting_osd),
-        *osd_cells(osd_df, osd_host, c.up_osd),
+        *up[:2],
+        format_projection(projected.get(c.up_osd)),
+        up[2],
         format_bytes(c.size_bytes),
         format_progress(c.progress_pct, c.progress_exact),
         abbreviate_state(c.state),

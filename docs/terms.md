@@ -35,7 +35,8 @@ OSDs, balance's fullest ones); a *target* is the OSD a shard is moved to.
 **Projected utilization (PROJ).** What an OSD will hold once every backfill
 in motion and every proposal completes, crediting data leaving it. A
 backfill under way adds only what it has yet to copy, by its position in
-`ceph pg query`.
+`ceph pg query`. cancel-backfill and cancel-uphill leave their pins out: their
+PROJ is what the UP OSD reaches if nothing is cancelled.
 
 **Pin.** A pair *up OSD → acting OSD*: it sends a moving shard back to where
 its data is, cancelling its backfill. A cancelled backfill loses its

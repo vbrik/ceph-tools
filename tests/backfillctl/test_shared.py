@@ -458,7 +458,7 @@ class PlanWithProgressTest(unittest.TestCase):
             store = FakeStore({}, load_dir=pathlib.Path(tmp))
             return shared.plan_with_progress(
                 store, replan, pgs, self.POOLS, max_pct, want_progress=False
-            )
+            )[:3]
 
     def test_only_the_shard_further_along_keeps_running(self):
         pg = pg_stat("19.1", [10, 11, 2, 3, 4, 5], [20, 21, 2, 3, 4, 5])

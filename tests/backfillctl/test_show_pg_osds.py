@@ -380,7 +380,7 @@ class MainTest(unittest.TestCase):
             args = parse_args(op, ["5.3"])
             result = op.plan(args, shared.SnapshotStore(op.SNAPSHOT_COMMANDS))
         (view,) = result.pgs
-        self.assertEqual([], list(query.call_args.args[0]))
+        query.assert_not_called()
         self.assertEqual([None, shared.Progress(50.0, True)], view.progress)
         # The same position halves what osd.4's projection still adds.
         self.assertEqual({1: 50.0, 4: 25.0}, result.projected)

@@ -15,6 +15,7 @@ from collections.abc import Iterable
 from typing import NamedTuple, Protocol
 
 from backfillctl import shared
+from backfillctl.messages import PROJECTION_QUERY_EFFECT
 from backfillctl.shared import (
     KIB,
     POOL_TYPE_ERASURE,
@@ -494,6 +495,30 @@ def project_usage(
     return ProjectedUsage(osd_df, arriving), FinalUsage(
         osd_df, ((s.up_osd, s.size_bytes - s.copied_bytes) for s in arriving), departing
     )
+
+
+def project_final_utilization(
+    store: SnapshotStore,
+    in_motion: list[dict],
+    pools: dict[int, dict],
+    ec_profiles: dict[str, dict],
+    osd_df: dict[int, dict],
+    osds: set[int],
+    positions: dict[str, dict[str, str]],
+) -> dict[int, float]:
+    """Return {osd: utilization once every backfill in in_motion is done} for osds.
+
+    This is the tables' PROJ. Exits unless every PG's pool is known. positions:
+    those already fetched; only the other PGs arriving on osds are queried. An
+    OSD without a capacity has none.
+    """
+    shared.check_known_pools((pg["pgid"] for pg in in_motion), pools, "PGs in motion")
+    if missing := arriving_pgids(in_motion, pools, osds) - positions.keys():
+        positions = positions | shared.fetch_backfill_positions(
+            store, missing, PROJECTION_QUERY_EFFECT
+        )
+    final = project_usage(osd_df, in_motion, pools, ec_profiles, positions)[1]
+    return {o: final.utilization(o) for o in osds if final.knows(o)}
 
 
 class PgPlacement:

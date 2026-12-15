@@ -29,6 +29,11 @@ pin of a chain is kept and the backfills before it keep running; with
 stderr, with 'ceph osd pg-upmap-items' commands that pin everything. docs/terms.md
 in the ceph-tools repository explains chains.
 
+PROJ is the UP OSD's utilization once every backfill in motion is done,
+the pins aside: what it will reach if you cancel nothing. As in
+show-backfill, data leaving the OSD is credited, and a backfill under way
+adds only what it has yet to copy.
+
 With --osds, the NOTE column marks pins of backfills into other OSDs. In
 the JSON, each entry has its NOTE as 'note', plus 'shard' and 'role'
 (requested, companion or blocker).
@@ -83,6 +88,7 @@ from backfillctl.placement import (
     arriving_pgids,
     blocker_projection,
     find_arriving_shards,
+    project_final_utilization,
     with_copied,
 )
 from backfillctl.shared import (
@@ -573,6 +579,7 @@ class StopResult(NamedTuple):
     osd_host: dict[int, str]
     existing: dict[str, list[Pair]]  # see shared.live_pairs
     held: ProgressHeld | None = None  # None without --max-progress
+    projected: dict[int, float] | None = None  # PROJ; None without a table
 
 
 def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
@@ -627,8 +634,10 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
         if args.pin_blockers and backfillfull_pct is not None
         else None
     )
+    # JSON and commands have no PROGRESS or PROJ: skip their queries.
+    table = not (args.pgremapper_mappings or args.upmap_commands)
     # Before avoid_chains: which pins chain depends on which are held.
-    cancellations, skipped, held = plan_with_progress(
+    cancellations, skipped, held, positions = plan_with_progress(
         store,
         lambda held: plan_cancellations(
             pg_stats,
@@ -647,8 +656,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
         pg_stats,
         pools,
         args.max_progress,
-        # JSON and commands have no PROGRESS: skip the queries unless holding.
-        want_progress=not (args.pgremapper_mappings or args.upmap_commands),
+        want_progress=table,  # queried anyway if holding
         positions=positions,
     )
     # Without --osds every pin is wanted for itself, so a chain's last pin
@@ -659,6 +667,19 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
     )
     cancellations = resolved.cancellations
     skipped = sorted(skipped + resolved.skipped, key=skipped_sort_key)
+    projected = (
+        project_final_utilization(
+            store,
+            pg_stats,
+            pools,
+            ec_profiles,
+            osd_df,
+            {c.up_osd for c in cancellations},
+            positions,
+        )
+        if table and cancellations
+        else None
+    )
     return StopResult(
         osds=sorted(osds),
         cancellations=cancellations,
@@ -670,6 +691,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
         osd_host=osd_host,
         existing=live_pairs(upmap_items, pg_stats),
         held=held,
+        projected=projected,
     )
 
 
@@ -694,7 +716,10 @@ def render(result: StopResult, args: argparse.Namespace) -> None:
     elif cancellations:
         print_table(
             COLUMNS,
-            [format_row(c, result.osd_df, result.osd_host) for c in cancellations],
+            [
+                format_row(c, result.osd_df, result.osd_host, result.projected or {})
+                for c in cancellations
+            ],
         )
     print_summary(osds, result.osd_df, result.osd_host, cancellations, result.skipped)
     if held is not None:
