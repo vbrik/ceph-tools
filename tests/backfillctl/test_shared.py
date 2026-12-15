@@ -381,6 +381,37 @@ class WithExactProgressTest(unittest.TestCase):
         )
 
 
+class FilterByProgressTest(unittest.TestCase):
+    """--max-progress: a PG is cancelled only if every pin is exactly <= PCT."""
+
+    @staticmethod
+    def pin(pgid, shard, pct, exact=True):
+        return shared.Cancellation(pgid, shard, 1, 2, 0, "s", pct, progress_exact=exact)
+
+    def test_pg_is_judged_by_all_its_pins(self):
+        cancellations = [
+            self.pin("1.1", 0, 10.0),
+            self.pin("1.1", 1, 20.0),  # at the threshold: kept
+            self.pin("1.2", 0, 5.0),
+            self.pin("1.2", 1, 20.1),  # one pin past it holds the whole PG
+            self.pin("1.3", 0, 0.0),
+            self.pin("1.3", 1, 0.0, exact=False),  # an estimate holds it too
+            self.pin("1.4", "-", None, exact=False),  # no progress at all
+            self.pin("1.5", 0, 90.0),
+            self.pin("1.5", 1, 1.0, exact=False),  # past beats estimated
+        ]
+        kept, held = shared.filter_by_progress(cancellations, 20.0)
+        self.assertEqual([(c.pgid, c.shard) for c in kept], [("1.1", 0), ("1.1", 1)])
+        self.assertEqual(held, shared.ProgressHeld(["1.2", "1.5"], ["1.3", "1.4"]))
+
+    def test_zero_keeps_only_backfills_not_started(self):
+        kept, held = shared.filter_by_progress(
+            [self.pin("1.1", 0, 0.0), self.pin("1.2", 0, 0.1)], 0.0
+        )
+        self.assertEqual([c.pgid for c in kept], ["1.1"])
+        self.assertEqual(held.past, ["1.2"])
+
+
 class PinTotalsTest(unittest.TestCase):
     """What the cancel commands' summary counts."""
 

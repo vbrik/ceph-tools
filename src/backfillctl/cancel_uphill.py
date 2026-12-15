@@ -14,6 +14,8 @@ uphill once partly done. --min-delta filters out such small differences.
 
 A PG whose pins would chain is left out (see cancel-backfill).
 
+--max-progress keeps backfills well along running, as in cancel-backfill.
+
 Apply the output as with cancel-backfill. Turn off the upmap balancer ('ceph
 balancer off') for as long as the pins should hold, or it may undo them.
 Assumes the CRUSH failure domain is host.
@@ -29,6 +31,7 @@ from backfillctl.messages import (
     print_pgid_filter,
     print_pin_footer,
     print_pin_summary,
+    print_progress_held,
     print_progress_note,
     stderr_para,
 )
@@ -40,10 +43,12 @@ from backfillctl.shared import (
     Pair,
     PgidFilter,
     PinTotals,
+    ProgressHeld,
     Skipped,
     SnapshotStore,
     add_exclude_pgs_arg,
     add_load_state_arg,
+    add_max_progress_arg,
     add_output_format_args,
     avoid_chains,
     check_host_failure_domain,
@@ -58,6 +63,7 @@ from backfillctl.shared import (
     fetch_pools,
     fetch_remapped_pg_stats,
     fetch_upmap_items,
+    filter_by_progress,
     format_row,
     live_pairs,
     order_moves,
@@ -108,6 +114,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
         "many percentage points more utilized (default: %(default)g).",
     )
     add_exclude_pgs_arg(parser)
+    add_max_progress_arg(parser)
     add_output_format_args(parser)
     add_load_state_arg(parser, after_command=True)
     return parser
@@ -296,6 +303,7 @@ class UphillResult(NamedTuple):
     osd_df: dict[int, dict]
     osd_host: dict[int, str]
     existing: dict[str, list[Pair]]  # see shared.live_pairs
+    held: ProgressHeld | None = None  # None without --max-progress
 
 
 def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
@@ -328,6 +336,15 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
         exclude_pgs,
         args.min_delta,
     )
+    # JSON and commands have no PROGRESS: skip the queries unless filtering.
+    held = None
+    if args.max_progress is not None or not (
+        args.pgremapper_mappings or args.upmap_commands
+    ):
+        cancellations = with_exact_progress(store, cancellations, pg_stats, pools)
+    # Before avoid_chains: which pins chain depends on which PGs are pinned.
+    if args.max_progress is not None:
+        cancellations, held = filter_by_progress(cancellations, args.max_progress)
     # A PG's uphill shards go together (plan_cancellations), so no partial.
     upmap_items = fetch_upmap_items(store)
     resolved = avoid_chains(
@@ -335,9 +352,6 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
     )
     cancellations = resolved.cancellations
     skipped = sorted(skipped + resolved.skipped, key=skipped_sort_key)
-    # JSON and commands have no PROGRESS: skip the queries.
-    if not (args.pgremapper_mappings or args.upmap_commands):
-        cancellations = with_exact_progress(store, cancellations, pg_stats, pools)
     return UphillResult(
         cancellations=cancellations,
         skipped=skipped,
@@ -346,13 +360,15 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
         osd_df=osd_df,
         osd_host=osd_host,
         existing=live_pairs(upmap_items, pg_stats),
+        held=held,
     )
 
 
 def render(result: UphillResult, args: argparse.Namespace) -> None:
     """Print result: pins on stdout in the format args asks for, notes on stderr."""
     cancellations = result.cancellations
-    if not cancellations and not result.skipped:
+    held = result.held
+    if not cancellations and not result.skipped and not (held and any(held)):
         stderr_para("No uphill backfills.")
         if args.pgremapper_mappings:
             print_pgremapper_mappings([])
@@ -371,6 +387,8 @@ def render(result: UphillResult, args: argparse.Namespace) -> None:
             [format_row(c, result.osd_df, result.osd_host) for c in cancellations],
         )
     print_summary(cancellations, result.skipped)
+    if held is not None:
+        print_progress_held(args.max_progress, held)
     if not (args.pgremapper_mappings or args.upmap_commands):  # no PROGRESS
         print_progress_note((c.progress_pct, c.progress_exact) for c in cancellations)
     print_pin_footer(result.chained)

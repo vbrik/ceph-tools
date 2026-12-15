@@ -17,7 +17,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from backfillctl.shared import PgidFilter, PinTotals, Skipped
+    from backfillctl.shared import PgidFilter, PinTotals, ProgressHeld, Skipped
 
 # ---------------------------------------------------------------------------
 # stderr
@@ -147,6 +147,20 @@ def print_progress_note(progress: Iterable[tuple[float | None, bool]]) -> None:
     """Print the '~' footnote if any (pct, exact) is an estimate from counters."""
     if any(pct is not None and not exact for pct, exact in progress):
         stderr_para(f"NOTE: {PROGRESS_APPROX_NOTE}")
+
+
+def print_progress_held(max_pct: float, held: "ProgressHeld") -> None:
+    """Report on stderr the PGs --max-progress left running, if any."""
+    groups = [
+        (held.past, f"further than {max_pct:g}%"),
+        (held.estimated, "progress only from Ceph's counters"),
+    ]
+    clauses = [f"{why}: {', '.join(pgids)}" for pgids, why in groups if pgids]
+    if clauses:
+        n = len(held.past) + len(held.estimated)
+        stderr_para(
+            f"NOTE: --max-progress left {n} PG(s) running; " + "; ".join(clauses) + "."
+        )
 
 
 # What a failed 'pg query' costs (print_query_failed's effect): PROGRESS

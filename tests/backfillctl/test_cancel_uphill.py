@@ -24,6 +24,7 @@ from _support import (
     RULES,
     TEST_DATA,
     child_env,
+    flat,
     parse_args,
     pg_stat,
     plan_from_state,
@@ -509,6 +510,42 @@ class ExactProgressTest(unittest.TestCase):
             cu.run(args)
         self.assertIn("~", out.getvalue())
         self.assertIn("~ marks PROGRESS", err.getvalue())
+
+
+class MaxProgressTest(unittest.TestCase):
+    """--max-progress on the captures with and without backfill positions."""
+
+    def test_only_pgs_at_or_below_the_threshold_are_pinned(self):
+        everything = plan_from_state(cu, FIXTURE_RESUMED).cancellations
+        result = plan_from_state(cu, FIXTURE_RESUMED, "--max-progress", "50")
+        self.assertTrue(result.cancellations)
+        self.assertTrue(all(c.progress_pct <= 50 for c in result.cancellations))
+        self.assertIn("18.1d", result.held.past)  # 98.2%
+        self.assertEqual(result.held.estimated, [])
+        # Every PG pinned without the filter is pinned or held with it. Not
+        # equal: held before avoid_chains, a PG it would drop may be held.
+        self.assertLessEqual(
+            {c.pgid for c in everything},
+            {c.pgid for c in result.cancellations} | set(result.held.past),
+        )
+
+    def test_filters_json_output_too(self):
+        # JSON has no PROGRESS column, but the filter still needs the queries.
+        result = plan_from_state(
+            cu, FIXTURE_RESUMED, "--max-progress", "50", "--pgremapper-mappings"
+        )
+        self.assertTrue(all(c.progress_pct <= 50 for c in result.cancellations))
+
+    def test_counter_estimates_are_held(self):
+        err, out = io.StringIO(), io.StringIO()
+        args = parse_args(cu, ["--max-progress", "100"], load_state=str(FIXTURE))
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            cu.run(args)
+        self.assertEqual(out.getvalue(), "")
+        text = flat(err.getvalue())
+        self.assertNotIn("No uphill backfills", text)
+        self.assertIn("NOTE: --max-progress left", text)
+        self.assertIn("progress only from Ceph's counters", text)
 
 
 class MainRegistrationTest(unittest.TestCase):

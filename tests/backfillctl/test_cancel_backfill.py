@@ -1133,6 +1133,41 @@ class ParseArgsCliTest(unittest.TestCase):
         args = self.parse("--osds", "682", "--exclude-pgs", "19.9", "19.a")
         self.assertEqual(args.exclude_pgs, ["19.9", "19.a"])
 
+    def test_max_progress_is_a_percentage(self):
+        self.assertIsNone(self.parse().max_progress)
+        self.assertEqual(self.parse("--max-progress", "12.5").max_progress, 12.5)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.parse("--max-progress", "101")
+
+
+class MaxProgressTest(unittest.TestCase):
+    """--max-progress on a capture with backfill positions (see its README.txt)."""
+
+    FIXTURE = TEST_DATA / "ceph1-resumed-backfills-exact-progress"
+
+    def test_whole_pgs_at_or_below_the_threshold_are_pinned(self):
+        result = plan_from_state(cb, self.FIXTURE, "--max-progress", "50")
+        self.assertTrue(result.cancellations)
+        self.assertTrue(all(c.progress_pct <= 50 for c in result.cancellations))
+        self.assertIn("18.1d", result.held.past)  # 98.2%
+        self.assertFalse({c.pgid for c in result.cancellations} & set(result.held.past))
+
+    def test_blockers_count(self):
+        # Every pin of a PG counts, so a PG is held if any of them is past.
+        result = plan_from_state(
+            cb, self.FIXTURE, "--osds", "38", "--pin-blockers", "--max-progress", "50"
+        )
+        self.assertTrue(all(c.progress_pct <= 50 for c in result.cancellations))
+
+    def test_note_replaces_no_backfills_when_all_are_held(self):
+        err = io.StringIO()
+        args = parse_args(cb, ["--max-progress", "0"], load_state=str(self.FIXTURE))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            cb.run(args)
+        text = flat(err.getvalue())
+        self.assertNotIn("No backfills", text)
+        self.assertIn("NOTE: --max-progress left", text)
+
 
 def osd_df_node(osd_id, util, kb=1_000_000):
     """A 'ceph osd df' node at util percent of kb KiB."""

@@ -95,6 +95,20 @@ class ProgressNoteTest(unittest.TestCase):
                 self.assertEqual(text == "", not printed)
 
 
+class ProgressHeldNoteTest(unittest.TestCase):
+    def test_names_each_group(self):
+        held = shared.ProgressHeld(["1.2", "1.5"], ["1.3"])
+        self.assertEqual(
+            stderr_of(messages.print_progress_held, 20.0, held),
+            "NOTE: --max-progress left 3 PG(s) running; further than 20%: 1.2, 1.5; "
+            "progress only from Ceph's counters: 1.3.",
+        )
+
+    def test_silent_when_nothing_held(self):
+        held = shared.ProgressHeld([], [])
+        self.assertEqual(stderr_of(messages.print_progress_held, 20.0, held), "")
+
+
 class PgidFilterNoteTest(unittest.TestCase):
     def capture(self, f):
         return stderr_of(

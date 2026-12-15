@@ -863,6 +863,18 @@ def add_exclude_pgs_arg(parser: argparse.ArgumentParser):
     )
 
 
+def add_max_progress_arg(parser: argparse.ArgumentParser):
+    """Add --max-progress (see filter_by_progress)."""
+    parser.add_argument(
+        "--max-progress",
+        type=percentage_points,
+        metavar="PCT",
+        help="Cancel only PGs whose every pinned shard has copied at most PCT%% "
+        "by its backfill position. A PG with a shard further along, or with "
+        "progress only from Ceph's counters, keeps running.",
+    )
+
+
 def extract_pg_stats(raw, source: str) -> list[dict]:
     """Extract the pg_stat list from any of the shapes ceph releases return.
 
@@ -1277,6 +1289,36 @@ def with_exact_progress(
             c._replace(progress_pct=progress.pct, progress_exact=progress.exact)
         )
     return result
+
+
+class ProgressHeld(NamedTuple):
+    """PGs that filter_by_progress left running, in PG order."""
+
+    past: list[str]  # a pin's exact progress is above the threshold
+    estimated: list[str]  # otherwise, a pin's progress is not exact
+
+
+def filter_by_progress(
+    cancellations: list[Cancellation], max_pct: float
+) -> tuple[list[Cancellation], ProgressHeld]:
+    """Keep the PGs all of whose pins have exact progress at most max_pct.
+
+    Per PG, since a PG's pins go together. Counter estimates can read near 0
+    for a backfill far along, so a PG with one is held, not judged by it.
+    cancellations need progress from with_exact_progress.
+    """
+    by_pg: dict[str, list[Cancellation]] = {}
+    for c in cancellations:
+        by_pg.setdefault(c.pgid, []).append(c)
+    kept, held = [], ProgressHeld([], [])
+    for pgid, cs in by_pg.items():
+        if any(c.progress_exact and c.progress_pct > max_pct for c in cs):
+            held.past.append(pgid)
+        elif not all(c.progress_exact and c.progress_pct is not None for c in cs):
+            held.estimated.append(pgid)
+        else:
+            kept.extend(cs)
+    return kept, held
 
 
 class Skipped(NamedTuple):

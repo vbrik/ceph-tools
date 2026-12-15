@@ -11,7 +11,9 @@ want. Without --osds, this stops every backfill it can pin, so you can let
 them through selectively.
 
 Remove the entries of backfills you want to keep, or pass their PGs to
---exclude-pgs. Cancelling a running backfill discards its progress.
+--exclude-pgs. Cancelling a running backfill discards its progress; to keep
+those well along, --max-progress cancels only PGs whose every pin is at most
+that far. Every pin counts, companions and blockers too.
 
 pgremapper cannot apply chained pairs (A->B, B->C). Without --osds, the last
 pin of a chain is kept and the backfills before it keep running; with
@@ -64,6 +66,7 @@ from backfillctl.messages import (
     print_pgid_filter,
     print_pin_footer,
     print_pin_summary,
+    print_progress_held,
     print_progress_note,
     stderr_para,
 )
@@ -83,10 +86,12 @@ from backfillctl.shared import (
     Pair,
     PgidFilter,
     PinTotals,
+    ProgressHeld,
     Skipped,
     SnapshotStore,
     add_exclude_pgs_arg,
     add_load_state_arg,
+    add_max_progress_arg,
     add_output_format_args,
     avoid_chains,
     check_host_failure_domain,
@@ -102,6 +107,7 @@ from backfillctl.shared import (
     fetch_pools,
     fetch_remapped_pg_stats,
     fetch_upmap_items,
+    filter_by_progress,
     format_row,
     format_utilization,
     is_erasure,
@@ -151,7 +157,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
         # Hand-written: argparse cannot show that --pin-blockers needs --osds.
         usage="%(prog)s [-h] [--osds OSD [OSD ...] [--pin-blockers]]\n"
         + " " * len("usage: backfillctl cancel-backfill ")
-        + "[--exclude-pgs PGID [PGID ...]]\n"
+        + "[--exclude-pgs PGID [PGID ...]] [--max-progress PCT]\n"
         + " " * len("usage: backfillctl cancel-backfill ")
         + "[--pgremapper-mappings | --upmap-commands]\n"
         + " " * len("usage: backfillctl cancel-backfill ")
@@ -172,6 +178,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
         "backfill_toofull.",
     )
     add_exclude_pgs_arg(parser)
+    add_max_progress_arg(parser)
     add_output_format_args(parser)
     add_load_state_arg(parser, after_command=True)
     return parser
@@ -544,6 +551,7 @@ class StopResult(NamedTuple):
     osd_df: dict[int, dict]
     osd_host: dict[int, str]
     existing: dict[str, list[Pair]]  # see shared.live_pairs
+    held: ProgressHeld | None = None  # None without --max-progress
 
 
 def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
@@ -611,6 +619,17 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
         exclude_pgs,
         positions,
     )
+    # JSON and commands have no PROGRESS: skip the queries unless filtering.
+    held = None
+    if args.max_progress is not None or not (
+        args.pgremapper_mappings or args.upmap_commands
+    ):
+        cancellations = with_exact_progress(
+            store, cancellations, pg_stats, pools, positions
+        )
+    # Before avoid_chains: which pins chain depends on which PGs are pinned.
+    if args.max_progress is not None:
+        cancellations, held = filter_by_progress(cancellations, args.max_progress)
     # Without --osds every pin is wanted for itself, so a chain's last pin
     # stays even when the one before it cannot.
     upmap_items = fetch_upmap_items(store)
@@ -619,11 +638,6 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
     )
     cancellations = resolved.cancellations
     skipped = sorted(skipped + resolved.skipped, key=skipped_sort_key)
-    # JSON and commands have no PROGRESS: skip the queries.
-    if not (args.pgremapper_mappings or args.upmap_commands):
-        cancellations = with_exact_progress(
-            store, cancellations, pg_stats, pools, positions
-        )
     return StopResult(
         osds=sorted(osds),
         cancellations=cancellations,
@@ -634,13 +648,15 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
         osd_df=osd_df,
         osd_host=osd_host,
         existing=live_pairs(upmap_items, pg_stats),
+        held=held,
     )
 
 
 def render(result: StopResult, args: argparse.Namespace) -> None:
     """Print result: pins on stdout in the format args asks for, notes on stderr."""
     osds, cancellations = result.osds, result.cancellations
-    if not cancellations and not result.skipped:
+    held = result.held
+    if not cancellations and not result.skipped and not (held and any(held)):
         into = f" into {osd_list(osds)}" if osds else ""
         stderr_para(f"No backfills{into}.")
         if args.pgremapper_mappings:
@@ -660,6 +676,8 @@ def render(result: StopResult, args: argparse.Namespace) -> None:
             [format_row(c, result.osd_df, result.osd_host) for c in cancellations],
         )
     print_summary(osds, result.osd_df, result.osd_host, cancellations, result.skipped)
+    if held is not None:
+        print_progress_held(args.max_progress, held)
     if not (args.pgremapper_mappings or args.upmap_commands):  # no PROGRESS
         print_progress_note((c.progress_pct, c.progress_exact) for c in cancellations)
     notes = []
