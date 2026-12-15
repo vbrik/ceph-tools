@@ -44,6 +44,7 @@ from backfillctl.shared import (
     Progress,
     SnapshotStore,
     abbreviate_state,
+    add_full_lists_arg,
     add_load_state_arg,
     check_known_pools,
     check_osds_exist,
@@ -104,6 +105,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
     )
     add_filter_args(parser)
     add_load_state_arg(parser, after_command=True)
+    add_full_lists_arg(parser)
     return parser
 
 

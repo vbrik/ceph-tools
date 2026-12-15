@@ -82,6 +82,7 @@ from backfillctl.placement import add_max_target_util_arg
 from backfillctl.shared import (
     HelpFormatter,
     SnapshotStore,
+    add_full_lists_arg,
     add_load_state_arg,
     add_output_format_args,
     check_osds_exist,
@@ -151,6 +152,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
     add_max_target_util_arg(parser)
     add_output_format_args(parser)
     add_load_state_arg(parser, after_command=True)
+    add_full_lists_arg(parser)
     return parser
 
 

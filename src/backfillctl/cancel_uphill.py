@@ -53,6 +53,7 @@ from backfillctl.shared import (
     Skipped,
     SnapshotStore,
     add_exclude_pgs_arg,
+    add_full_lists_arg,
     add_load_state_arg,
     add_max_progress_arg,
     add_output_format_args,
@@ -124,6 +125,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
     add_max_progress_arg(parser)
     add_output_format_args(parser)
     add_load_state_arg(parser, after_command=True)
+    add_full_lists_arg(parser)
     return parser
 
 

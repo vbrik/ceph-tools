@@ -25,6 +25,7 @@ from backfillctl.shared import (
     HelpFormatter,
     SnapshotStore,
     add_dir_arg,
+    add_full_lists_arg,
     extract_pg_stats,
     query_backfill_positions,
     resolve_save_dir,
@@ -100,6 +101,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
         "dir",
         help="Output directory; created if missing, must be empty.",
     )
+    add_full_lists_arg(parser)
     return parser
 
 

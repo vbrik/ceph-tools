@@ -123,6 +123,24 @@ class ProgressHeldNoteTest(unittest.TestCase):
         self.assertEqual(stderr_of(messages.print_progress_held, 20.0, held), "")
 
 
+class NamedListTest(unittest.TestCase):
+    def tearDown(self):
+        messages.name_all_items(False)
+
+    def test_names_at_most_max_named(self):
+        items = [str(i) for i in range(messages.MAX_NAMED + 3)]
+        self.assertEqual(
+            messages.named_list(items),
+            ", ".join(items[: messages.MAX_NAMED]) + ", and 3 more",
+        )
+        self.assertEqual(messages.named_list(items[:2]), "0, 1")
+
+    def test_names_all_after_name_all_items(self):
+        items = [str(i) for i in range(messages.MAX_NAMED + 3)]
+        messages.name_all_items()
+        self.assertEqual(messages.named_list(items), ", ".join(items))
+
+
 class PgidFilterNoteTest(unittest.TestCase):
     def capture(self, f):
         return stderr_of(

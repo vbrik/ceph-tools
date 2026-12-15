@@ -102,13 +102,28 @@ def osd_list(osds: Iterable[int]) -> str:
 # At most this many items (OSDs, PGs, shards) are named in one note, fullest
 # or first first; the rest are counted. Lists that grow with the cluster
 # (an unreachable level, a host down) would otherwise bury the other notes.
+# --full-lists (name_all_items) names them all.
 MAX_NAMED = 10
+_name_all = False
+
+
+def name_all_items(enabled: bool = True) -> None:
+    """Make named_list name every item, process-wide: --full-lists."""
+    global _name_all
+    _name_all = enabled
 
 
 def named_list(items: list[str]) -> str:
-    """Join items, naming at most MAX_NAMED: 'a, b, c, and 7 more'."""
-    more = len(items) - MAX_NAMED
-    return ", ".join(items[:MAX_NAMED]) + (f", and {more} more" if more > 0 else "")
+    """Join items, naming at most MAX_NAMED: 'a, b, c, and 7 more'; all of
+    them after name_all_items().
+
+    Every subcommand that can reach this must take --full-lists
+    (shared.add_full_lists_arg); test_backfillctl checks.
+    """
+    more = 0 if _name_all else len(items) - MAX_NAMED
+    if more <= 0:
+        return ", ".join(items)
+    return ", ".join(items[:MAX_NAMED]) + f", and {more} more"
 
 
 # ---------------------------------------------------------------------------

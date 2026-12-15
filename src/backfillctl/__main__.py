@@ -20,6 +20,7 @@ from backfillctl import (
     show_backfill,
     show_pg_osds,
 )
+from backfillctl.messages import name_all_items
 from backfillctl.shared import HelpFormatter, add_load_state_arg, resolve_load_state
 
 _COMMAND_MODULES = (
@@ -62,6 +63,8 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     resolve_load_state(parser, args)
+    # getattr: only subcommands that can shorten a list take --full-lists.
+    name_all_items(getattr(args, "full_lists", False))
     args.run(args)
 
 

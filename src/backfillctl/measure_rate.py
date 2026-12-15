@@ -69,6 +69,7 @@ from backfillctl.shared import (
     TimedPositions,
     abbreviate_state,
     add_dir_arg,
+    add_full_lists_arg,
     add_load_state_arg,
     anonymize_snapshots,
     fetch_backfill_positions,
@@ -172,6 +173,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
         help="Replay a 'measure-rate --save-state' capture instead of sampling "
         "the live cluster.",
     )
+    add_full_lists_arg(parser)
     return parser
 
 

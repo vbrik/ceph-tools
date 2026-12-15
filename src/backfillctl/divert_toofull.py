@@ -73,6 +73,7 @@ from backfillctl.shared import (
     HelpFormatter,
     PgidFilter,
     SnapshotStore,
+    add_full_lists_arg,
     add_load_state_arg,
     add_output_format_args,
     check_host_failure_domain,
@@ -115,6 +116,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
     )
     add_output_format_args(parser)
     add_load_state_arg(parser, after_command=True)
+    add_full_lists_arg(parser)
     return parser
 
 

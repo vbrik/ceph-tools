@@ -36,6 +36,7 @@ import shtab
 
 from backfillctl.messages import (
     HOST_CLASH_EFFECT,
+    MAX_NAMED,
     PROGRESS_QUERY_EFFECT,
     blocking_reason,
     companion_note,
@@ -860,6 +861,17 @@ def add_exclude_pgs_arg(parser: argparse.ArgumentParser):
         default=[],
         metavar="PGID",
         help="Leave these PGs alone.",
+    )
+
+
+def add_full_lists_arg(parser: argparse.ArgumentParser):
+    """Add --full-lists, for a subcommand that can shorten a list in a note
+    (messages.named_list). __main__ applies it.
+    """
+    parser.add_argument(
+        "--full-lists",
+        action="store_true",
+        help=f"Name every item in stderr notes, not the first {MAX_NAMED} and a count.",
     )
 
 

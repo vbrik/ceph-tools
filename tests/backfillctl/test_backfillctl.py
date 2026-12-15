@@ -9,6 +9,7 @@ in-process.
 """
 
 import argparse
+import ast
 import contextlib
 import io
 import os
@@ -23,7 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 import shtab
-from _support import BACKFILLCTL, REPO_ROOT, TEST_DATA, child_env, run_command
+from _support import BACKFILLCTL, REPO_ROOT, SRC, TEST_DATA, child_env, run_command
 
 from backfillctl import divert_toofull as dt
 from backfillctl.__main__ import _COMMAND_MODULES, build_parser
@@ -81,6 +82,117 @@ def run_backfillctl(
         # Plain text, wrapped at 80 columns, whatever the caller's shell sets.
         env=env | {"PYTHON_COLORS": "0", "COLUMNS": "80"},
     )
+
+
+# A function of the package, as (module stem, name).
+Def = tuple[str, str]
+
+
+def package_calls(package: Path) -> dict[Def, set[Def]]:
+    """Map each top-level def or class of package's modules to the package
+    defs its body names, by AST.
+
+    Over-approximates calls (any mention counts) and resolves only what
+    backfillctl's modules use: their own top-level names, 'from
+    backfillctl.MOD import name' and 'from backfillctl import MOD as alias'
+    (then alias.name).
+    """
+    trees = {path.stem: ast.parse(path.read_text()) for path in package.glob("*.py")}
+    calls: dict[Def, set[Def]] = {}
+    for stem, tree in trees.items():
+        own = {
+            n.name for n in tree.body if isinstance(n, ast.FunctionDef | ast.ClassDef)
+        }
+        names: dict[str, Def] = {name: (stem, name) for name in own}
+        modules: dict[str, str] = {}
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module == "backfillctl":
+                modules.update({a.asname or a.name: a.name for a in node.names})
+            elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                "backfillctl."
+            ):
+                mod = node.module.removeprefix("backfillctl.")
+                names.update({a.asname or a.name: (mod, a.name) for a in node.names})
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef | ast.ClassDef):
+                continue
+            named = calls.setdefault((stem, node.name), set())
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name) and n.id in names:
+                    named.add(names[n.id])
+                elif (
+                    isinstance(n, ast.Attribute)
+                    and isinstance(n.value, ast.Name)
+                    and n.value.id in modules
+                ):
+                    named.add((modules[n.value.id], n.attr))
+    return calls
+
+
+def reaches(calls: dict[Def, set[Def]], module: str, target: Def) -> bool:
+    """True if any def of module can lead to target through calls."""
+    todo = [d for d in calls if d[0] == module]
+    seen: set[Def] = set()
+    while todo:
+        d = todo.pop()
+        if d not in seen:
+            seen.add(d)
+            todo.extend(calls.get(d, ()))
+    return target in seen
+
+
+class FullListsTest(unittest.TestCase):
+    """--full-lists: on exactly the subcommands that can shorten a list."""
+
+    NAMED_LIST = ("messages", "named_list")
+
+    def test_on_every_subcommand_that_can_shorten_a_list_and_no_other(self):
+        calls = package_calls(SRC / "backfillctl")
+        subparsers = argparse.ArgumentParser().add_subparsers()
+        for module in _COMMAND_MODULES:
+            parser = module.build_parser(subparsers)
+            stem = module.__name__.rsplit(".", 1)[1]
+            has = any("--full-lists" in a.option_strings for a in parser._actions)
+            with self.subTest(command=parser.prog):
+                # Shortening a list: messages.named_list. A new way to
+                # shorten one belongs in it, or in NAMED_LIST here.
+                self.assertEqual(has, reaches(calls, stem, self.NAMED_LIST))
+
+    def test_call_graph_follows_each_import_form(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            (pkg / "messages.py").write_text("def named_list(items): pass\n")
+            (pkg / "helper.py").write_text(
+                "from backfillctl.messages import named_list\n"
+                "def note(): named_list([])\n"
+            )
+            (pkg / "direct.py").write_text(
+                "from backfillctl.helper import note\ndef run(): note()\n"
+            )
+            (pkg / "aliased.py").write_text(
+                "from backfillctl import helper as h\ndef run(): h.note()\n"
+            )
+            (pkg / "quiet.py").write_text(
+                "from backfillctl.helper import note as unused\ndef run(): pass\n"
+            )
+            calls = package_calls(pkg)
+        for module, expected in (("direct", True), ("aliased", True), ("quiet", False)):
+            with self.subTest(module=module):
+                self.assertEqual(reaches(calls, module, self.NAMED_LIST), expected)
+
+    def test_names_every_item_through_the_entry_point(self):
+        argv = [
+            "--load-state",
+            str(TEST_DATA / "ceph1-resumed-backfills-exact-progress"),
+        ]
+        argv += ["cancel-backfill", "--max-progress", "10"]
+        short = run_backfillctl(*argv)
+        full = run_backfillctl(*argv, "--full-lists")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertIn("more).", " ".join(short.stderr.split()))
+        self.assertNotIn("more).", " ".join(full.stderr.split()))
+        self.assertIn("27.fff", " ".join(full.stderr.split()))  # the last held PG
+        self.assertEqual(full.stdout, short.stdout)
 
 
 class LoadStateTest(unittest.TestCase):

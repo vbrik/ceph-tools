@@ -26,6 +26,7 @@ from backfillctl.shared import (
     HelpFormatter,
     Progress,
     SnapshotStore,
+    add_full_lists_arg,
     add_load_state_arg,
     copy_progress,
     extract_backfill_positions,
@@ -297,6 +298,7 @@ def build_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
     )
     parser.add_argument("pgids", nargs="+", type=parse_pgid, metavar="PGID")
     add_load_state_arg(parser, after_command=True)
+    add_full_lists_arg(parser)
     return parser
 
 
