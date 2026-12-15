@@ -744,7 +744,9 @@ class RenderTest(unittest.TestCase):
         c.util[0] = 92.0
         c.toofull("1.0", [0, 10, 20], [1, 10, 20])
         _, err = c.rendered_with(dt)
-        self.assertIn("cannot place 1.0 shard 0 (headed for osd.0)", err)
+        self.assertIn(
+            "Shards with no legal target: 1.0 shard 0 (headed for osd.0)", err
+        )
         self.assertIn(flat(messages.unplaceable_note("the OSD it was headed for")), err)
 
 
@@ -842,7 +844,7 @@ class PrintOutcomeTest(unittest.TestCase):
         )
         return stderr_of(dt.print_outcome, result)
 
-    def test_names_each_unplaceable_shard_then_the_caveat(self):
+    def test_names_unplaceable_shards_then_the_caveat(self):
         text = self.outcome(
             [
                 placement.ArrivingShard("19.1", 3, 31, 7, [31]),
@@ -852,19 +854,18 @@ class PrintOutcomeTest(unittest.TestCase):
         self.assertIn("Proposed 5 move(s); 2 shard(s) could not be placed.", text)
         items, caveat = text.split(" NOTE: ")
         self.assertIn("the OSD it was headed for", caveat)
-        self.assertEqual(
-            items.split(" cannot place ")[1:],
-            [
-                "19.1 shard 3 (headed for osd.31): no legal target",
-                "7.2 shard - (headed for osd.40): no legal target",
-            ],
+        self.assertTrue(
+            items.endswith(
+                "Shards with no legal target: 19.1 shard 3 (headed for osd.31), "
+                "7.2 shard - (headed for osd.40)."
+            )
         )
 
     def test_no_caveat_or_list_when_everything_is_placed(self):
         text = self.outcome()
         self.assertIn("0 shard(s) could not be placed.", text)
         self.assertNotIn("NOTE:", text)
-        self.assertNotIn("cannot place", text)
+        self.assertNotIn("no legal target", text)
         self.assertNotIn("got no target", text)
 
     def test_left_shards_are_named_with_their_osds_projection(self):

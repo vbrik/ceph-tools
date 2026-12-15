@@ -97,14 +97,15 @@ class ProgressNoteTest(unittest.TestCase):
 
 class ProgressHeldNoteTest(unittest.TestCase):
     def test_counts_each_group_and_names_its_first_few(self):
-        past = [f"1.{i}" for i in range(6)]
+        past = [f"1.{i}" for i in range(messages.MAX_NAMED + 2)]
         held = shared.ProgressHeld(past, ["2.1"])
         self.assertEqual(
             stderr_of(messages.print_progress_held, 20.0, held),
-            "NOTE: --max-progress left running 6 PG(s) further than 20% "
-            "(1.0, 1.1, 1.2, 1.3, 1.4, ...); 1 PG(s) with progress only from "
-            "Ceph's counters (2.1).",
+            f"NOTE: --max-progress left running {len(past)} PG(s) further than "
+            f"20% ({messages.named_list(past)}); 1 PG(s) with progress only "
+            "from Ceph's counters (2.1).",
         )
+        self.assertIn(", and 2 more)", messages.named_list(past) + ")")
 
     def test_silent_when_nothing_held(self):
         held = shared.ProgressHeld([], [])
@@ -140,6 +141,8 @@ class WarnChainsTest(unittest.TestCase):
         # Unwrapped, for copy-pasting.
         self.assertIn("\n  ceph osd pg-upmap-items 19.9 7 8 20 30 682 20\n", text)
         self.assertIn("the pins of 1 PG(s) chain", flat(text))
+        # The PG is named by its command only, not listed again in the prose.
+        self.assertEqual(text.count("19.9"), 1)
         self.assertIn("pgremapper cannot apply", flat(text))
         self.assertIn("removes part of such a chain as stale", flat(text))
 
@@ -348,16 +351,15 @@ class PlacementTextTest(unittest.TestCase):
             "projected at or below --max-target-util 90% (backfillfull_ratio 91.5%)",
         )
 
-    def test_unplaceable_items_then_the_caveat(self):
+    def test_unplaceable_first_few_then_the_caveat(self):
         text = stderr_of(
             messages.print_unplaceable,
             iter([("19.1", 3, "(headed for osd.31)"), ("7.2", "-", "off osd.4")]),
         )
         self.assertEqual(
             text,
-            "cannot place 19.1 shard 3 (headed for osd.31): no legal target "
-            "cannot place 7.2 shard - off osd.4: no legal target "
-            + flat(messages.unplaceable_note()),
+            "Shards with no legal target: 19.1 shard 3 (headed for osd.31), "
+            "7.2 shard - off osd.4. " + flat(messages.unplaceable_note()),
         )
         self.assertIn("ran out of room (--max-target-util), or", text)
 

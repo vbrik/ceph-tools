@@ -77,17 +77,6 @@ def stderr_para(text: str, *, emphasized: bool = False) -> None:
 stderr_para.printed = False
 
 
-def stderr_items(items: Iterable[str]) -> None:
-    """Print items on stderr, one indented, wrapped line each.
-
-    For the details under a stderr_para summary, e.g. each shard that could
-    not be pinned or placed.
-    """
-    sys.stdout.flush()
-    for item in items:
-        print(wrap_text(item, indent="  "), file=sys.stderr)
-
-
 # ---------------------------------------------------------------------------
 # Values in text and table cells
 # ---------------------------------------------------------------------------
@@ -108,6 +97,18 @@ def format_bytes(num: int | None) -> str:
 def osd_list(osds: Iterable[int]) -> str:
     """Name OSDs in id order, e.g. 'osd.74, osd.682'."""
     return ", ".join(f"osd.{o}" for o in sorted(osds))
+
+
+# At most this many items (OSDs, PGs, shards) are named in one note, fullest
+# or first first; the rest are counted. Lists that grow with the cluster
+# (an unreachable level, a host down) would otherwise bury the other notes.
+MAX_NAMED = 10
+
+
+def named_list(items: list[str]) -> str:
+    """Join items, naming at most MAX_NAMED: 'a, b, c, and 7 more'."""
+    more = len(items) - MAX_NAMED
+    return ", ".join(items[:MAX_NAMED]) + (f", and {more} more" if more > 0 else "")
 
 
 # ---------------------------------------------------------------------------
@@ -149,21 +150,16 @@ def print_progress_note(progress: Iterable[tuple[float | None, bool]]) -> None:
         stderr_para(f"NOTE: {PROGRESS_APPROX_NOTE}")
 
 
-def first_few(items: list[str], n: int = 5) -> str:
-    """Join the first n of items, with ', ...' if there are more."""
-    return ", ".join(items[:n]) + (", ..." if len(items) > n else "")
-
-
 def print_progress_held(max_pct: float, held: "ProgressHeld") -> None:
     """Report on stderr how many PGs --max-progress left running, and why,
-    naming the first few of each (first_few).
+    naming the first few of each (named_list).
     """
     groups = [
         (held.past, f"further than {max_pct:g}%"),
         (held.estimated, "with progress only from Ceph's counters"),
     ]
     clauses = [
-        f"{len(pgids)} PG(s) {why} ({first_few(pgids)})"
+        f"{len(pgids)} PG(s) {why} ({named_list(pgids)})"
         for pgids, why in groups
         if pgids
     ]
@@ -194,7 +190,7 @@ def print_query_failed(failed: Iterable[str], total: int, effect: str) -> None:
     if failed:
         stderr_para(
             f"NOTE: 'ceph pg query' failed for {len(failed)} of {total} PG(s) "
-            f"({first_few(failed)}); "
+            f"({named_list(failed)}); "
             f"{effect}."
         )
 
@@ -236,7 +232,7 @@ def warn_chains(chained: dict[str, list[tuple[int, int]]]) -> None:
     """Warn on stderr about PGs whose pins chain, with commands that apply them all."""
     stderr_para(
         f"WARNING: the pins of {len(chained)} PG(s) chain (A->B, B->C), which "
-        f"pgremapper cannot apply: {', '.join(chained)}. Pins left out are "
+        "pgremapper cannot apply. Pins left out are "
         "listed above. To apply them all, run the (untested) commands below; "
         "each sets the PG's whole upmap entry, existing pairs included. "
         "pgremapper removes part of such a chain as stale when it later "
@@ -453,34 +449,22 @@ def chained_text(count: int) -> str:
 def print_unplaceable(
     shards: Iterable[tuple[str, "int | str", str]], guards: str | None = None
 ) -> None:
-    """List on stderr the (pgid, shard, where) no target was found for, and what to do.
+    """Name on stderr the first few (named_list) of the (pgid, shard, where) no
+    target was found for, and say what to do. Not counted: both callers'
+    summaries count them.
 
     where says where the shard is moving, e.g. '(headed for osd.31)'; guards,
     as in unplaceable_note. Prints nothing if shards is empty.
     """
-    items = [
-        f"cannot place {pgid} shard {shard} {where}: no legal target"
-        for pgid, shard, where in shards
-    ]
+    items = [f"{pgid} shard {shard} {where}" for pgid, shard, where in shards]
     if items:
-        stderr_items(items)
+        stderr_para(f"Shards with no legal target: {named_list(items)}.")
         stderr_para(unplaceable_note(guards))
 
 
 # ---------------------------------------------------------------------------
 # Shedding: drain, balance
 # ---------------------------------------------------------------------------
-
-# At most this many OSDs or PGs are named in one note, fullest or first
-# first; the rest are counted. An unreachable level can leave most of a
-# device class above it.
-MAX_NAMED = 10
-
-
-def named_list(items: list[str]) -> str:
-    """Join items, naming at most MAX_NAMED: 'a, b, c, and 7 more'."""
-    more = len(items) - MAX_NAMED
-    return ", ".join(items[:MAX_NAMED]) + (f", and {more} more" if more > 0 else "")
 
 
 def level_text(level: float) -> str:

@@ -1246,10 +1246,10 @@ def print_notes(result: ShedResult, which: str) -> None:
     """Print on stderr what the run leaves undone; which names the sources.
 
     That is: the sources left above the level; the shards no target was
-    found for, listed when emptying OSDs (no level) but only counted with a
-    level, as an unreachable one can leave thousands; and the PGs left in
-    backfill_toofull as they were. Then, if anything moves, the balancer
-    advice.
+    found for, the first few named when emptying OSDs (no level) but only
+    counted with a level, as an unreachable one can leave thousands; and the
+    PGs left in backfill_toofull as they were. Then, if anything moves, the
+    balancer advice.
     """
     if result.level is None:
         print_unplaceable(

@@ -1154,14 +1154,14 @@ class OutputTest(unittest.TestCase):
             sh.print_pgremapper_mappings([])
         self.assertEqual(out.getvalue(), "[]\n")
 
-    def test_unplaceable_are_listed_when_emptying_counted_with_a_level(self):
+    def test_unplaceable_are_named_when_emptying_counted_with_a_level(self):
         c = Cluster(default_util=95.0).pg("1.0", [0, 10, 20]).pg("1.1", [0, 11, 21])
         text = stderr_of(sh.print_notes, c.shed(0), "source(s)")
-        self.assertIn("cannot place 1.0 shard 0 off osd.0: no legal target", text)
+        self.assertIn("Shards with no legal target: 1.0 shard 0 off osd.0", text)
         self.assertIn("ran out of room (--max-target-util), or", text)
-        # An unreachable level can leave thousands: one line, not one each.
+        # An unreachable level can leave thousands: counted only.
         text = stderr_of(sh.print_notes, c.shed(0, level=60), "source(s)")
-        self.assertNotIn("cannot place", text)
+        self.assertNotIn("no legal target", text)
         self.assertIn(
             "NOTE: 2 shard(s) found no target at or below --max-target-util "
             "that would end up below their source.",
