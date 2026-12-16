@@ -101,6 +101,9 @@ class ScrollTest(unittest.TestCase):
             c.KEY_NPAGE: (20, 0),
             c.KEY_LEFT: (0, -1),
             c.KEY_RIGHT: (0, 1),
+            ct.WHEEL_UP: (-3, 0),
+            ct.WHEEL_DOWN: (3, 0),
+            c.KEY_MOUSE: (0, 0),
             -1: (0, 0),
             ord("x"): (0, 0),
             c.KEY_RESIZE: (0, 0),
@@ -133,6 +136,25 @@ class ScrollTest(unittest.TestCase):
         self.assertEqual(ct.scroll(90, 0, 100, 60), 40)
 
 
+class MouseKeyTest(unittest.TestCase):
+    def test_wheel_events(self):
+        c = ct.curses
+        expected = {
+            c.BUTTON4_PRESSED: ct.WHEEL_UP,
+            ct.BUTTON5_PRESSED: ct.WHEEL_DOWN,
+            c.BUTTON4_PRESSED | c.BUTTON_SHIFT: ct.WHEEL_UP,
+            c.BUTTON1_PRESSED: c.KEY_MOUSE,
+        }
+        for bstate, key in expected.items():
+            with self.subTest(bstate=bstate):
+                with mock.patch.object(c, "getmouse", return_value=(0, 1, 2, 0, bstate)):
+                    self.assertEqual(ct.mouse_key(), key)
+
+    def test_no_event_queued(self):
+        with mock.patch.object(ct.curses, "getmouse", side_effect=ct.curses.error):
+            self.assertEqual(ct.mouse_key(), ct.curses.KEY_MOUSE)
+
+
 class RunDisplayTest(unittest.TestCase):
     def test_keys_redraw_the_last_sample_and_queries_keep_their_interval(self):
         top = ct.FSTop(
@@ -141,7 +163,7 @@ class RunDisplayTest(unittest.TestCase):
         now = [1000.0]
         c = ct.curses
         # (getch result, seconds that pass while getch waits)
-        events = [(c.KEY_DOWN, 1), (c.KEY_NPAGE, 2), (-1, 7), (c.KEY_RESIZE, 1)]
+        events = [(c.KEY_DOWN, 1), (c.KEY_NPAGE, 2), (c.KEY_MOUSE, 1), (-1, 6), (c.KEY_RESIZE, 1)]
 
         def getch():
             if not events:
@@ -160,18 +182,19 @@ class RunDisplayTest(unittest.TestCase):
             mock.patch.object(top, "add_mds_client_metadata"),
             mock.patch.object(top, "update_io_speeds", return_value={}) as speeds,
             mock.patch.object(top, "draw") as draw,
+            mock.patch.object(c, "getmouse", return_value=(0, 1, 2, 0, ct.BUTTON5_PRESSED)),
         ):
             top.run_display()
         self.assertEqual(query.call_count, 2)
         self.assertEqual(speeds.call_count, 2)
         self.assertEqual(
             [call.args[2] for call in draw.call_args_list],
-            [-1, c.KEY_DOWN, c.KEY_NPAGE, -1, c.KEY_RESIZE],
+            [-1, c.KEY_DOWN, c.KEY_NPAGE, ct.WHEEL_DOWN, -1, c.KEY_RESIZE],
         )
         # getch waits only until the next query is due
         self.assertEqual(
             [call.args[0] for call in top.stdscr.timeout.call_args_list],
-            [10000, 9000, 7000, 10000, 9000],
+            [10000, 9000, 7000, 6000, 10000, 9000],
         )
 
 

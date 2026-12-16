@@ -2,9 +2,9 @@
 #
 # Modified 2026-12-16 from src/tools/cephfs/top/cephfs-top in Ceph v17.2.5
 # (LGPL-2.1 or LGPL-3). Changes: scroll the client table with the arrow keys,
-# PgUp/PgDn and Home/End, as v18 does, but redraw the last sample instead of
-# querying the mgr on every key; wait between refreshes after a curses error;
-# compute IO speed over the whole refresh interval, for every client; read
+# PgUp/PgDn and Home/End, as v18 does, and with the mouse wheel (not upstream);
+# redraw the last sample instead of querying the mgr on every key; wait between
+# refreshes after a curses error; compute IO speed over the whole refresh interval, for every client; read
 # client metadata from MDS 'session ls' in a background thread because
 # mgr/stats fails on metric feature_bits "0x"; default --id is admin; -d
 # requires a value.
@@ -221,12 +221,35 @@ def wrap(s, sl):
     return f'{s[0:sl-1]}+'
 
 
+# pseudo keys for the mouse wheel: getch() returns no negative key but -1 (none), while
+# codes above KEY_MAX are extended keys such as Ctrl+Up
+WHEEL_UP, WHEEL_DOWN = -2, -3
+WHEEL_ROWS = 3
+# Python < 3.10 lacks the constant; this is its value in ncurses 6 (5 bits per button)
+BUTTON5_PRESSED = getattr(curses, 'BUTTON5_PRESSED', curses.BUTTON4_PRESSED << 5)
+
+
+def mouse_key():
+    """Return the pseudo key for the mouse event getch() just reported as KEY_MOUSE:
+    WHEEL_UP, WHEEL_DOWN, or KEY_MOUSE if it is not a wheel event."""
+    try:
+        bstate = curses.getmouse()[4]
+    except curses.error:
+        return curses.KEY_MOUSE
+    if bstate & curses.BUTTON4_PRESSED:
+        return WHEEL_UP
+    if bstate & BUTTON5_PRESSED:
+        return WHEEL_DOWN
+    return curses.KEY_MOUSE
+
+
 def scroll_steps(key, page):
     """Return the (row, column) scroll step for key, (0, 0) if it is not a scroll key.
 
     Home and End step far enough for scroll() to clamp them to the first and last column.
     """
     return {curses.KEY_UP: (-1, 0), curses.KEY_DOWN: (1, 0),
+            WHEEL_UP: (-WHEEL_ROWS, 0), WHEEL_DOWN: (WHEEL_ROWS, 0),
             curses.KEY_PPAGE: (-page, 0), curses.KEY_NPAGE: (page, 0),
             curses.KEY_LEFT: (0, -1), curses.KEY_RIGHT: (0, 1),
             curses.KEY_HOME: (0, -sys.maxsize), curses.KEY_END: (0, sys.maxsize)}.get(key, (0, 0))
@@ -327,6 +350,9 @@ class FSTop:
             # If the terminal do not support the visibility
             # requested it will raise an exception
             pass
+        curses.mousemask(curses.BUTTON4_PRESSED | BUTTON5_PRESSED)
+        # no wait after each wheel event to see if it is part of a click
+        curses.mouseinterval(0)
         self.run_display()
 
     def verify_perf_stats_support(self):
@@ -749,6 +775,8 @@ class FSTop:
             # interval IO speeds are computed over
             self.stdscr.timeout(max(0, round((next_query - time.monotonic()) * 1000)))
             key = self.stdscr.getch()
+            if key == curses.KEY_MOUSE:
+                key = mouse_key()
 
 
 if __name__ == '__main__':
@@ -761,8 +789,8 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(
         description='Ceph Filesystem top utility',
-        epilog='Scroll the client table with the arrow keys and PgUp/PgDn; '
-               'Home/End jump to its first/last column.')
+        epilog='Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; '
+               'Home/End jump to its first/last column. Select text with Shift+drag.')
     parser.add_argument('--cluster', nargs='?', const='ceph', default='ceph',
                         help='Ceph cluster to connect (default: ceph)')
     parser.add_argument('--id', nargs='?', const='admin', default='admin',
