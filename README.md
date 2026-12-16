@@ -100,6 +100,20 @@ with the new hosts in rounds. Each source sheds its shards pinned away from
 a new host first, and where it costs no relief, such a shard goes back to the
 OSD CRUSH chose for it, so that data moves once. Turn the balancer back on to finish gradually.
 
+**When space is tight and clients write fast**, `balance` makes hitting
+`full_ratio` less likely than the upmap balancer does. The fullest OSD sets
+a pool's `MAX AVAIL` and is usually the first to fill. `balance` sends data
+only to OSDs that end up below the level and below the OSD they relieve, so
+it adds none to an OSD at or above the level. It keeps its targets under
+`backfillfull_ratio` and diverts or pins back sibling shards that would hold
+a move in `backfill_toofull`, so its moves off the fullest OSDs are unlikely
+to be held up. The upmap balancer evens out each pool's PG counts, ignoring
+bytes and fullness: it may backfill into the fullest OSD while that OSD's
+outgoing PGs wait in `backfill_toofull` on another OSD. The price: manual
+rounds, the balancer off while the upmaps hold, and uneven PG counts. Run
+`cancel-backfill` first, so that backfills already in motion stop filling
+the fullest OSDs.
+
 **Shell completion** (bash, via [shtab](https://docs.iterative.ai/shtab/)):
 `backfillctl --print-completion bash` prints the script. To load it in every
 shell, once:
