@@ -413,7 +413,7 @@ class RefreshHeaderTest(unittest.TestCase):
             "version": ct.MGR_STATS_VERSION,
             ct.CLIENT_METADATA_KEY: {"client.1": {"kernel_version": "4.19"}},
         }
-        self.assertTrue(app.refresh_header(stats))
+        self.assertTrue(app.draw_header(stats))
         lines = [c.args[:3] for c in app.header.addnstr.call_args_list]
         self.assertEqual([y for y, _, _ in lines], list(range(ct.HEADER_LINES)))
         self.assertTrue(lines[0][2].startswith("Client(s): 1 - 0 FUSE, 1 kclient"))
@@ -523,14 +523,12 @@ class ClientValuesTest(unittest.TestCase):
         app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
         )
-        _, x_coord_map = app.top_line_and_coord()
-        text_columns = (
-            ct.MAIN_WINDOW_TOP_LINE_ITEMS_START + ct.MAIN_WINDOW_TOP_LINE_ITEMS_END
-        )
+        _, column_spans = app.table_heading()
+        text_columns = ct.LEADING_COLUMNS + ct.TRAILING_COLUMNS
         values = ct.client_values(
             metrics(), ct.MGR_STATS_COUNTERS, self.meta, idle_rates()
         )
-        self.assertEqual(set(values), set(x_coord_map) - set(text_columns))
+        self.assertEqual(set(values), set(column_spans) - set(text_columns))
         self.assertLessEqual({col for col, _ in ct.SORT_MENU}, set(values))
 
     def test_values(self):
@@ -641,20 +639,20 @@ class RefreshClientsTest(unittest.TestCase):
         r = {
             c: idle_rates(CAP_HIT=hits) for c, hits in zip(clients, (10.0, 90.0, 50.0))
         }
-        _, x_coord_map = app.top_line_and_coord()
-        x_client_id = x_coord_map[ct.COL_CLIENT_ID][0]
+        _, column_spans = app.table_heading()
+        x_client_id = column_spans[ct.COL_CLIENT_ID][0]
         for column, order in (
             ("CAP_HIT", ["2", "3", "1"]),
             ("OPENED_FILES", ["1", "3", "2"]),
         ):
             with self.subTest(column=column):
                 app.sort_column = column
-                app.mainw = mock.Mock()
-                app.mainw.getyx.return_value = (0, 0)
-                app.refresh_clients(x_coord_map, stats, r)
+                app.rows_pad = mock.Mock()
+                app.rows_pad.getyx.return_value = (0, 0)
+                app.draw_rows(column_spans, stats, r)
                 drawn = {
                     call.args[0]: call.args[2]
-                    for call in app.mainw.addnstr.call_args_list
+                    for call in app.rows_pad.addnstr.call_args_list
                     if call.args[1] == x_client_id
                 }
                 self.assertEqual([drawn[y] for y in range(3)], order)
@@ -669,15 +667,15 @@ class RefreshClientsTest(unittest.TestCase):
             "global_metrics": {"client.1": metrics()},
             "client_metadata": {"client.1": meta},
         }
-        _, x_coord_map = app.top_line_and_coord()
-        app.mainw = mock.Mock()
-        app.mainw.getyx.return_value = (0, 0)
-        app.refresh_clients(x_coord_map, stats, {"client.1": idle_rates()})
+        _, column_spans = app.table_heading()
+        app.rows_pad = mock.Mock()
+        app.rows_pad.getyx.return_value = (0, 0)
+        app.draw_rows(column_spans, stats, {"client.1": idle_rates()})
         drawn = {
-            call.args[1]: call.args[2] for call in app.mainw.addnstr.call_args_list
+            call.args[1]: call.args[2] for call in app.rows_pad.addnstr.call_args_list
         }
-        self.assertEqual(drawn[x_coord_map["CAP_HIT"][0]], "-")
-        self.assertEqual(drawn[x_coord_map["DENTRY_LEASE"][0]], "N/A")
+        self.assertEqual(drawn[column_spans["CAP_HIT"][0]], "-")
+        self.assertEqual(drawn[column_spans["DENTRY_LEASE"][0]], "N/A")
 
 
 class SortClientsTest(unittest.TestCase):

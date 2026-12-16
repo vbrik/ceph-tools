@@ -16,9 +16,8 @@ import os
 import signal
 import sys
 import time
-from collections import OrderedDict
 from concurrent.futures import Future, wait
-from enum import Enum, unique
+from enum import Enum, auto
 from threading import Event, Thread
 
 import rados
@@ -30,13 +29,13 @@ class ToolError(Exception):
     """A failure that ends the tool; its message is printed to stderr."""
 
 
-@unique
-class MetricType(Enum):
-    METRIC_TYPE_NONE = 0
-    METRIC_TYPE_PERCENTAGE = 1
-    METRIC_TYPE_LATENCY = 2
-    METRIC_TYPE_SIZE = 3
-    METRIC_TYPE_STDEV = 4
+class CounterKind(Enum):
+    """What a shown mgr/stats counter measures, which sets its unit and its value."""
+
+    COUNT = auto()
+    PERCENT = auto()
+    LATENCY = auto()
+    SIZE = auto()
 
 
 # 'fs perf stats' output version this tool understands
@@ -44,8 +43,7 @@ MGR_STATS_VERSION = 1
 # lines above the client table: client counts, and sort column and keys
 HEADER_LINES = 2
 
-ITEMS_PAD_LEN = 1
-ITEMS_PAD = " " * ITEMS_PAD_LEN
+COLUMN_GAP = " "
 DEFAULT_REFRESH_INTERVAL = 10
 # min refresh interval allowed
 MIN_REFRESH_INTERVAL = 1
@@ -64,12 +62,9 @@ COL_CLIENT_ID = "client_id"
 COL_MOUNT_ROOT = "mount_root"
 COL_MOUNT_POINT_HOST_ADDR = "mount_point@host/addr"
 
-MAIN_WINDOW_TOP_LINE_ITEMS_START = [
-    ITEMS_PAD,
-    COL_CLIENT_ID,
-    COL_MOUNT_ROOT,
-]
-MAIN_WINDOW_TOP_LINE_ITEMS_END = [COL_MOUNT_POINT_HOST_ADDR]
+# table columns before and after the metric columns
+LEADING_COLUMNS = [COLUMN_GAP, COL_CLIENT_ID, COL_MOUNT_ROOT]
+TRAILING_COLUMNS = [COL_MOUNT_POINT_HOST_ADDR]
 
 # counters without a column of their own, read only by RATE_COLUMNS
 HIDDEN_COUNTERS = [
@@ -81,29 +76,33 @@ HIDDEN_COUNTERS = [
     "STDEV_METADATA_LATENCY",
 ]
 
-# adjust this map according to stats version and maintain order
-# as emitted by mgr/stast
-MAIN_WINDOW_TOP_LINE_METRICS = OrderedDict(
-    [
-        ("CAP_HIT", MetricType.METRIC_TYPE_PERCENTAGE),
-        ("READ_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-        ("WRITE_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-        ("METADATA_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-        ("DENTRY_LEASE", MetricType.METRIC_TYPE_PERCENTAGE),
-        ("OPENED_FILES", MetricType.METRIC_TYPE_NONE),
-        ("PINNED_ICAPS", MetricType.METRIC_TYPE_NONE),
-        ("OPENED_INODES", MetricType.METRIC_TYPE_NONE),
-        ("READ_IO_SIZES", MetricType.METRIC_TYPE_SIZE),
-        ("WRITE_IO_SIZES", MetricType.METRIC_TYPE_SIZE),
-        ("AVG_READ_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-        ("STDEV_READ_LATENCY", MetricType.METRIC_TYPE_STDEV),
-        ("AVG_WRITE_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-        ("STDEV_WRITE_LATENCY", MetricType.METRIC_TYPE_STDEV),
-        ("AVG_METADATA_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-        ("STDEV_METADATA_LATENCY", MetricType.METRIC_TYPE_STDEV),
-    ]
-)
-MGR_STATS_COUNTERS = list(MAIN_WINDOW_TOP_LINE_METRICS.keys())
+# every counter of MGR_STATS_VERSION, in the order mgr/stats sends them; None for
+# HIDDEN_COUNTERS, as no column shows them
+MGR_STATS_COUNTER_KINDS = {
+    "CAP_HIT": CounterKind.PERCENT,
+    "READ_LATENCY": None,
+    "WRITE_LATENCY": None,
+    "METADATA_LATENCY": None,
+    "DENTRY_LEASE": CounterKind.PERCENT,
+    "OPENED_FILES": CounterKind.COUNT,
+    "PINNED_ICAPS": CounterKind.COUNT,
+    "OPENED_INODES": CounterKind.COUNT,
+    "READ_IO_SIZES": CounterKind.SIZE,
+    "WRITE_IO_SIZES": CounterKind.SIZE,
+    "AVG_READ_LATENCY": CounterKind.LATENCY,
+    "STDEV_READ_LATENCY": None,
+    "AVG_WRITE_LATENCY": CounterKind.LATENCY,
+    "STDEV_WRITE_LATENCY": None,
+    "AVG_METADATA_LATENCY": CounterKind.LATENCY,
+    "STDEV_METADATA_LATENCY": None,
+}
+MGR_STATS_COUNTERS = list(MGR_STATS_COUNTER_KINDS)
+UNIT_SUFFIXES = {
+    CounterKind.COUNT: "",
+    CounterKind.PERCENT: "(%)",
+    CounterKind.LATENCY: "(ms)",
+    CounterKind.SIZE: "(MiB)",
+}
 
 # kinds of SORT_MENU columns
 NOW, SINCE_MOUNT, LAST_UPDATE = "now", "since mount", "last update"
@@ -351,9 +350,9 @@ def calc_rates(metrics_by_client, counters, prev, duration):
 
 
 # for the shown counters whose own column is not in RATE_COLUMNS
-CALC_BY_TYPE = {
-    MetricType.METRIC_TYPE_SIZE: calc_size,
-    MetricType.METRIC_TYPE_NONE: lambda m: m[0],
+CALC_BY_KIND = {
+    CounterKind.SIZE: calc_size,
+    CounterKind.COUNT: lambda m: m[0],
 }
 
 # columns shown after a counter's own, as (column, heading, value of the counter's
@@ -381,7 +380,7 @@ def client_values(metrics, counters, client_meta, rates):
     """Return {column: value} for a client's metric columns, None where it is N/A.
 
     metrics and counters are as in calc_rates; rates is the client's entry from it.
-    Columns are top_line_and_coord() keys: the shown counters, each followed by its
+    Columns are table_heading() keys: the shown counters, each followed by its
     EXTRA_COLUMNS. A column is N/A when the client does not report every counter it
     is computed from: its RATE_COLUMNS counters, else the counter it is shown after.
     """
@@ -393,7 +392,7 @@ def client_values(metrics, counters, client_meta, rates):
         own = (
             rates[item]
             if item in rates
-            else CALC_BY_TYPE[MAIN_WINDOW_TOP_LINE_METRICS[item]](m)
+            else CALC_BY_KIND[MGR_STATS_COUNTER_KINDS[item]](m)
         )
         columns = [(item, own)] + [
             (col, rates[col] if calc is None else calc(m))
@@ -632,7 +631,7 @@ class App:
         self.mds_meta_next_fetch = 0
         self.mds_meta_error = None
         self.voff, self.hoff = 0, 0  # client table scroll offsets: rows, columns
-        self.topl = self.mainw = None  # client table heading and rows pads
+        self.heading_pad = self.rows_pad = None  # client table heading and rows pads
         self.table_size = (
             None  # (rows, columns) of the drawn client table; None if not drawn
         )
@@ -862,126 +861,86 @@ class App:
         self.last_global_metrics = metrics
         return self.rates
 
-    def items(self, item):
-        if item == "CAP_HIT":
-            return "chit"
-        if item == "DENTRY_LEASE":
-            return "dlease"
-        if item == "OPENED_FILES":
-            return "ofiles"
-        if item == "PINNED_ICAPS":
-            return "caps"
-        if item == "OPENED_INODES":
-            return "oinodes"
-        if item == "READ_IO_SIZES":
-            return "rtio"
-        if item == "WRITE_IO_SIZES":
-            return "wtio"
-        if item == "AVG_READ_LATENCY":
-            return "rlat"
-        if item == "AVG_WRITE_LATENCY":
-            return "wlat"
-        if item == "AVG_METADATA_LATENCY":
-            return "mlat"
-        else:
-            # return empty string for none type
-            return ""
-
-    def mtype(self, typ):
-        if typ == MetricType.METRIC_TYPE_PERCENTAGE:
-            return "(%)"
-        elif typ == MetricType.METRIC_TYPE_LATENCY:
-            return "(ms)"
-        elif typ == MetricType.METRIC_TYPE_SIZE:
-            return "(MiB)"
-        else:
-            # return empty string for none type
-            return ""
-
-    def top_line_and_coord(self, widths):
-        """Return the table heading and {column: (x, width including ITEMS_PAD)}, a metric
+    def table_heading(self, widths):
+        """Return the table heading and {column: (x, width including COLUMN_GAP)}, a metric
         column at least as wide as its widths entry."""
         xp = 0
-        x_coord_map = {}
+        column_spans = {}
 
         heading = []
-        for item in MAIN_WINDOW_TOP_LINE_ITEMS_START:
+        for item in LEADING_COLUMNS:
             heading.append(item)
-            nlen = len(item) + len(ITEMS_PAD)
-            x_coord_map[item] = (xp, nlen)
+            nlen = len(item) + len(COLUMN_GAP)
+            column_spans[item] = (xp, nlen)
             xp += nlen
 
-        for item, typ in MAIN_WINDOW_TOP_LINE_METRICS.items():
+        for item, kind in MGR_STATS_COUNTER_KINDS.items():
             if item in HIDDEN_COUNTERS:
                 continue
-            columns = [(item, f"{self.items(item)}{self.mtype(typ)}")]
+            columns = [(item, sort_column_name(item) + UNIT_SUFFIXES[kind])]
             columns += [(col, it) for col, it, _ in EXTRA_COLUMNS.get(item, [])]
             for col, it in columns:
                 it = it.ljust(widths.get(col, 0))
                 heading.append(it)
-                nlen = len(it) + len(ITEMS_PAD)
-                x_coord_map[col] = (xp, nlen)
+                nlen = len(it) + len(COLUMN_GAP)
+                column_spans[col] = (xp, nlen)
                 xp += nlen
 
-        for item in MAIN_WINDOW_TOP_LINE_ITEMS_END:
+        for item in TRAILING_COLUMNS:
             heading.append(item)
-            nlen = len(item) + len(ITEMS_PAD)
-            x_coord_map[item] = (xp, nlen)
+            nlen = len(item) + len(COLUMN_GAP)
+            column_spans[item] = (xp, nlen)
             xp += nlen
-        return ITEMS_PAD.join(heading), x_coord_map
+        return COLUMN_GAP.join(heading), column_spans
 
-    @staticmethod
-    def has_metric(metadata, metrics_key):
-        return metrics_key in metadata
-
-    def refresh_client(self, client_id, values, client_meta, x_coord_map, y_coord):
-        """Draw row y_coord of self.mainw: client_id, its metadata and client_values()."""
-        for item in MAIN_WINDOW_TOP_LINE_ITEMS_START:
-            coord = x_coord_map[item]
-            hlen = coord[1] - len(ITEMS_PAD)
+    def draw_row(self, client_id, values, client_meta, column_spans, y):
+        """Draw row y of self.rows_pad: client_id, its metadata and client_values()."""
+        for item in LEADING_COLUMNS:
+            coord = column_spans[item]
+            hlen = coord[1] - len(COLUMN_GAP)
             if item == COL_CLIENT_ID:
-                self.mainw.addnstr(
-                    y_coord, coord[0], wrap(client_id.split(".")[1], hlen), hlen
+                self.rows_pad.addnstr(
+                    y, coord[0], wrap(client_id.split(".")[1], hlen), hlen
                 )
             elif item == COL_MOUNT_ROOT:
-                if App.has_metric(client_meta, CLIENT_METADATA_MOUNT_ROOT_KEY):
-                    self.mainw.addnstr(
-                        y_coord,
+                if CLIENT_METADATA_MOUNT_ROOT_KEY in client_meta:
+                    self.rows_pad.addnstr(
+                        y,
                         coord[0],
                         wrap(client_meta[CLIENT_METADATA_MOUNT_ROOT_KEY], hlen),
                         hlen,
                     )
                 else:
-                    self.mainw.addnstr(y_coord, coord[0], "N/A", hlen)
+                    self.rows_pad.addnstr(y, coord[0], "N/A", hlen)
 
         for col, value in values.items():
-            x, width = x_coord_map[col]
-            self.mainw.addnstr(y_coord, x, cell_text(value), width - len(ITEMS_PAD))
+            x, width = column_spans[col]
+            self.rows_pad.addnstr(y, x, cell_text(value), width - len(COLUMN_GAP))
 
-        # the only MAIN_WINDOW_TOP_LINE_ITEMS_END column; last because it is long
-        self.mainw.addstr(
-            y_coord,
-            x_coord_map[COL_MOUNT_POINT_HOST_ADDR][0],
+        # the only TRAILING_COLUMNS column; last because it is long
+        self.rows_pad.addstr(
+            y,
+            column_spans[COL_MOUNT_POINT_HOST_ADDR][0],
             mount_point_host_addr(client_meta),
         )
 
-    def refresh_clients(self, x_coord_map, values, client_metadata):
-        """Draw a row per client of {client_id: client_values()} into self.mainw, sorted by
+    def draw_rows(self, column_spans, values, client_metadata):
+        """Draw a row per client of {client_id: client_values()} into self.rows_pad, sorted by
         self.sort_column; return the column each row ends at."""
         ends = []
-        for y_coord, client_id in enumerate(sort_clients(values, self.sort_column)):
+        for y, client_id in enumerate(sort_clients(values, self.sort_column)):
             try:
-                self.refresh_client(
+                self.draw_row(
                     client_id,
                     values[client_id],
                     client_metadata[client_id],
-                    x_coord_map,
-                    y_coord,
+                    column_spans,
+                    y,
                 )
             except curses.error:
                 # a row wider than build_table() allows for (e.g. tabs) must not hide the rest
                 pass
-            ends.append(self.mainw.getyx()[1])
+            ends.append(self.rows_pad.getyx()[1])
         return ends
 
     def build_table(self, stats_json, rates):
@@ -1000,18 +959,18 @@ class App:
                 self.col_width[col] = max(
                     self.col_width.get(col, 0), len(cell_text(value))
                 )
-        title, x_coord_map = self.top_line_and_coord(self.col_width)
-        mount_x = x_coord_map[COL_MOUNT_POINT_HOST_ADDR][0]
+        title, column_spans = self.table_heading(self.col_width)
+        mount_x = column_spans[COL_MOUNT_POINT_HOST_ADDR][0]
         longest = max(
             (len(mount_point_host_addr(client_metadata[c])) for c in clients), default=0
         )
         # ncurses prints a character in up to 4 cells (wide, ^X, M-^X); the spare column
         # keeps writes off a pad's bottom-right cell, which raises curses.error
         pad_width = max(len(title), mount_x + 4 * longest) + 1
-        self.topl = curses.newpad(1, pad_width)
-        self.topl.addstr(0, 0, title, curses.A_STANDOUT | curses.A_BOLD)
-        self.mainw = curses.newpad(max(1, len(clients)), pad_width)
-        row_ends = self.refresh_clients(x_coord_map, values, client_metadata)
+        self.heading_pad = curses.newpad(1, pad_width)
+        self.heading_pad.addstr(0, 0, title, curses.A_STANDOUT | curses.A_BOLD)
+        self.rows_pad = curses.newpad(max(1, len(clients)), pad_width)
+        row_ends = self.draw_rows(column_spans, values, client_metadata)
         self.table_size = (len(clients), max([len(title)] + row_ends))
 
     def show_table(self, key):
@@ -1023,14 +982,14 @@ class App:
         # clamped on every draw, as clients come and go and the terminal resizes
         self.voff = scroll(self.voff, drow, rows, view_rows)
         self.hoff = scroll(self.hoff, dcol, width, view_cols)
-        self.topl.noutrefresh(
+        self.heading_pad.noutrefresh(
             0, self.hoff, HEADER_LINES, 0, HEADER_LINES, view_cols - 1
         )
-        self.mainw.noutrefresh(
+        self.rows_pad.noutrefresh(
             self.voff, self.hoff, HEADER_LINES + 1, 0, self.height - 1, view_cols - 1
         )
 
-    def refresh_header(self, stats_json):
+    def draw_header(self, stats_json):
         hlen = self.width - 2
         if stats_json["version"] != MGR_STATS_VERSION:
             self.header.addnstr(0, 0, "perf stats version mismatch!", hlen)
@@ -1189,7 +1148,7 @@ class App:
             return
         try:
             self.header = curses.newwin(HEADER_LINES, self.width - 1, 0, 0)
-            header_ok = self.refresh_header(stats_json)
+            header_ok = self.draw_header(stats_json)
             self.header.noutrefresh()
             if header_ok and self.height >= HEADER_LINES + 2:
                 self.build_table(stats_json, rates)
