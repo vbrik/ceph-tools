@@ -146,9 +146,11 @@ class MouseKeyTest(unittest.TestCase):
             c.BUTTON1_PRESSED: c.KEY_MOUSE,
         }
         for bstate, key in expected.items():
-            with self.subTest(bstate=bstate):
-                with mock.patch.object(c, "getmouse", return_value=(0, 1, 2, 0, bstate)):
-                    self.assertEqual(ct.mouse_key(), key)
+            with (
+                self.subTest(bstate=bstate),
+                mock.patch.object(c, "getmouse", return_value=(0, 1, 2, 0, bstate)),
+            ):
+                self.assertEqual(ct.mouse_key(), key)
 
     def test_no_event_queued(self):
         with mock.patch.object(ct.curses, "getmouse", side_effect=ct.curses.error):
@@ -163,7 +165,13 @@ class RunDisplayTest(unittest.TestCase):
         now = [1000.0]
         c = ct.curses
         # (getch result, seconds that pass while getch waits)
-        events = [(c.KEY_DOWN, 1), (c.KEY_NPAGE, 2), (c.KEY_MOUSE, 1), (-1, 6), (c.KEY_RESIZE, 1)]
+        events = [
+            (c.KEY_DOWN, 1),
+            (c.KEY_NPAGE, 2),
+            (c.KEY_MOUSE, 1),
+            (-1, 6),
+            (c.KEY_RESIZE, 1),
+        ]
 
         def getch():
             if not events:
@@ -182,7 +190,9 @@ class RunDisplayTest(unittest.TestCase):
             mock.patch.object(top, "add_mds_client_metadata"),
             mock.patch.object(top, "update_io_speeds", return_value={}) as speeds,
             mock.patch.object(top, "draw") as draw,
-            mock.patch.object(c, "getmouse", return_value=(0, 1, 2, 0, ct.BUTTON5_PRESSED)),
+            mock.patch.object(
+                c, "getmouse", return_value=(0, 1, 2, 0, ct.BUTTON5_PRESSED)
+            ),
         ):
             top.run_display()
         self.assertEqual(query.call_count, 2)
@@ -196,6 +206,208 @@ class RunDisplayTest(unittest.TestCase):
             [call.args[0] for call in top.stdscr.timeout.call_args_list],
             [10000, 9000, 7000, 6000, 10000, 9000],
         )
+
+
+class SortMenuKeysTest(unittest.TestCase):
+    def setUp(self):
+        self.top = ct.FSTop(
+            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
+        )
+
+    def press(self, *keys):
+        for key in keys:
+            self.top.handle_sort_key(key)
+
+    def test_defaults_to_cap_hit(self):
+        self.assertEqual(self.top.sort_column, "CAP_HIT")
+        self.assertIsNone(self.top.sort_row)
+
+    def test_only_s_opens_the_menu_at_the_current_column(self):
+        c = ct.curses
+        self.press(c.KEY_DOWN, ord("q"), c.KEY_ENTER, -1)
+        self.assertIsNone(self.top.sort_row)
+        self.top.sort_column = "WRITE_IO_SPEED"
+        self.press(ord("s"))
+        self.assertEqual(ct.SORT_MENU[self.top.sort_row][0], "WRITE_IO_SPEED")
+
+    def test_enter_sorts_by_the_selected_column_and_scrolls_to_the_top(self):
+        self.top.voff = 40
+        self.press(ord("s"), ct.curses.KEY_DOWN, ct.curses.KEY_DOWN, ord("\n"))
+        self.assertEqual(self.top.sort_column, "OPENED_FILES")
+        self.assertIsNone(self.top.sort_row)
+        self.assertEqual(self.top.voff, 0)
+
+    def test_q_closes_without_changing_the_sort(self):
+        self.top.voff = 40
+        self.press(ord("s"), ct.curses.KEY_DOWN, ord("q"))
+        self.assertEqual(self.top.sort_column, "CAP_HIT")
+        self.assertIsNone(self.top.sort_row)
+        self.assertEqual(self.top.voff, 40)
+
+    def test_selection_stays_in_the_menu(self):
+        c = ct.curses
+        self.press(ord("s"), c.KEY_UP)
+        self.assertEqual(self.top.sort_row, 0)
+        self.press(c.KEY_NPAGE, ct.WHEEL_DOWN)
+        self.assertEqual(self.top.sort_row, len(ct.SORT_MENU) - 1)
+
+    def test_default_entry_sorts_by_cap_hit(self):
+        self.top.sort_column = "OPENED_FILES"
+        self.press(ord("s"), ct.curses.KEY_NPAGE, ct.curses.KEY_ENTER)
+        self.assertEqual(self.top.sort_column, "CAP_HIT")
+
+    def test_run_display_feeds_keys_to_the_menu_and_draws_it(self):
+        keys = [ord("s"), ct.curses.KEY_DOWN]
+        top = self.top
+        top.stdscr = mock.Mock()
+        top.stdscr.getch.side_effect = lambda: (
+            keys.pop(0) if keys else top.exit_ev.set()
+        )
+        stats = {"version": ct.FS_TOP_SUPPORTED_VER}
+        with (
+            mock.patch.object(top, "perf_stats_query", return_value=stats),
+            mock.patch.object(top, "add_mds_client_metadata"),
+            mock.patch.object(top, "update_io_speeds", return_value={}),
+            mock.patch.object(top, "draw_sort_menu") as menu,
+            mock.patch.object(top, "draw_screen") as screen,
+            mock.patch.object(ct.curses, "doupdate"),
+        ):
+            top.run_display()
+        self.assertEqual(top.sort_row, 1)
+        # the table before 's'; the menu, not the table, after it
+        self.assertEqual(screen.call_count, 1)
+        self.assertEqual(menu.call_count, 2)
+
+
+class ClientValuesTest(unittest.TestCase):
+    def setUp(self):
+        self.meta = {"valid_metrics": ALL_METRICS}
+
+    def test_columns_are_the_shown_metric_columns(self):
+        top = ct.FSTop(
+            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
+        )
+        _, x_coord_map = top.top_line_and_coord()
+        text_columns = (
+            ct.MAIN_WINDOW_TOP_LINE_ITEMS_START + ct.MAIN_WINDOW_TOP_LINE_ITEMS_END
+        )
+        values = ct.client_values(metrics(), ct.MGR_STATS_COUNTERS, self.meta, (0, 0))
+        self.assertEqual(set(values), set(x_coord_map) - set(text_columns))
+        self.assertLessEqual({col for col, _ in ct.SORT_MENU}, set(values))
+
+    def test_values(self):
+        m = metrics(6 * MB, 9 * MB)
+        m[ct.MGR_STATS_COUNTERS.index("CAP_HIT")] = [3, 1]
+        m[ct.MGR_STATS_COUNTERS.index("OPENED_FILES")] = [12, 40]
+        m[ct.MGR_STATS_COUNTERS.index("WRITE_IO_SIZES")] = [3, 9 * MB]
+        values = ct.client_values(m, ct.MGR_STATS_COUNTERS, self.meta, (1.5, 2.5))
+        self.assertEqual(values["CAP_HIT"], 75.0)
+        self.assertEqual(values["OPENED_FILES"], 12)
+        self.assertEqual(
+            [values[c] for c in ("READ_IO_SIZES", "READ_IO_AVG", "READ_IO_SPEED")],
+            [6.0, 6.0, 1.5],
+        )
+        self.assertEqual(
+            [values[c] for c in ("WRITE_IO_SIZES", "WRITE_IO_AVG", "WRITE_IO_SPEED")],
+            [9.0, 3.0, 2.5],
+        )
+
+    def test_unreported_metric_and_its_derived_columns_are_none(self):
+        meta = {
+            "valid_metrics": [
+                m for m in ALL_METRICS if m not in ("cap_hit", "read_io_sizes")
+            ]
+        }
+        values = ct.client_values(metrics(MB, MB), ct.MGR_STATS_COUNTERS, meta, (1, 1))
+        none = {col for col, value in values.items() if value is None}
+        self.assertEqual(
+            none, {"CAP_HIT", "READ_IO_SIZES", "READ_IO_AVG", "READ_IO_SPEED"}
+        )
+        self.assertTrue(
+            all(
+                v is None
+                for v in ct.client_values(
+                    metrics(), ct.MGR_STATS_COUNTERS, {}, (0, 0)
+                ).values()
+            )
+        )
+
+    def test_follows_reported_counter_order(self):
+        counters = list(reversed(ct.MGR_STATS_COUNTERS))
+        m = metrics()
+        m[ct.MGR_STATS_COUNTERS.index("OPENED_FILES")] = [12, 0]
+        values = ct.client_values(list(reversed(m)), counters, self.meta, (0, 0))
+        self.assertEqual(values["OPENED_FILES"], 12)
+
+
+class RefreshClientsTest(unittest.TestCase):
+    def test_rows_follow_the_sort_column(self):
+        top = ct.FSTop(
+            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
+        )
+        chit, ofiles = (
+            ct.MGR_STATS_COUNTERS.index(c) for c in ("CAP_HIT", "OPENED_FILES")
+        )
+        clients = {}
+        for i, (hits, files) in enumerate([(10, 3), (90, 1), (50, 2)], 1):
+            clients[f"client.{i}"] = m = metrics()
+            m[chit], m[ofiles] = [hits, 100 - hits], [files, 0]
+        stats = {
+            "global_counters": [c.lower() for c in ct.MGR_STATS_COUNTERS],
+            "global_metrics": clients,
+            "client_metadata": {c: {"valid_metrics": ALL_METRICS} for c in clients},
+        }
+        speeds = {c: (0.0, 0.0) for c in clients}
+        _, x_coord_map = top.top_line_and_coord()
+        x_client_id = x_coord_map[ct.FS_TOP_MAIN_WINDOW_COL_CLIENT_ID][0]
+        for column, order in (
+            ("CAP_HIT", ["2", "3", "1"]),
+            ("OPENED_FILES", ["1", "3", "2"]),
+        ):
+            with self.subTest(column=column):
+                top.sort_column = column
+                top.mainw = mock.Mock()
+                top.mainw.getyx.return_value = (0, 0)
+                top.refresh_clients(x_coord_map, stats, speeds)
+                drawn = {
+                    call.args[0]: call.args[2]
+                    for call in top.mainw.addnstr.call_args_list
+                    if call.args[1] == x_client_id
+                }
+                self.assertEqual([drawn[y] for y in range(3)], order)
+
+
+class SortClientsTest(unittest.TestCase):
+    def test_highest_first_none_last_ties_in_order(self):
+        values = {
+            "client.1": {"CAP_HIT": 10.0},
+            "client.2": {"CAP_HIT": None},
+            "client.3": {"CAP_HIT": 90.0},
+            "client.4": {"CAP_HIT": 0.0},
+            "client.5": {"CAP_HIT": 10.0},
+        }
+        self.assertEqual(
+            ct.sort_clients(values, "CAP_HIT"),
+            ["client.3", "client.1", "client.5", "client.4", "client.2"],
+        )
+
+    def test_column_the_mgr_does_not_report_sorts_as_na(self):
+        counters = [c for c in ct.MGR_STATS_COUNTERS if c != "STDEV_METADATA_LATENCY"]
+        meta = {"valid_metrics": ALL_METRICS}
+        values = {
+            c: ct.client_values(metrics()[: len(counters)], counters, meta, (0, 0))
+            for c in ("client.1", "client.2")
+        }
+        self.assertEqual(
+            ct.sort_clients(values, "STDEV_METADATA_LATENCY"), ["client.1", "client.2"]
+        )
+
+    def test_no_clients(self):
+        self.assertEqual(ct.sort_clients({}, "CAP_HIT"), [])
+
+    def test_column_name(self):
+        self.assertEqual(ct.sort_column_name("CAP_HIT"), "chit")
+        self.assertEqual(ct.sort_column_name("READ_IO_AVG"), "raio")
 
 
 class MountPointHostAddrTest(unittest.TestCase):

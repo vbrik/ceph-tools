@@ -3,11 +3,12 @@
 # Modified 2026-12-16 from src/tools/cephfs/top/cephfs-top in Ceph v17.2.5
 # (LGPL-2.1 or LGPL-3). Changes: scroll the client table with the arrow keys,
 # PgUp/PgDn and Home/End, as v18 does, and with the mouse wheel (not upstream);
-# redraw the last sample instead of querying the mgr on every key; wait between
-# refreshes after a curses error; compute IO speed over the whole refresh interval, for every client; read
-# client metadata from MDS 'session ls' in a background thread because
-# mgr/stats fails on metric feature_bits "0x"; default --id is admin; -d
-# requires a value.
+# sort clients by a metric chosen from the 's' menu, as v18 does, but by
+# the current sample and with N/A last; redraw the last sample instead of
+# querying the mgr on every key; wait between refreshes after a curses error;
+# compute IO speed over the whole refresh interval, for every client; read client
+# metadata from MDS 'session ls' in a background thread because mgr/stats fails
+# on metric feature_bits "0x"; default --id is admin; -d requires a value.
 """
 This is fixed and much improved version of `cephfs-top` shipped with Ceph v17.2.5.
 It is only meant to work with Ceph v17.2.5 clusters. It might work with older
@@ -108,6 +109,23 @@ MAIN_WINDOW_TOP_LINE_METRICS = OrderedDict([
 ])
 MGR_STATS_COUNTERS = list(MAIN_WINDOW_TOP_LINE_METRICS.keys())
 
+# the 's' menu as in v18: (client_values() column, label); clients sort
+# descending by the column
+SORT_MENU = [("CAP_HIT", "chit= CAP_HIT"), ("DENTRY_LEASE", "dlease= DENTRY_LEASE"),
+             ("OPENED_FILES", "ofiles= OPENED_FILES"), ("PINNED_ICAPS", "oicaps= PINNED_ICAPS"),
+             ("OPENED_INODES", "oinodes= OPENED_INODES"),
+             ("READ_IO_SIZES", "rtio= READ_IO_SIZES"), ("READ_IO_AVG", "raio= READ_AVG_IO_SIZES"),
+             ("READ_IO_SPEED", "rsp= READ_IO_SPEED"), ("WRITE_IO_SIZES", "wtio= WRITE_IO_SIZES"),
+             ("WRITE_IO_AVG", "waio= WRITE_AVG_IO_SIZES"), ("WRITE_IO_SPEED", "wsp= WRITE_IO_SPEED"),
+             ("AVG_READ_LATENCY", "rlatavg= AVG_READ_LATENCY"),
+             ("STDEV_READ_LATENCY", "rlatsd= STDEV_READ_LATENCY"),
+             ("AVG_WRITE_LATENCY", "wlatavg= AVG_WRITE_LATENCY"),
+             ("STDEV_WRITE_LATENCY", "wlatsd= STDEV_WRITE_LATENCY"),
+             ("AVG_METADATA_LATENCY", "mlatavg= AVG_METADATA_LATENCY"),
+             ("STDEV_METADATA_LATENCY", "mlatsd= STDEV_METADATA_LATENCY"),
+             ("CAP_HIT", "Default")]
+DEFAULT_SORT_COLUMN = "CAP_HIT"
+
 FS_TOP_VERSION_HEADER_FMT = '{prog_name} - {now}'
 FS_TOP_CLIENT_HEADER_FMT = 'Client(s): {num_clients} - {num_mounts} FUSE, '\
     '{num_kclients} kclient, {num_libs} libcephfs'
@@ -175,6 +193,51 @@ def calc_io_speeds(metrics_by_client, counters, prev_sizes, duration):
         speeds[client_id] = tuple(calc_speed(abs(c - p), duration) for c, p in zip(cur, prev))
         sizes[client_id] = cur
     return speeds, sizes
+
+
+CALC_BY_TYPE = {MetricType.METRIC_TYPE_PERCENTAGE: calc_perc,
+                MetricType.METRIC_TYPE_LATENCY: calc_lat,
+                MetricType.METRIC_TYPE_STDEV: calc_stdev,
+                MetricType.METRIC_TYPE_NONE: lambda m: m[0]}
+
+
+def client_values(metrics, counters, client_meta, io_speeds):
+    """Return {column: value} for a client's metric columns, None where it is N/A.
+
+    metrics and counters are as in calc_io_speeds; io_speeds is the client's
+    (read, write) entry from it. Columns are top_line_and_coord() keys: the shown
+    counters, each *_IO_SIZES followed by its *_IO_AVG and *_IO_SPEED.
+    """
+    valid = client_meta.get(CLIENT_METADATA_VALID_METRICS_KEY, [])
+    values = {}
+    for item, m in zip(counters, metrics):
+        if item in MAIN_WINDOW_TOP_LINE_METRICS_LEGACY:
+            continue
+        ok = item.lower() in valid
+        typ = MAIN_WINDOW_TOP_LINE_METRICS[item]
+        if typ == MetricType.METRIC_TYPE_SIZE:
+            prefix = item[:-len("_SIZES")]
+            speed = io_speeds[0 if item == "READ_IO_SIZES" else 1]
+            for col, value in ((item, calc_size(m)), (f'{prefix}_AVG', calc_avg_size(m)),
+                               (f'{prefix}_SPEED', speed)):
+                values[col] = value if ok else None
+        else:
+            values[item] = CALC_BY_TYPE[typ](m) if ok else None
+    return values
+
+
+def sort_clients(values_by_client, column):
+    """Return the client ids of {client_id: client_values()} by column, highest first,
+    N/A (or not reported by the mgr) last; ties keep their order."""
+    def key(client_id):
+        value = values_by_client[client_id].get(column)
+        return (value is None, -(value or 0))
+    return sorted(values_by_client, key=key)
+
+
+def sort_column_name(column):
+    """Return the short name the 's' menu gives column, e.g. 'chit'."""
+    return next(label for col, label in SORT_MENU if col == column).split('=')[0]
 
 
 def client_meta_from_session(meta):
@@ -289,6 +352,8 @@ class FSTop:
         self.voff, self.hoff = 0, 0  # client table scroll offsets: rows, columns
         self.topl = self.mainw = None  # client table heading and rows pads
         self.table_size = None  # (rows, columns) of the drawn client table; None if not drawn
+        self.sort_column = DEFAULT_SORT_COLUMN
+        self.sort_row = None  # selected SORT_MENU row while the 's' menu is shown, else None
 
     def refresh_window_size(self):
         self.height, self.width = self.stdscr.getmaxyx()
@@ -574,8 +639,8 @@ class FSTop:
     def has_metric(metadata, metrics_key):
         return metrics_key in metadata
 
-    def refresh_client(self, client_id, metrics, counters, client_meta, x_coord_map, y_coord,
-                       io_speeds):
+    def refresh_client(self, client_id, values, client_meta, x_coord_map, y_coord):
+        """Draw row y_coord of self.mainw: client_id, its metadata and client_values()."""
         for item in MAIN_WINDOW_TOP_LINE_ITEMS_START:
             coord = x_coord_map[item]
             hlen = coord[1] - len(ITEMS_PAD)
@@ -591,72 +656,28 @@ class FSTop:
                 else:
                     self.mainw.addnstr(y_coord, coord[0], "N/A", hlen)
 
-        cidx = 0
-        for item in counters:
-            if item in MAIN_WINDOW_TOP_LINE_METRICS_LEGACY:
-                cidx += 1
-                continue
-            coord = x_coord_map[item]
-            hlen = coord[1] - len(ITEMS_PAD)
-            m = metrics[cidx]
-            key = MGR_STATS_COUNTERS[cidx]
-            typ = MAIN_WINDOW_TOP_LINE_METRICS[key]
-            if item.lower() in client_meta.get(CLIENT_METADATA_VALID_METRICS_KEY, []):
-                if typ == MetricType.METRIC_TYPE_PERCENTAGE:
-                    self.mainw.addnstr(y_coord, coord[0], f'{calc_perc(m)}', hlen)
-                elif typ == MetricType.METRIC_TYPE_LATENCY:
-                    self.mainw.addnstr(y_coord, coord[0], f'{calc_lat(m)}', hlen)
-                elif typ == MetricType.METRIC_TYPE_STDEV:
-                    self.mainw.addnstr(y_coord, coord[0], f'{calc_stdev(m)}', hlen)
-                elif typ == MetricType.METRIC_TYPE_SIZE:
-                    self.mainw.addnstr(y_coord, coord[0], f'{calc_size(m)}', hlen)
-
-                    # average io sizes
-                    if key == "READ_IO_SIZES":
-                        coord = x_coord_map["READ_IO_AVG"]
-                    elif key == "WRITE_IO_SIZES":
-                        coord = x_coord_map["WRITE_IO_AVG"]
-                    hlen = coord[1] - len(ITEMS_PAD)
-                    self.mainw.addnstr(y_coord, coord[0], f'{calc_avg_size(m)}', hlen)
-
-                    # io speeds
-                    if key == "READ_IO_SIZES":
-                        coord = x_coord_map["READ_IO_SPEED"]
-                    elif key == "WRITE_IO_SIZES":
-                        coord = x_coord_map["WRITE_IO_SPEED"]
-                    hlen = coord[1] - len(ITEMS_PAD)
-                    speed = io_speeds[0 if key == "READ_IO_SIZES" else 1]
-                    self.mainw.addnstr(y_coord, coord[0], f'{speed}', hlen)
-                else:
-                    # display 0th element from metric tuple
-                    self.mainw.addnstr(y_coord, coord[0], f'{m[0]}', hlen)
-            else:
-                self.mainw.addnstr(y_coord, coord[0], "N/A", hlen)
-                if typ == MetricType.METRIC_TYPE_SIZE:
-                    # so are the avg and speed columns derived from it
-                    prefix = key[:-len("_SIZES")]
-                    for col in (f'{prefix}_AVG', f'{prefix}_SPEED'):
-                        coord = x_coord_map[col]
-                        self.mainw.addnstr(y_coord, coord[0], "N/A", coord[1] - len(ITEMS_PAD))
-            cidx += 1
+        for col, value in values.items():
+            x, width = x_coord_map[col]
+            self.mainw.addnstr(y_coord, x, 'N/A' if value is None else f'{value}',
+                               width - len(ITEMS_PAD))
 
         # the only MAIN_WINDOW_TOP_LINE_ITEMS_END column; last because it is long
         self.mainw.addstr(y_coord, x_coord_map[FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR][0],
                           mount_point_host_addr(client_meta))
 
     def refresh_clients(self, x_coord_map, stats_json, io_speeds):
-        """Draw a row per client into self.mainw; return the column each row ends at."""
+        """Draw a row per client into self.mainw, sorted by self.sort_column; return the
+        column each row ends at."""
         counters = [m.upper() for m in stats_json[GLOBAL_COUNTERS_KEY]]
+        client_metadata = stats_json[CLIENT_METADATA_KEY]
+        values = {client_id: client_values(metrics, counters, client_metadata[client_id],
+                                           io_speeds[client_id])
+                  for client_id, metrics in stats_json[GLOBAL_METRICS_KEY].items()}
         ends = []
-        for y_coord, (client_id, metrics) in enumerate(stats_json[GLOBAL_METRICS_KEY].items()):
+        for y_coord, client_id in enumerate(sort_clients(values, self.sort_column)):
             try:
-                self.refresh_client(client_id,
-                                    metrics,
-                                    counters,
-                                    stats_json[CLIENT_METADATA_KEY][client_id],
-                                    x_coord_map,
-                                    y_coord,
-                                    io_speeds[client_id])
+                self.refresh_client(client_id, values[client_id], client_metadata[client_id],
+                                    x_coord_map, y_coord)
             except curses.error:
                 # a row wider than build_table() allows for (e.g. tabs) must not hide the rest
                 pass
@@ -715,6 +736,8 @@ class FSTop:
         if self.mds_meta_error:
             clients_line += f' - {self.mds_meta_error}'
         self.header.addnstr(1, 0, clients_line, hlen)
+        self.header.addnstr(2, 0, f'Sort - {sort_column_name(self.sort_column)} | '
+                            's - sort menu', hlen, curses.A_DIM)
         return True
 
     def draw(self, stats_json, io_speeds, key):
@@ -722,7 +745,12 @@ class FSTop:
 
         A scroll key only moves the view over the table drawn before: redrawing every client
         takes longer than key repeat on a large cluster, so the view would lag the key.
+        While the 's' menu is open, it is drawn instead.
         """
+        if self.sort_row is not None:
+            self.draw_sort_menu(key)
+            curses.doupdate()
+            return
         if self.table_size is None or scroll_steps(key, 1) == (0, 0):
             self.draw_screen(stats_json, io_speeds, key)
         if self.table_size is not None:
@@ -733,22 +761,57 @@ class FSTop:
                 pass
         curses.doupdate()
 
-    def draw_screen(self, stats_json, io_speeds, key):
-        """Draw the header, and the client table for show_table(), from stats_json."""
+    def blank_screen(self, key):
+        """Blank stdscr for a draw after key and read the terminal size."""
         # clear repaints the whole terminal, dropping what librados or libcephfs printed
         # over it, but flickers if done on every key
         if key in (-1, curses.KEY_RESIZE):
             self.stdscr.clear()
         else:
             self.stdscr.erase()
+        self.refresh_window_size()
+
+    def draw_sort_menu(self, key):
+        """Draw the 's' menu, laid out as in v18, with the selected row reversed."""
+        self.blank_screen(key)
+        lines = [(1, 'Fields', curses.A_STANDOUT | curses.A_BOLD),
+                 (3, 'Up/Down to select, Enter to sort by it, "q" to go back', curses.A_DIM)]
+        lines += [(5 + i, label, curses.A_REVERSE if i == self.sort_row else curses.A_NORMAL)
+                  for i, (_, label) in enumerate(SORT_MENU)]
+        # shortcut: rows below a short terminal (< 23 lines) are cut off; scroll if that matters
+        for y, text, attr in lines:
+            try:
+                self.stdscr.addnstr(y, 0, text, self.width - 1, attr)
+            except curses.error:
+                pass
+        self.stdscr.noutrefresh()
+
+    def handle_sort_key(self, key):
+        """Open the 's' menu on 's'; while it is open, move its selection with key, and close it
+        on Enter, sorting by the selected column, or on 'q'."""
+        if self.sort_row is None:
+            if key == ord('s'):
+                self.sort_row = [col for col, _ in SORT_MENU].index(self.sort_column)
+        elif key in (curses.KEY_ENTER, ord('\n'), ord('\r')):
+            self.sort_column = SORT_MENU[self.sort_row][0]
+            self.sort_row = None
+            self.voff = 0  # show the top clients by the new order
+        elif key == ord('q'):
+            self.sort_row = None
+        else:
+            drow = scroll_steps(key, len(SORT_MENU))[0]
+            self.sort_row = scroll(self.sort_row, drow, len(SORT_MENU), 1)
+
+    def draw_screen(self, stats_json, io_speeds, key):
+        """Draw the header, and the client table for show_table(), from stats_json."""
+        self.blank_screen(key)
         # getch() refreshes stdscr first: done now, that cannot paint over the windows below
         self.stdscr.noutrefresh()
-        self.refresh_window_size()
         self.table_size = None
         if self.height <= 2 or self.width <= 2:
             return
         try:
-            self.header = curses.newwin(2, self.width - 1, 0, 0)
+            self.header = curses.newwin(3, self.width - 1, 0, 0)
             header_ok = self.refresh_header(stats_json)
             self.header.noutrefresh()
             if header_ok and self.height >= 5:
@@ -777,6 +840,7 @@ class FSTop:
             key = self.stdscr.getch()
             if key == curses.KEY_MOUSE:
                 key = mouse_key()
+            self.handle_sort_key(key)
 
 
 if __name__ == '__main__':
@@ -790,7 +854,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(
         description='Ceph Filesystem top utility',
         epilog='Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; '
-               'Home/End jump to its first/last column. Select text with Shift+drag.')
+               'Home/End jump to its first/last column. Press s to choose the metric clients '
+               'are sorted by (highest first). Select text with Shift+drag.')
     parser.add_argument('--cluster', nargs='?', const='ceph', default='ceph',
                         help='Ceph cluster to connect (default: ceph)')
     parser.add_argument('--id', nargs='?', const='admin', default='admin',
