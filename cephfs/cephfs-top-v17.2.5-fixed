@@ -7,6 +7,15 @@
 # client metadata from MDS 'session ls' in a background thread because
 # mgr/stats fails on metric feature_bits "0x"; default --id is admin; -d
 # requires a value.
+"""
+This is fixed and much improved version of `cephfs-top` shipped with Ceph v17.2.5.
+It is only meant to work with Ceph v17.2.5 clusters. It might work with older
+cluster versions. It will not work with later versions (metadata schema changed).
+
+For clusters newer than v17.2.5, try using `cephfs-top` that is shipped with the
+latest version of Ceph, rather than matching `cephfs-top` version to the version
+of Ceph you are running, so you get new features and bug fixes.
+"""
 
 import argparse
 import curses
