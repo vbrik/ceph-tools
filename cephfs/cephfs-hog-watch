@@ -28,7 +28,7 @@ import cephfs
 
 
 class FSTopException(Exception):
-    def __init__(self, msg=''):
+    def __init__(self, msg=""):
         self.error_msg = msg
 
     def get_error_msg(self):
@@ -44,7 +44,7 @@ class MetricType(Enum):
     METRIC_TYPE_STDEV = 4
 
 
-FS_TOP_PROG_STR = 'cephfs-hog-watch'
+FS_TOP_PROG_STR = "cephfs-hog-watch"
 
 # version match b/w fstop and stats emitted by mgr/stats
 FS_TOP_SUPPORTED_VER = 1
@@ -69,91 +69,152 @@ FS_TOP_MAIN_WINDOW_COL_CLIENT_ID = "client_id"
 FS_TOP_MAIN_WINDOW_COL_MNT_ROOT = "mount_root"
 FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR = "mount_point@host/addr"
 
-MAIN_WINDOW_TOP_LINE_ITEMS_START = [ITEMS_PAD,
-                                    FS_TOP_MAIN_WINDOW_COL_CLIENT_ID,
-                                    FS_TOP_MAIN_WINDOW_COL_MNT_ROOT]
+MAIN_WINDOW_TOP_LINE_ITEMS_START = [
+    ITEMS_PAD,
+    FS_TOP_MAIN_WINDOW_COL_CLIENT_ID,
+    FS_TOP_MAIN_WINDOW_COL_MNT_ROOT,
+]
 MAIN_WINDOW_TOP_LINE_ITEMS_END = [FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR]
 
 # counters without a column of their own, read only by RATE_COLUMNS
-HIDDEN_COUNTERS = ["READ_LATENCY", "WRITE_LATENCY", "METADATA_LATENCY",
-                   "STDEV_READ_LATENCY", "STDEV_WRITE_LATENCY", "STDEV_METADATA_LATENCY"]
+HIDDEN_COUNTERS = [
+    "READ_LATENCY",
+    "WRITE_LATENCY",
+    "METADATA_LATENCY",
+    "STDEV_READ_LATENCY",
+    "STDEV_WRITE_LATENCY",
+    "STDEV_METADATA_LATENCY",
+]
 
 # adjust this map according to stats version and maintain order
 # as emitted by mgr/stast
-MAIN_WINDOW_TOP_LINE_METRICS = OrderedDict([
-    ("CAP_HIT", MetricType.METRIC_TYPE_PERCENTAGE),
-    ("READ_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-    ("WRITE_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-    ("METADATA_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-    ("DENTRY_LEASE", MetricType.METRIC_TYPE_PERCENTAGE),
-    ("OPENED_FILES", MetricType.METRIC_TYPE_NONE),
-    ("PINNED_ICAPS", MetricType.METRIC_TYPE_NONE),
-    ("OPENED_INODES", MetricType.METRIC_TYPE_NONE),
-    ("READ_IO_SIZES", MetricType.METRIC_TYPE_SIZE),
-    ("WRITE_IO_SIZES", MetricType.METRIC_TYPE_SIZE),
-    ("AVG_READ_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-    ("STDEV_READ_LATENCY", MetricType.METRIC_TYPE_STDEV),
-    ("AVG_WRITE_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-    ("STDEV_WRITE_LATENCY", MetricType.METRIC_TYPE_STDEV),
-    ("AVG_METADATA_LATENCY", MetricType.METRIC_TYPE_LATENCY),
-    ("STDEV_METADATA_LATENCY", MetricType.METRIC_TYPE_STDEV),
-])
+MAIN_WINDOW_TOP_LINE_METRICS = OrderedDict(
+    [
+        ("CAP_HIT", MetricType.METRIC_TYPE_PERCENTAGE),
+        ("READ_LATENCY", MetricType.METRIC_TYPE_LATENCY),
+        ("WRITE_LATENCY", MetricType.METRIC_TYPE_LATENCY),
+        ("METADATA_LATENCY", MetricType.METRIC_TYPE_LATENCY),
+        ("DENTRY_LEASE", MetricType.METRIC_TYPE_PERCENTAGE),
+        ("OPENED_FILES", MetricType.METRIC_TYPE_NONE),
+        ("PINNED_ICAPS", MetricType.METRIC_TYPE_NONE),
+        ("OPENED_INODES", MetricType.METRIC_TYPE_NONE),
+        ("READ_IO_SIZES", MetricType.METRIC_TYPE_SIZE),
+        ("WRITE_IO_SIZES", MetricType.METRIC_TYPE_SIZE),
+        ("AVG_READ_LATENCY", MetricType.METRIC_TYPE_LATENCY),
+        ("STDEV_READ_LATENCY", MetricType.METRIC_TYPE_STDEV),
+        ("AVG_WRITE_LATENCY", MetricType.METRIC_TYPE_LATENCY),
+        ("STDEV_WRITE_LATENCY", MetricType.METRIC_TYPE_STDEV),
+        ("AVG_METADATA_LATENCY", MetricType.METRIC_TYPE_LATENCY),
+        ("STDEV_METADATA_LATENCY", MetricType.METRIC_TYPE_STDEV),
+    ]
+)
 MGR_STATS_COUNTERS = list(MAIN_WINDOW_TOP_LINE_METRICS.keys())
 
 # kinds of SORT_MENU columns
-NOW, SINCE_MOUNT, LAST_UPDATE = 'now', 'since mount', 'last update'
+NOW, SINCE_MOUNT, LAST_UPDATE = "now", "since mount", "last update"
 
 
 def _io_menu(rw, r):
     """Return the SORT_MENU rows of reads or writes (rw 'read' or 'write', r 'r' or 'w')."""
-    sizes = f'{rw}_io_sizes'
-    pair = f'{sizes} = [ops, bytes]'
-    did = 'read' if rw == 'read' else 'written'
+    sizes = f"{rw}_io_sizes"
+    pair = f"{sizes} = [ops, bytes]"
+    did = "read" if rw == "read" else "written"
     return [
-        (f'{rw.upper()}_IO_SIZES', f'{r}tio', SINCE_MOUNT, f'data {did} (MiB)',
-         f'{sizes}[1] / 2^20; {pair}'),
-        (f'{rw.upper()}_IO_AVG', f'{r}sz', LAST_UPDATE, f'average {rw} size (KiB)',
-         f'd({sizes}[1]) / d({sizes}[0]) / 1024; {pair}'),
-        (f'{rw.upper()}_IO_SPEED', f'{r}sp', LAST_UPDATE, f'{rw} throughput (MiB/s)',
-         f'd({sizes}[1]) / 2^20 / T; {pair}'),
-        (f'{rw.upper()}_IO_OPS', f'{r}ops', LAST_UPDATE, f'{rw}s per second',
-         f'd({sizes}[0]) / T; {pair}'),
+        (
+            f"{rw.upper()}_IO_SIZES",
+            f"{r}tio",
+            SINCE_MOUNT,
+            f"data {did} (MiB)",
+            f"{sizes}[1] / 2^20; {pair}",
+        ),
+        (
+            f"{rw.upper()}_IO_AVG",
+            f"{r}sz",
+            LAST_UPDATE,
+            f"average {rw} size (KiB)",
+            f"d({sizes}[1]) / d({sizes}[0]) / 1024; {pair}",
+        ),
+        (
+            f"{rw.upper()}_IO_SPEED",
+            f"{r}sp",
+            LAST_UPDATE,
+            f"{rw} throughput (MiB/s)",
+            f"d({sizes}[1]) / 2^20 / T; {pair}",
+        ),
+        (
+            f"{rw.upper()}_IO_OPS",
+            f"{r}ops",
+            LAST_UPDATE,
+            f"{rw}s per second",
+            f"d({sizes}[0]) / T; {pair}",
+        ),
     ]
 
 
 def _latency_menu(op, m, what):
     """Return the SORT_MENU row of the average latency of op ('read', 'write', 'metadata')."""
-    return (f'AVG_{op.upper()}_LATENCY', f'{m}lat', LAST_UPDATE, f'average {what} latency (ms)',
-            f'd({op}_latency) / d(stdev_{op}_latency[1]); {op}_latency = latency sum '
-            f'[sec, nsec], stdev_{op}_latency[1] = ops')
+    return (
+        f"AVG_{op.upper()}_LATENCY",
+        f"{m}lat",
+        LAST_UPDATE,
+        f"average {what} latency (ms)",
+        (
+            f"d({op}_latency) / d(stdev_{op}_latency[1]); {op}_latency = latency sum "
+            f"[sec, nsec], stdev_{op}_latency[1] = ops"
+        ),
+    )
 
 
 # the 's' menu: (client_values() column, name, kind, description, how it is computed);
 # clients sort descending by the column. Formulas are ASCII: a C locale cannot draw more.
 SORT_MENU = [
-    ('CAP_HIT', 'chit', LAST_UPDATE, '% of cap checks answered by caps already held',
-     'd(cap_hit[0]) / (d(cap_hit[0]) + d(cap_hit[1])) * 100; cap_hit = [hits, misses]'),
-    ('DENTRY_LEASE', 'dlease', LAST_UPDATE, '% of dentry lookups answered by a valid lease',
-     'd(dentry_lease[0]) / (d(dentry_lease[0]) + d(dentry_lease[1])) * 100; '
-     'dentry_lease = [hits, misses]'),
-    ('OPENED_FILES', 'ofiles', NOW, 'open file handles', 'opened_files[0]'),
-    ('PINNED_ICAPS', 'caps', NOW, 'inodes the client holds caps on', 'pinned_icaps[0]'),
-    ('OPENED_INODES', 'oinodes', NOW, 'inodes with an open file', 'opened_inodes[0]'),
-    ('TOTAL_INODES', 'tinodes', NOW, "inodes in the client's cache",
-     'opened_inodes[1], sent as u64 but signed'),
-    *_io_menu('read', 'r'),
-    *_io_menu('write', 'w'),
-    _latency_menu('read', 'r', 'read'),
-    _latency_menu('write', 'w', 'write'),
-    _latency_menu('metadata', 'm', 'metadata (MDS request)'),
-    ('METADATA_OPS', 'mops', LAST_UPDATE, 'metadata (MDS) requests per second',
-     'd(stdev_metadata_latency[1]) / T; stdev_metadata_latency[1] = ops'),
+    (
+        "CAP_HIT",
+        "chit",
+        LAST_UPDATE,
+        "% of cap checks answered by caps already held",
+        "d(cap_hit[0]) / (d(cap_hit[0]) + d(cap_hit[1])) * 100; cap_hit = [hits, misses]",
+    ),
+    (
+        "DENTRY_LEASE",
+        "dlease",
+        LAST_UPDATE,
+        "% of dentry lookups answered by a valid lease",
+        (
+            "d(dentry_lease[0]) / (d(dentry_lease[0]) + d(dentry_lease[1])) * 100; "
+            "dentry_lease = [hits, misses]"
+        ),
+    ),
+    ("OPENED_FILES", "ofiles", NOW, "open file handles", "opened_files[0]"),
+    ("PINNED_ICAPS", "caps", NOW, "inodes the client holds caps on", "pinned_icaps[0]"),
+    ("OPENED_INODES", "oinodes", NOW, "inodes with an open file", "opened_inodes[0]"),
+    (
+        "TOTAL_INODES",
+        "tinodes",
+        NOW,
+        "inodes in the client's cache",
+        "opened_inodes[1], sent as u64 but signed",
+    ),
+    *_io_menu("read", "r"),
+    *_io_menu("write", "w"),
+    _latency_menu("read", "r", "read"),
+    _latency_menu("write", "w", "write"),
+    _latency_menu("metadata", "m", "metadata (MDS request)"),
+    (
+        "METADATA_OPS",
+        "mops",
+        LAST_UPDATE,
+        "metadata (MDS) requests per second",
+        "d(stdev_metadata_latency[1]) / T; stdev_metadata_latency[1] = ops",
+    ),
 ]
 DEFAULT_SORT_COLUMN = "CAP_HIT"
 
-FS_TOP_VERSION_HEADER_FMT = '{prog_name} - {now}'
-FS_TOP_CLIENT_HEADER_FMT = 'Client(s): {num_clients} - {num_mounts} FUSE, '\
-    '{num_kclients} kclient, {num_libs} libcephfs'
+FS_TOP_VERSION_HEADER_FMT = "{prog_name} - {now}"
+FS_TOP_CLIENT_HEADER_FMT = (
+    "Client(s): {num_clients} - {num_mounts} FUSE, "
+    "{num_kclients} kclient, {num_libs} libcephfs"
+)
 
 CLIENT_METADATA_KEY = "client_metadata"
 CLIENT_METADATA_MOUNT_POINT_KEY = "mount_point"
@@ -165,14 +226,15 @@ CLIENT_METADATA_VALID_METRICS_KEY = "valid_metrics"
 GLOBAL_METRICS_KEY = "global_metrics"
 GLOBAL_COUNTERS_KEY = "global_counters"
 
+
 class _Idle:
     """client_values() value of a hit % over no lookups."""
 
     def __str__(self):
-        return '-'
+        return "-"
 
     def __repr__(self):
-        return 'IDLE'
+        return "IDLE"
 
 
 IDLE = _Idle()
@@ -209,13 +271,22 @@ def _io_columns(rw):
     """Return the RATE_COLUMNS of reads or writes (rw 'READ' or 'WRITE')."""
     sizes, lat, count = f"{rw}_IO_SIZES", f"{rw}_LATENCY", f"STDEV_{rw}_LATENCY"
     return {
-        f"{rw}_IO_AVG": ((sizes,), lambda p: (p[0], p[1]),
-                         lambda d, t: calc_ratio(d[1] / 1024, d[0])),
-        f"{rw}_IO_SPEED": ((sizes,), lambda p: (p[1],),
-                           lambda d, t: calc_rate(d[0] / (1024 * 1024), t)),
+        f"{rw}_IO_AVG": (
+            (sizes,),
+            lambda p: (p[0], p[1]),
+            lambda d, t: calc_ratio(d[1] / 1024, d[0]),
+        ),
+        f"{rw}_IO_SPEED": (
+            (sizes,),
+            lambda p: (p[1],),
+            lambda d, t: calc_rate(d[0] / (1024 * 1024), t),
+        ),
         f"{rw}_IO_OPS": ((sizes,), lambda p: (p[0],), lambda d, t: calc_rate(d[0], t)),
-        f"AVG_{rw}_LATENCY": ((lat, count), lambda s, c: (nsec(s), c[1]),
-                              lambda d, t: calc_ratio(d[0] / 10**6, d[1])),
+        f"AVG_{rw}_LATENCY": (
+            (lat, count),
+            lambda s, c: (nsec(s), c[1]),
+            lambda d, t: calc_ratio(d[0] / 10**6, d[1]),
+        ),
     }
 
 
@@ -226,14 +297,23 @@ def _io_columns(rw):
 # A column is N/A for a client that does not report every one of its counters.
 RATE_COLUMNS = {
     "CAP_HIT": (("CAP_HIT",), lambda p: (p[0], p[1]), lambda d, t: calc_perc(*d)),
-    "DENTRY_LEASE": (("DENTRY_LEASE",), lambda p: (p[0], p[1]), lambda d, t: calc_perc(*d)),
+    "DENTRY_LEASE": (
+        ("DENTRY_LEASE",),
+        lambda p: (p[0], p[1]),
+        lambda d, t: calc_perc(*d),
+    ),
     **_io_columns("READ"),
     **_io_columns("WRITE"),
-    "AVG_METADATA_LATENCY": (("METADATA_LATENCY", "STDEV_METADATA_LATENCY"),
-                             lambda s, c: (nsec(s), c[1]),
-                             lambda d, t: calc_ratio(d[0] / 10**6, d[1])),
-    "METADATA_OPS": (("STDEV_METADATA_LATENCY",), lambda p: (p[1],),
-                     lambda d, t: calc_rate(d[0], t)),
+    "AVG_METADATA_LATENCY": (
+        ("METADATA_LATENCY", "STDEV_METADATA_LATENCY"),
+        lambda s, c: (nsec(s), c[1]),
+        lambda d, t: calc_ratio(d[0] / 10**6, d[1]),
+    ),
+    "METADATA_OPS": (
+        ("STDEV_METADATA_LATENCY",),
+        lambda p: (p[1],),
+        lambda d, t: calc_rate(d[0], t),
+    ),
 }
 
 
@@ -260,7 +340,11 @@ def calc_rates(metrics_by_client, counters, prev, duration):
             cur = totals(*(pairs[c] for c in needs))
             last = old.get(col)  # (totals, value)
             if any(cur):
-                base = last[0] if last and all(c >= b for c, b in zip(cur, last[0])) else cur
+                base = (
+                    last[0]
+                    if last and all(c >= b for c, b in zip(cur, last[0]))
+                    else cur
+                )
                 # shortcut: after a lacking report the change spans two updates, so a
                 # rate (not a ratio) reads up to 2x; only cap_hit is seen to lack reports
                 last = (cur, value_of([c - b for c, b in zip(cur, base)], duration))
@@ -273,21 +357,28 @@ def calc_rates(metrics_by_client, counters, prev, duration):
 
 
 # for the shown counters whose own column is not in RATE_COLUMNS
-CALC_BY_TYPE = {MetricType.METRIC_TYPE_SIZE: calc_size,
-                MetricType.METRIC_TYPE_NONE: lambda m: m[0]}
+CALC_BY_TYPE = {
+    MetricType.METRIC_TYPE_SIZE: calc_size,
+    MetricType.METRIC_TYPE_NONE: lambda m: m[0],
+}
 
 # columns shown after a counter's own, as (column, heading, value of the counter's
 # pair); None means the value is calc_rates()'s. OPENED_INODES holds [opened, cached inodes].
 EXTRA_COLUMNS = {
     # the client sends a signed sum as u64; seen below 0 on kernel clients
-    "OPENED_INODES": [("TOTAL_INODES", "tinodes",
-                       lambda m: m[1] - 2**64 if m[1] >= 2**63 else m[1])],
-    "READ_IO_SIZES": [("READ_IO_AVG", "rsz(KiB)", None),
-                      ("READ_IO_SPEED", "rsp(MiB/s)", None),
-                      ("READ_IO_OPS", "rops(/s)", None)],
-    "WRITE_IO_SIZES": [("WRITE_IO_AVG", "wsz(KiB)", None),
-                       ("WRITE_IO_SPEED", "wsp(MiB/s)", None),
-                       ("WRITE_IO_OPS", "wops(/s)", None)],
+    "OPENED_INODES": [
+        ("TOTAL_INODES", "tinodes", lambda m: m[1] - 2**64 if m[1] >= 2**63 else m[1])
+    ],
+    "READ_IO_SIZES": [
+        ("READ_IO_AVG", "rsz(KiB)", None),
+        ("READ_IO_SPEED", "rsp(MiB/s)", None),
+        ("READ_IO_OPS", "rops(/s)", None),
+    ],
+    "WRITE_IO_SIZES": [
+        ("WRITE_IO_AVG", "wsz(KiB)", None),
+        ("WRITE_IO_SPEED", "wsp(MiB/s)", None),
+        ("WRITE_IO_OPS", "wops(/s)", None),
+    ],
     "AVG_METADATA_LATENCY": [("METADATA_OPS", "mops(/s)", None)],
 }
 
@@ -305,9 +396,15 @@ def client_values(metrics, counters, client_meta, rates):
     for item, m in zip(counters, metrics):
         if item in HIDDEN_COUNTERS:
             continue
-        own = rates[item] if item in rates else CALC_BY_TYPE[MAIN_WINDOW_TOP_LINE_METRICS[item]](m)
-        columns = [(item, own)] + [(col, rates[col] if calc is None else calc(m))
-                                   for col, _, calc in EXTRA_COLUMNS.get(item, [])]
+        own = (
+            rates[item]
+            if item in rates
+            else CALC_BY_TYPE[MAIN_WINDOW_TOP_LINE_METRICS[item]](m)
+        )
+        columns = [(item, own)] + [
+            (col, rates[col] if calc is None else calc(m))
+            for col, _, calc in EXTRA_COLUMNS.get(item, [])
+        ]
         for col, value in columns:
             needs = RATE_COLUMNS[col][0] if col in RATE_COLUMNS else (item,)
             values[col] = value if all(c.lower() in valid for c in needs) else None
@@ -316,15 +413,17 @@ def client_values(metrics, counters, client_meta, rates):
 
 def cell_text(value):
     """Return the table text of a client_values() value."""
-    return 'N/A' if value is None else f'{value}'
+    return "N/A" if value is None else f"{value}"
 
 
 def sort_clients(values_by_client, column):
     """Return the client ids of {client_id: client_values()} by column, highest first,
     then IDLE, then N/A (or not reported by the mgr); ties keep their order."""
+
     def key(client_id):
         value = values_by_client[client_id].get(column)
         return (value is None, value is IDLE, 0 if value in (None, IDLE) else -value)
+
     return sorted(values_by_client, key=key)
 
 
@@ -335,70 +434,98 @@ def sort_column_name(column):
 
 def is_pair(value):
     """Return whether value is an [int, int] mgr/stats counter pair."""
-    return isinstance(value, list) and len(value) == 2 and all(isinstance(v, int) for v in value)
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(isinstance(v, int) for v in value)
+    )
 
 
 def check_perf_stats(stats):
     """Raise FSTopException unless an 'fs perf stats' answer has the structure this tool
     reads. Only structure: some clients send odd values (see calc_rates)."""
+
     def bad(what):
-        return FSTopException(f'incompatible \'fs perf stats\' output: {what}')
+        return FSTopException(f"incompatible 'fs perf stats' output: {what}")
+
     if not isinstance(stats, dict):
-        raise bad('not a JSON object')
-    if stats.get('version') != FS_TOP_SUPPORTED_VER:
-        raise bad(f'version {stats.get("version")!r}, expected {FS_TOP_SUPPORTED_VER}')
-    for key, typ in ((GLOBAL_COUNTERS_KEY, list), (GLOBAL_METRICS_KEY, dict),
-                     (CLIENT_METADATA_KEY, dict)):
+        raise bad("not a JSON object")
+    if stats.get("version") != FS_TOP_SUPPORTED_VER:
+        raise bad(f"version {stats.get('version')!r}, expected {FS_TOP_SUPPORTED_VER}")
+    for key, typ in (
+        (GLOBAL_COUNTERS_KEY, list),
+        (GLOBAL_METRICS_KEY, dict),
+        (CLIENT_METADATA_KEY, dict),
+    ):
         if not isinstance(stats.get(key), typ):
-            raise bad(f'{key} is not a JSON {"array" if typ is list else "object"}')
+            raise bad(f"{key} is not a JSON {'array' if typ is list else 'object'}")
     # order too: client_meta_from_session() reads feature bit i as MGR_STATS_COUNTERS[i]
     counters = [str(c).upper() for c in stats[GLOBAL_COUNTERS_KEY]]
     if counters != MGR_STATS_COUNTERS:
-        raise bad(f'{GLOBAL_COUNTERS_KEY} {counters}, expected {MGR_STATS_COUNTERS}')
+        raise bad(f"{GLOBAL_COUNTERS_KEY} {counters}, expected {MGR_STATS_COUNTERS}")
     for client_id, metrics in stats[GLOBAL_METRICS_KEY].items():
-        if not (isinstance(metrics, list) and len(metrics) == len(counters)
-                and all(is_pair(m) for m in metrics)):
-            raise bad(f'{client_id} metrics are not {len(counters)} [int, int] pairs')
+        if not (
+            isinstance(metrics, list)
+            and len(metrics) == len(counters)
+            and all(is_pair(m) for m in metrics)
+        ):
+            raise bad(f"{client_id} metrics are not {len(counters)} [int, int] pairs")
     for client_id, meta in stats[CLIENT_METADATA_KEY].items():
         if not isinstance(meta, dict):
-            raise bad(f'{client_id} metadata is not a JSON object')
+            raise bad(f"{client_id} metadata is not a JSON object")
 
 
 def check_session_ls(sessions):
     """Raise FSTopException unless an MDS 'session ls' answer has the structure
     fetch_mds_client_metadata() and client_meta_from_session() read."""
+
     def bad(what):
-        return FSTopException(f'incompatible MDS \'session ls\' output: {what}')
+        return FSTopException(f"incompatible MDS 'session ls' output: {what}")
+
     if not isinstance(sessions, list):
-        raise bad('not a JSON array')
+        raise bad("not a JSON array")
     for session in sessions:
-        if not (isinstance(session, dict) and isinstance(session.get('id'), int)
-                and isinstance(session.get('client_metadata'), dict)):
-            raise bad('a session without an integer id and a client_metadata object')
+        if not (
+            isinstance(session, dict)
+            and isinstance(session.get("id"), int)
+            and isinstance(session.get("client_metadata"), dict)
+        ):
+            raise bad("a session without an integer id and a client_metadata object")
         # absent from clients that predate metrics; their columns are N/A
-        spec = session['client_metadata'].get('metric_spec', {})
-        if not (isinstance(spec, dict) and isinstance(spec.get('metric_flags', {}), dict)
-                and isinstance(spec.get('metric_flags', {}).get('feature_bits', ''), str)):
-            raise bad(f'client.{session["id"]} metric_spec is not '
-                      '{"metric_flags": {"feature_bits": "0x..."}}')
+        spec = session["client_metadata"].get("metric_spec", {})
+        if not (
+            isinstance(spec, dict)
+            and isinstance(spec.get("metric_flags", {}), dict)
+            and isinstance(spec.get("metric_flags", {}).get("feature_bits", ""), str)
+        ):
+            raise bad(
+                f"client.{session['id']} metric_spec is not "
+                '{"metric_flags": {"feature_bits": "0x..."}}'
+            )
 
 
 def client_meta_from_session(meta):
     """Return mgr/stats-style client metadata built from a 'session ls' client_metadata."""
-    entry = {k: meta.get(k, 'N/A') for k in (CLIENT_METADATA_HOSTNAME_KEY,
-                                             CLIENT_METADATA_MOUNT_ROOT_KEY,
-                                             CLIENT_METADATA_MOUNT_POINT_KEY)}
-    if 'kernel_version' in meta:
-        entry['kernel_version'] = meta['kernel_version']
-    bits = meta.get('metric_spec', {}).get('metric_flags', {}).get('feature_bits', '')
+    entry = {
+        k: meta.get(k, "N/A")
+        for k in (
+            CLIENT_METADATA_HOSTNAME_KEY,
+            CLIENT_METADATA_MOUNT_ROOT_KEY,
+            CLIENT_METADATA_MOUNT_POINT_KEY,
+        )
+    }
+    if "kernel_version" in meta:
+        entry["kernel_version"] = meta["kernel_version"]
+    bits = meta.get("metric_spec", {}).get("metric_flags", {}).get("feature_bits", "")
     # clients set this; "0x" is what crashes mgr/stats, so treat any bad value as 0
     try:
-        features = int(bits[2:] or '0', 16)
+        features = int(bits[2:] or "0", 16)
     except (ValueError, TypeError):
         features = 0
     # bit i is MGR_STATS_COUNTERS[i], as in mgr/stats MDS_PERF_QUERY_COUNTERS_MAP
     entry[CLIENT_METADATA_VALID_METRICS_KEY] = [
-        c.lower() for i, c in enumerate(MGR_STATS_COUNTERS) if features & (1 << i)]
+        c.lower() for i, c in enumerate(MGR_STATS_COUNTERS) if features & (1 << i)
+    ]
     return entry
 
 
@@ -424,7 +551,7 @@ def wrap(s, sl):
     """return a '+' suffixed wrapped string"""
     if len(s) < sl:
         return s
-    return f'{s[0:sl-1]}+'
+    return f"{s[0 : sl - 1]}+"
 
 
 # pseudo keys for the mouse wheel: getch() returns no negative key but -1 (none), while
@@ -432,7 +559,7 @@ def wrap(s, sl):
 WHEEL_UP, WHEEL_DOWN = -2, -3
 WHEEL_ROWS = 3
 # Python < 3.10 lacks the constant; this is its value in ncurses 6 (5 bits per button)
-BUTTON5_PRESSED = getattr(curses, 'BUTTON5_PRESSED', curses.BUTTON4_PRESSED << 5)
+BUTTON5_PRESSED = getattr(curses, "BUTTON5_PRESSED", curses.BUTTON4_PRESSED << 5)
 
 
 def mouse_key():
@@ -454,11 +581,18 @@ def scroll_steps(key, page):
 
     Home and End step far enough for scroll() to clamp them to the first and last column.
     """
-    return {curses.KEY_UP: (-1, 0), curses.KEY_DOWN: (1, 0),
-            WHEEL_UP: (-WHEEL_ROWS, 0), WHEEL_DOWN: (WHEEL_ROWS, 0),
-            curses.KEY_PPAGE: (-page, 0), curses.KEY_NPAGE: (page, 0),
-            curses.KEY_LEFT: (0, -1), curses.KEY_RIGHT: (0, 1),
-            curses.KEY_HOME: (0, -sys.maxsize), curses.KEY_END: (0, sys.maxsize)}.get(key, (0, 0))
+    return {
+        curses.KEY_UP: (-1, 0),
+        curses.KEY_DOWN: (1, 0),
+        WHEEL_UP: (-WHEEL_ROWS, 0),
+        WHEEL_DOWN: (WHEEL_ROWS, 0),
+        curses.KEY_PPAGE: (-page, 0),
+        curses.KEY_NPAGE: (page, 0),
+        curses.KEY_LEFT: (0, -1),
+        curses.KEY_RIGHT: (0, 1),
+        curses.KEY_HOME: (0, -sys.maxsize),
+        curses.KEY_END: (0, sys.maxsize),
+    }.get(key, (0, 0))
 
 
 def scroll(offset, step, content, view):
@@ -469,10 +603,14 @@ def scroll(offset, step, content, view):
 
 def mount_point_host_addr(client_meta):
     """Return the mount_point@host/addr column text for a client."""
-    keys = (CLIENT_METADATA_MOUNT_POINT_KEY, CLIENT_METADATA_HOSTNAME_KEY, CLIENT_METADATA_IP_KEY)
+    keys = (
+        CLIENT_METADATA_MOUNT_POINT_KEY,
+        CLIENT_METADATA_HOSTNAME_KEY,
+        CLIENT_METADATA_IP_KEY,
+    )
     if not all(k in client_meta for k in keys):
-        return 'N/A'
-    return '{}@{}/{}'.format(*(client_meta[k] for k in keys))
+        return "N/A"
+    return "{}@{}/{}".format(*(client_meta[k] for k in keys))
 
 
 class FSTop:
@@ -486,7 +624,9 @@ class FSTop:
         self.exit_ev = Event()
         self.cephfs = None
         self.mgr_stats_period = DEFAULT_MGR_STATS_PERIOD
-        self.last_global_metrics = None  # mgr/stats sample the rates were last computed on
+        self.last_global_metrics = (
+            None  # mgr/stats sample the rates were last computed on
+        )
         self.rates_change_time = None  # when that sample first appeared
         self.rate_state = {}
         self.rates = {}
@@ -497,10 +637,14 @@ class FSTop:
         self.mds_meta_error = None
         self.voff, self.hoff = 0, 0  # client table scroll offsets: rows, columns
         self.topl = self.mainw = None  # client table heading and rows pads
-        self.table_size = None  # (rows, columns) of the drawn client table; None if not drawn
+        self.table_size = (
+            None  # (rows, columns) of the drawn client table; None if not drawn
+        )
         self.col_width = {}  # widest text seen per client_values() column, so columns never shrink
         self.sort_column = DEFAULT_SORT_COLUMN
-        self.sort_row = None  # selected SORT_MENU row while the 's' menu is shown, else None
+        self.sort_row = (
+            None  # selected SORT_MENU row while the 's' menu is shown, else None
+        )
         self.menu_off = 0  # first SORT_MENU row shown
 
     def refresh_window_size(self):
@@ -512,23 +656,28 @@ class FSTop:
     def init(self):
         try:
             if self.conffile:
-                r_rados = rados.Rados(rados_id=self.client_name, clustername=self.cluster_name,
-                                      conffile=self.conffile)
+                r_rados = rados.Rados(
+                    rados_id=self.client_name,
+                    clustername=self.cluster_name,
+                    conffile=self.conffile,
+                )
             else:
-                r_rados = rados.Rados(rados_id=self.client_name, clustername=self.cluster_name)
+                r_rados = rados.Rados(
+                    rados_id=self.client_name, clustername=self.cluster_name
+                )
             r_rados.conf_read_file()
             r_rados.connect()
             self.rados = r_rados
         except rados.Error as e:
             if e.errno == errno.ENOENT:
-                raise FSTopException(f'cluster {self.cluster_name} does not exist')
+                raise FSTopException(f"cluster {self.cluster_name} does not exist")
             else:
-                raise FSTopException(f'error connecting to cluster: {e}')
+                raise FSTopException(f"error connecting to cluster: {e}")
         try:
             self.cephfs = cephfs.LibCephFS(rados_inst=self.rados)
             self.cephfs.init()
         except cephfs.Error as e:
-            raise FSTopException(f'error initializing libcephfs: {e}')
+            raise FSTopException(f"error initializing libcephfs: {e}")
         self.verify_perf_stats_support()
         self.check_compatibility()
         self.mgr_stats_period = self.read_mgr_stats_period()
@@ -562,16 +711,18 @@ class FSTop:
         self.run_display()
 
     def verify_perf_stats_support(self):
-        mon_cmd = {'prefix': 'mgr module ls', 'format': 'json'}
+        mon_cmd = {"prefix": "mgr module ls", "format": "json"}
         try:
-            ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b'')
+            ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b"")
         except rados.Error as e:
-            raise FSTopException(f'error checking \'stats\' module: {e}')
+            raise FSTopException(f"error checking 'stats' module: {e}")
         if ret != 0:
-            raise FSTopException(f'error checking \'stats\' module: {out}')
-        if 'stats' not in json.loads(buf.decode('utf-8'))['enabled_modules']:
-            raise FSTopException('\'stats\' module not enabled. Use \'ceph mgr module '
-                                 'enable stats\' to enable')
+            raise FSTopException(f"error checking 'stats' module: {out}")
+        if "stats" not in json.loads(buf.decode("utf-8"))["enabled_modules"]:
+            raise FSTopException(
+                "'stats' module not enabled. Use 'ceph mgr module "
+                "enable stats' to enable"
+            )
 
     def check_compatibility(self):
         """Raise FSTopException unless mgr/stats and MDS answers have the structure this
@@ -587,24 +738,28 @@ class FSTop:
     def read_mgr_stats_period(self):
         """Return the mgr_stats_period config in seconds, or DEFAULT_MGR_STATS_PERIOD if
         it cannot be read; only IO speeds depend on it, so do not fail over it."""
-        mon_cmd = {'prefix': 'config get', 'who': 'mgr', 'key': 'mgr_stats_period',
-                   'format': 'json'}
+        mon_cmd = {
+            "prefix": "config get",
+            "who": "mgr",
+            "key": "mgr_stats_period",
+            "format": "json",
+        }
         try:
-            ret, buf, _ = self.rados.mon_command(json.dumps(mon_cmd), b'')
+            ret, buf, _ = self.rados.mon_command(json.dumps(mon_cmd), b"")
             period = float(json.loads(buf)) if ret == 0 else 0
         except (rados.Error, ValueError):
             period = 0
         return period if period > 0 else DEFAULT_MGR_STATS_PERIOD
 
     def perf_stats_query(self):
-        mgr_cmd = {'prefix': 'fs perf stats', 'format': 'json'}
+        mgr_cmd = {"prefix": "fs perf stats", "format": "json"}
         try:
-            ret, buf, out = self.rados.mgr_command(json.dumps(mgr_cmd), b'')
+            ret, buf, out = self.rados.mgr_command(json.dumps(mgr_cmd), b"")
         except rados.Error as e:
-            raise FSTopException(f'error in \'perf stats\' query: {e}')
+            raise FSTopException(f"error in 'perf stats' query: {e}")
         if ret != 0:
-            raise FSTopException(f'error in \'perf stats\' query: {out}')
-        return json.loads(buf.decode('utf-8'))
+            raise FSTopException(f"error in 'perf stats' query: {out}")
+        return json.loads(buf.decode("utf-8"))
 
     def add_mds_client_metadata(self, stats_json):
         """Merge client metadata from MDS 'session ls' into stats_json.
@@ -617,8 +772,11 @@ class FSTop:
         """
         clients = set(stats_json[GLOBAL_METRICS_KEY])
         now = time.monotonic()
-        if (self.mds_meta_fetch is None and clients - self.mds_meta_seen
-                and now >= self.mds_meta_next_fetch):
+        if (
+            self.mds_meta_fetch is None
+            and clients - self.mds_meta_seen
+            and now >= self.mds_meta_next_fetch
+        ):
             future = run_in_daemon_thread(self.fetch_mds_client_metadata)
             self.mds_meta_fetch = (future, clients, now)
             self.mds_meta_next_fetch = now + MDS_META_FETCH_INTERVAL
@@ -632,42 +790,55 @@ class FSTop:
                 if not self.mds_meta_error:
                     self.mds_meta_seen |= fetched_clients
             else:
-                self.mds_meta_error = ('MDS session ls: no answer for '
-                                       f'{time.monotonic() - started:.0f}s')
+                self.mds_meta_error = (
+                    f"MDS session ls: no answer for {time.monotonic() - started:.0f}s"
+                )
         # mgr/stats can report a client's metrics before its metadata entry exists
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         for client_id in stats_json[GLOBAL_METRICS_KEY]:
             client_metadata.setdefault(client_id, {}).update(
-                self.mds_client_meta.get(client_id, {}))
+                self.mds_client_meta.get(client_id, {})
+            )
 
     def fetch_mds_client_metadata(self):
         """Return ({client_id: metadata}, error message or None) from fetch_mds_sessions()."""
         answers, error = self.fetch_mds_sessions()
-        return {f'client.{session["id"]}': client_meta_from_session(session['client_metadata'])
-                for answer in answers for session in answer}, error
+        return {
+            f"client.{session['id']}": client_meta_from_session(
+                session["client_metadata"]
+            )
+            for answer in answers
+            for session in answer
+        }, error
 
     def fetch_mds_sessions(self):
         """Return ([the 'session ls' answer of each active MDS], error message or None).
         Raise FSTopException if this user may not run it."""
-        mon_cmd = {'prefix': 'fs dump', 'format': 'json'}
-        ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b'')
+        mon_cmd = {"prefix": "fs dump", "format": "json"}
+        ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b"")
         if ret != 0:
-            return [], f'\'fs dump\' failed: {out or os.strerror(-ret)}'
-        gids = [info['gid'] for fs in json.loads(buf)['filesystems']
-                for info in fs['mdsmap']['info'].values() if info['state'] == 'up:active']
-        cmd = json.dumps({'prefix': 'session ls', 'format': 'json'})
+            return [], f"'fs dump' failed: {out or os.strerror(-ret)}"
+        gids = [
+            info["gid"]
+            for fs in json.loads(buf)["filesystems"]
+            for info in fs["mdsmap"]["info"].values()
+            if info["state"] == "up:active"
+        ]
+        cmd = json.dumps({"prefix": "session ls", "format": "json"})
         answers, errors = [], []
         for gid in gids:
-            ret, buf, out = self.cephfs.mds_command(str(gid), cmd, '')
+            ret, buf, out = self.cephfs.mds_command(str(gid), cmd, "")
             if ret == -errno.EACCES:
-                raise FSTopException(f'\'session ls\' denied for client.{self.client_name}: '
-                                     'it needs mds \'allow *\' (use --id admin)')
+                raise FSTopException(
+                    f"'session ls' denied for client.{self.client_name}: "
+                    "it needs mds 'allow *' (use --id admin)"
+                )
             if ret != 0:
                 # e.g. the MDS failed over since 'fs dump'
-                errors.append(f'gid {gid}: {out or os.strerror(-ret)}')
+                errors.append(f"gid {gid}: {out or os.strerror(-ret)}")
                 continue
             answers.append(json.loads(buf))
-        error = f'MDS session ls failed ({"; ".join(errors)})' if errors else None
+        error = f"MDS session ls failed ({'; '.join(errors)})" if errors else None
         return answers, error
 
     def update_rates(self, stats_json):
@@ -689,7 +860,8 @@ class FSTop:
                 return calc_rates(metrics, counters, {}, self.mgr_stats_period)[0]
             return self.rates
         self.rates, self.rate_state = calc_rates(
-            metrics, counters, self.rate_state, self.mgr_stats_period)
+            metrics, counters, self.rate_state, self.mgr_stats_period
+        )
         self.rates_change_time = now
         self.last_global_metrics = metrics
         return self.rates
@@ -709,15 +881,15 @@ class FSTop:
             return "rtio"
         if item == "WRITE_IO_SIZES":
             return "wtio"
-        if item == 'AVG_READ_LATENCY':
-            return 'rlat'
-        if item == 'AVG_WRITE_LATENCY':
-            return 'wlat'
-        if item == 'AVG_METADATA_LATENCY':
-            return 'mlat'
+        if item == "AVG_READ_LATENCY":
+            return "rlat"
+        if item == "AVG_WRITE_LATENCY":
+            return "wlat"
+        if item == "AVG_METADATA_LATENCY":
+            return "mlat"
         else:
             # return empty string for none type
-            return ''
+            return ""
 
     def mtype(self, typ):
         if typ == MetricType.METRIC_TYPE_PERCENTAGE:
@@ -728,7 +900,7 @@ class FSTop:
             return "(MiB)"
         else:
             # return empty string for none type
-            return ''
+            return ""
 
     def top_line_and_coord(self, widths):
         """Return the table heading and {column: (x, width including ITEMS_PAD)}, a metric
@@ -746,7 +918,7 @@ class FSTop:
         for item, typ in MAIN_WINDOW_TOP_LINE_METRICS.items():
             if item in HIDDEN_COUNTERS:
                 continue
-            columns = [(item, f'{self.items(item)}{self.mtype(typ)}')]
+            columns = [(item, f"{self.items(item)}{self.mtype(typ)}")]
             columns += [(col, it) for col, it, _ in EXTRA_COLUMNS.get(item, [])]
             for col, it in columns:
                 it = it.ljust(widths.get(col, 0))
@@ -772,14 +944,17 @@ class FSTop:
             coord = x_coord_map[item]
             hlen = coord[1] - len(ITEMS_PAD)
             if item == FS_TOP_MAIN_WINDOW_COL_CLIENT_ID:
-                self.mainw.addnstr(y_coord, coord[0],
-                                   wrap(client_id.split('.')[1], hlen),
-                                   hlen)
+                self.mainw.addnstr(
+                    y_coord, coord[0], wrap(client_id.split(".")[1], hlen), hlen
+                )
             elif item == FS_TOP_MAIN_WINDOW_COL_MNT_ROOT:
                 if FSTop.has_metric(client_meta, CLIENT_METADATA_MOUNT_ROOT_KEY):
-                    self.mainw.addnstr(y_coord, coord[0],
-                                       wrap(client_meta[CLIENT_METADATA_MOUNT_ROOT_KEY], hlen),
-                                       hlen)
+                    self.mainw.addnstr(
+                        y_coord,
+                        coord[0],
+                        wrap(client_meta[CLIENT_METADATA_MOUNT_ROOT_KEY], hlen),
+                        hlen,
+                    )
                 else:
                     self.mainw.addnstr(y_coord, coord[0], "N/A", hlen)
 
@@ -788,8 +963,11 @@ class FSTop:
             self.mainw.addnstr(y_coord, x, cell_text(value), width - len(ITEMS_PAD))
 
         # the only MAIN_WINDOW_TOP_LINE_ITEMS_END column; last because it is long
-        self.mainw.addstr(y_coord, x_coord_map[FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR][0],
-                          mount_point_host_addr(client_meta))
+        self.mainw.addstr(
+            y_coord,
+            x_coord_map[FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR][0],
+            mount_point_host_addr(client_meta),
+        )
 
     def refresh_clients(self, x_coord_map, values, client_metadata):
         """Draw a row per client of {client_id: client_values()} into self.mainw, sorted by
@@ -797,8 +975,13 @@ class FSTop:
         ends = []
         for y_coord, client_id in enumerate(sort_clients(values, self.sort_column)):
             try:
-                self.refresh_client(client_id, values[client_id], client_metadata[client_id],
-                                    x_coord_map, y_coord)
+                self.refresh_client(
+                    client_id,
+                    values[client_id],
+                    client_metadata[client_id],
+                    x_coord_map,
+                    y_coord,
+                )
             except curses.error:
                 # a row wider than build_table() allows for (e.g. tabs) must not hide the rest
                 pass
@@ -810,15 +993,22 @@ class FSTop:
         clients = stats_json[GLOBAL_METRICS_KEY]
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         counters = [m.upper() for m in stats_json[GLOBAL_COUNTERS_KEY]]
-        values = {client_id: client_values(metrics, counters, client_metadata[client_id],
-                                           rates[client_id])
-                  for client_id, metrics in clients.items()}
+        values = {
+            client_id: client_values(
+                metrics, counters, client_metadata[client_id], rates[client_id]
+            )
+            for client_id, metrics in clients.items()
+        }
         for row in values.values():
             for col, value in row.items():
-                self.col_width[col] = max(self.col_width.get(col, 0), len(cell_text(value)))
+                self.col_width[col] = max(
+                    self.col_width.get(col, 0), len(cell_text(value))
+                )
         title, x_coord_map = self.top_line_and_coord(self.col_width)
         mount_x = x_coord_map[FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR][0]
-        longest = max((len(mount_point_host_addr(client_metadata[c])) for c in clients), default=0)
+        longest = max(
+            (len(mount_point_host_addr(client_metadata[c])) for c in clients), default=0
+        )
         # ncurses prints a character in up to 4 cells (wide, ^X, M-^X); the spare column
         # keeps writes off a pad's bottom-right cell, which raises curses.error
         pad_width = max(len(title), mount_x + 4 * longest) + 1
@@ -838,34 +1028,57 @@ class FSTop:
         self.voff = scroll(self.voff, drow, rows, view_rows)
         self.hoff = scroll(self.hoff, dcol, width, view_cols)
         self.topl.noutrefresh(0, self.hoff, 3, 0, 3, view_cols - 1)
-        self.mainw.noutrefresh(self.voff, self.hoff, 4, 0, self.height - 1, view_cols - 1)
+        self.mainw.noutrefresh(
+            self.voff, self.hoff, 4, 0, self.height - 1, view_cols - 1
+        )
 
     def refresh_header(self, stats_json):
         hlen = self.width - 2
-        if stats_json['version'] != FS_TOP_SUPPORTED_VER:
-            self.header.addnstr(0, 0, 'perf stats version mismatch!', hlen)
+        if stats_json["version"] != FS_TOP_SUPPORTED_VER:
+            self.header.addnstr(0, 0, "perf stats version mismatch!", hlen)
             return False
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         num_clients = len(client_metadata)
-        num_mounts = len([client for client, metadata in client_metadata.items() if
-                          CLIENT_METADATA_MOUNT_POINT_KEY in metadata
-                          and metadata[CLIENT_METADATA_MOUNT_POINT_KEY] != 'N/A'])
-        num_kclients = len([client for client, metadata in client_metadata.items() if
-                            "kernel_version" in metadata])
+        num_mounts = len(
+            [
+                client
+                for client, metadata in client_metadata.items()
+                if CLIENT_METADATA_MOUNT_POINT_KEY in metadata
+                and metadata[CLIENT_METADATA_MOUNT_POINT_KEY] != "N/A"
+            ]
+        )
+        num_kclients = len(
+            [
+                client
+                for client, metadata in client_metadata.items()
+                if "kernel_version" in metadata
+            ]
+        )
         num_libs = num_clients - (num_mounts + num_kclients)
         now = datetime.now().ctime()
-        self.header.addnstr(0, 0,
-                            FS_TOP_VERSION_HEADER_FMT.format(prog_name=FS_TOP_PROG_STR, now=now),
-                            hlen, curses.A_STANDOUT | curses.A_BOLD)
-        clients_line = FS_TOP_CLIENT_HEADER_FMT.format(num_clients=num_clients,
-                                                       num_mounts=num_mounts,
-                                                       num_kclients=num_kclients,
-                                                       num_libs=num_libs)
+        self.header.addnstr(
+            0,
+            0,
+            FS_TOP_VERSION_HEADER_FMT.format(prog_name=FS_TOP_PROG_STR, now=now),
+            hlen,
+            curses.A_STANDOUT | curses.A_BOLD,
+        )
+        clients_line = FS_TOP_CLIENT_HEADER_FMT.format(
+            num_clients=num_clients,
+            num_mounts=num_mounts,
+            num_kclients=num_kclients,
+            num_libs=num_libs,
+        )
         if self.mds_meta_error:
-            clients_line += f' - {self.mds_meta_error}'
+            clients_line += f" - {self.mds_meta_error}"
         self.header.addnstr(1, 0, clients_line, hlen)
-        self.header.addnstr(2, 0, f'Sort - {sort_column_name(self.sort_column)} | '
-                            's - sort menu', hlen, curses.A_DIM)
+        self.header.addnstr(
+            2,
+            0,
+            f"Sort - {sort_column_name(self.sort_column)} | s - sort menu",
+            hlen,
+            curses.A_DIM,
+        )
         return True
 
     def draw(self, stats_json, rates, key, fresh=False):
@@ -904,24 +1117,51 @@ class FSTop:
         """Draw the 's' menu: the columns, scrolled to keep the selected row (reversed) in
         view, and how the selected one is computed."""
         self.blank_screen(key)
-        period = f'{self.mgr_stats_period:g}'
+        period = f"{self.mgr_stats_period:g}"
         view = max(1, self.height - 7)  # 4 lines above the list, 3 below
         # move the list only as far as the selected row needs
-        self.menu_off = scroll(min(max(self.menu_off, self.sort_row - view + 1), self.sort_row),
-                               0, len(SORT_MENU), view)
-        shown = SORT_MENU[self.menu_off:self.menu_off + view]
-        lines = [(0, 'Sort clients by (highest first)', curses.A_STANDOUT | curses.A_BOLD),
-                 (1, 'Up/Down to select, Enter to sort by it, "q" to go back', curses.A_DIM),
-                 (2, f'{NOW}: current value | {SINCE_MOUNT}: total since the client mounted | '
-                     f'{LAST_UPDATE}: of the last mgr/stats update (every {period} s), "-" if '
-                     'nothing happened in it | N/A: the client does not report it', curses.A_DIM)]
-        lines += [(4 + i, f'{name:<8}{kind:<13}{desc}',
-                   curses.A_REVERSE if self.menu_off + i == self.sort_row else curses.A_NORMAL)
-                  for i, (_, name, kind, desc, _) in enumerate(shown)]
+        self.menu_off = scroll(
+            min(max(self.menu_off, self.sort_row - view + 1), self.sort_row),
+            0,
+            len(SORT_MENU),
+            view,
+        )
+        shown = SORT_MENU[self.menu_off : self.menu_off + view]
+        lines = [
+            (0, "Sort clients by (highest first)", curses.A_STANDOUT | curses.A_BOLD),
+            (1, 'Up/Down to select, Enter to sort by it, "q" to go back', curses.A_DIM),
+            (
+                2,
+                (
+                    f"{NOW}: current value | {SINCE_MOUNT}: total since the client mounted | "
+                    f'{LAST_UPDATE}: of the last mgr/stats update (every {period} s), "-" if '
+                    "nothing happened in it | N/A: the client does not report it"
+                ),
+                curses.A_DIM,
+            ),
+        ]
+        lines += [
+            (
+                4 + i,
+                f"{name:<8}{kind:<13}{desc}",
+                curses.A_REVERSE
+                if self.menu_off + i == self.sort_row
+                else curses.A_NORMAL,
+            )
+            for i, (_, name, kind, desc, _) in enumerate(shown)
+        ]
         _, name, _, _, formula = SORT_MENU[self.sort_row]
-        lines += [(5 + len(shown), f'{name} = {formula}', curses.A_BOLD),
-                  (6 + len(shown), 'x[0], x[1]: the pair mgr/stats reports for counter x; '
-                   f'd(x): its change over the last update; T: {period} s', curses.A_DIM)]
+        lines += [
+            (5 + len(shown), f"{name} = {formula}", curses.A_BOLD),
+            (
+                6 + len(shown),
+                (
+                    "x[0], x[1]: the pair mgr/stats reports for counter x; "
+                    f"d(x): its change over the last update; T: {period} s"
+                ),
+                curses.A_DIM,
+            ),
+        ]
         for y, text, attr in lines:
             try:
                 self.stdscr.addnstr(y, 0, text, self.width - 1, attr)
@@ -933,13 +1173,13 @@ class FSTop:
         """Open the 's' menu on 's'; while it is open, move its selection with key, and close it
         on Enter, sorting by the selected column, or on 'q'."""
         if self.sort_row is None:
-            if key == ord('s'):
+            if key == ord("s"):
                 self.sort_row = [row[0] for row in SORT_MENU].index(self.sort_column)
-        elif key in (curses.KEY_ENTER, ord('\n'), ord('\r')):
+        elif key in (curses.KEY_ENTER, ord("\n"), ord("\r")):
             self.sort_column = SORT_MENU[self.sort_row][0]
             self.sort_row = None
             self.voff = 0  # show the top clients by the new order
-        elif key == ord('q'):
+        elif key == ord("q"):
             self.sort_row = None
         else:
             drow = scroll_steps(key, len(SORT_MENU))[0]
@@ -972,7 +1212,7 @@ class FSTop:
             if fresh:
                 stats_json = self.perf_stats_query()
                 rates = {}
-                if stats_json['version'] == FS_TOP_SUPPORTED_VER:
+                if stats_json["version"] == FS_TOP_SUPPORTED_VER:
                     self.add_mds_client_metadata(stats_json)
                     rates = self.update_rates(stats_json)
                 # timed from the end of the query, so a slow mgr is not queried back to back
@@ -986,29 +1226,47 @@ class FSTop:
             self.handle_sort_key(key)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
+
     def float_greater_than(x):
         value = float(x)
         if value < MIN_REFRESH_INTERVAL:
             raise argparse.ArgumentTypeError(
-                f'Refresh interval should be greater than or equal to {MIN_REFRESH_INTERVAL}')
+                f"Refresh interval should be greater than or equal to {MIN_REFRESH_INTERVAL}"
+            )
         return value
 
     parser = argparse.ArgumentParser(
-        description='Live per-client view of CephFS load, to find the clients hogging the cluster.',
-        epilog='Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; '
-               'Home/End jump to its first/last column. Press s to choose the metric clients '
-               'are sorted by (highest first); that menu says what each column is and how it '
-               'is computed. Select text with Shift+drag.')
-    parser.add_argument('--cluster', nargs='?', const='ceph', default='ceph',
-                        help='Ceph cluster to connect (default: ceph)')
-    parser.add_argument('--id', nargs='?', const='admin', default='admin',
-                        help='Ceph user to use to connection (default: admin)')
-    parser.add_argument('--conffile', nargs='?', default=None,
-                        help='Path to cluster configuration file')
-    parser.add_argument('-d', '--delay', default=DEFAULT_REFRESH_INTERVAL,
-                        type=float_greater_than, help='Interval to refresh data '
-                        f'(default: {DEFAULT_REFRESH_INTERVAL})')
+        description="Live per-client view of CephFS load, to find the clients hogging the cluster.",
+        epilog="Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; "
+        "Home/End jump to its first/last column. Press s to choose the metric clients "
+        "are sorted by (highest first); that menu says what each column is and how it "
+        "is computed. Select text with Shift+drag.",
+    )
+    parser.add_argument(
+        "--cluster",
+        nargs="?",
+        const="ceph",
+        default="ceph",
+        help="Ceph cluster to connect (default: ceph)",
+    )
+    parser.add_argument(
+        "--id",
+        nargs="?",
+        const="admin",
+        default="admin",
+        help="Ceph user to use to connection (default: admin)",
+    )
+    parser.add_argument(
+        "--conffile", nargs="?", default=None, help="Path to cluster configuration file"
+    )
+    parser.add_argument(
+        "-d",
+        "--delay",
+        default=DEFAULT_REFRESH_INTERVAL,
+        type=float_greater_than,
+        help=f"Interval to refresh data (default: {DEFAULT_REFRESH_INTERVAL})",
+    )
 
     args = parser.parse_args()
     err = False
@@ -1018,10 +1276,10 @@ if __name__ == '__main__':
         curses.wrapper(ft.setup_curses)
     except FSTopException as fst:
         err = True
-        sys.stderr.write(f'{fst.get_error_msg()}\n')
+        sys.stderr.write(f"{fst.get_error_msg()}\n")
     except Exception as e:  # noqa: BLE001 - report anything else and exit non-zero
         err = True
-        sys.stderr.write(f'exception: {e}\n')
+        sys.stderr.write(f"exception: {e}\n")
     finally:
         ft.fini()
     sys.exit(0 if not err else -1)
