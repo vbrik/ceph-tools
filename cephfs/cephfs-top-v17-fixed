@@ -3,26 +3,29 @@
 # Modified 2026-12-16 from src/tools/cephfs/top/cephfs-top in Ceph v17.2.5
 # (LGPL-2.1 or LGPL-3). Changes: show clients when they outnumber the window's
 # rows or overflow its width; wait between refreshes after a curses error;
-# compute IO speed over the whole refresh interval; read client metadata from
-# MDS 'session ls' because mgr/stats fails on metric feature_bits "0x"; default
-# --id is admin.
+# compute IO speed over the whole refresh interval, for every client; read
+# client metadata from MDS 'session ls' in a background thread because
+# mgr/stats fails on metric feature_bits "0x"; default --id is admin; -d
+# requires a value.
 
 import argparse
-import sys
 import curses
 import errno
 import json
-import signal
-import time
 import math
-
+import os
+import signal
+import sys
+import time
 from collections import OrderedDict
+from concurrent.futures import Future, wait
 from datetime import datetime
 from enum import Enum, unique
-from threading import Event
+from threading import Event, Thread
+
+import rados
 
 import cephfs
-import rados
 
 
 class FSTopException(Exception):
@@ -52,6 +55,11 @@ ITEMS_PAD = " " * ITEMS_PAD_LEN
 DEFAULT_REFRESH_INTERVAL = 1
 # min refresh interval allowed
 MIN_REFRESH_INTERVAL = 0.5
+# min seconds between MDS 'session ls' fetches, so client churn or a failing MDS
+# does not cost every MDS a full session dump per refresh
+MDS_META_FETCH_INTERVAL = 10
+# seconds to wait for a fetch before drawing without its result
+MDS_META_FETCH_WAIT = 1
 
 # metadata provided by mgr/stats
 FS_TOP_MAIN_WINDOW_COL_CLIENT_ID = "client_id"
@@ -104,11 +112,6 @@ CLIENT_METADATA_VALID_METRICS_KEY = "valid_metrics"
 GLOBAL_METRICS_KEY = "global_metrics"
 GLOBAL_COUNTERS_KEY = "global_counters"
 
-last_time = time.time()
-last_read_size = {}
-last_write_size = {}
-
-
 def calc_perc(c):
     if c[0] == 0 and c[1] == 0:
         return 0.0
@@ -145,6 +148,62 @@ def calc_speed(size, duration):
     return round(size / (duration * 1024 * 1024), 2)
 
 
+def calc_io_speeds(metrics_by_client, counters, prev_sizes, duration):
+    """Return ({client_id: (read MB/s, write MB/s)}, {client_id: (read B, write B)}).
+
+    metrics_by_client is 'fs perf stats' global_metrics, counters its upper-cased
+    global_counters. Pass the second dict back as prev_sizes next refresh. Computing
+    every client, drawn or not, keeps a client that comes into view from reporting
+    the bytes it moved while hidden. A client with no previous sample gets 0.
+    """
+    ridx = counters.index('READ_IO_SIZES')
+    widx = counters.index('WRITE_IO_SIZES')
+    speeds, sizes = {}, {}
+    for client_id, metrics in metrics_by_client.items():
+        cur = (metrics[ridx][1], metrics[widx][1])
+        prev = prev_sizes.get(client_id, cur)
+        speeds[client_id] = tuple(calc_speed(abs(c - p), duration) for c, p in zip(cur, prev))
+        sizes[client_id] = cur
+    return speeds, sizes
+
+
+def client_meta_from_session(meta):
+    """Return mgr/stats-style client metadata built from a 'session ls' client_metadata."""
+    entry = {k: meta.get(k, 'N/A') for k in (CLIENT_METADATA_HOSTNAME_KEY,
+                                             CLIENT_METADATA_MOUNT_ROOT_KEY,
+                                             CLIENT_METADATA_MOUNT_POINT_KEY)}
+    if 'kernel_version' in meta:
+        entry['kernel_version'] = meta['kernel_version']
+    bits = meta.get('metric_spec', {}).get('metric_flags', {}).get('feature_bits', '')
+    # clients set this; "0x" is what crashes mgr/stats, so treat any bad value as 0
+    try:
+        features = int(bits[2:] or '0', 16)
+    except (ValueError, TypeError):
+        features = 0
+    # bit i is MGR_STATS_COUNTERS[i], as in mgr/stats MDS_PERF_QUERY_COUNTERS_MAP
+    entry[CLIENT_METADATA_VALID_METRICS_KEY] = [
+        c.lower() for i, c in enumerate(MGR_STATS_COUNTERS) if features & (1 << i)]
+    return entry
+
+
+def run_in_daemon_thread(fn):
+    """Run fn in a daemon thread and return a Future for its result.
+
+    Not ThreadPoolExecutor: its threads are joined at exit, so a call that never
+    returns would keep the program from exiting.
+    """
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(fn())
+        except Exception as e:  # noqa: BLE001 - re-raised by future.result()
+            future.set_exception(e)
+
+    Thread(target=run, daemon=True).start()
+    return future
+
+
 def wrap(s, sl):
     """return a '+' suffixed wrapped string"""
     if len(s) < sl:
@@ -152,7 +211,7 @@ def wrap(s, sl):
     return f'{s[0:sl-1]}+'
 
 
-class FSTop(object):
+class FSTop:
     def __init__(self, args):
         self.rados = None
         self.stdscr = None  # curses instance
@@ -162,8 +221,13 @@ class FSTop(object):
         self.refresh_interval_secs = args.delay
         self.exit_ev = Event()
         self.cephfs = None
+        self.last_time = time.monotonic()
+        self.last_io_sizes = {}
         self.mds_client_meta = {}
         self.mds_meta_seen = set()
+        self.mds_meta_fetch = None  # (Future, clients it was started for, start time)
+        self.mds_meta_next_fetch = 0
+        self.mds_meta_error = None
 
     def refresh_window_size(self):
         self.height, self.width = self.stdscr.getmaxyx()
@@ -196,6 +260,9 @@ class FSTop(object):
         signal.signal(signal.SIGINT, self.handle_signal)
 
     def fini(self):
+        if self.mds_meta_fetch and not self.mds_meta_fetch[0].done():
+            # a fetch stuck in an MDS command could hang or crash shutdown; exit cleans up
+            return
         if self.cephfs:
             self.cephfs.shutdown()
             self.cephfs = None
@@ -228,7 +295,7 @@ class FSTop(object):
         mon_cmd = {'prefix': 'mgr module ls', 'format': 'json'}
         try:
             ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b'')
-        except Exception as e:
+        except rados.Error as e:
             raise FSTopException(f'error checking \'stats\' module: {e}')
         if ret != 0:
             raise FSTopException(f'error checking \'stats\' module: {out}')
@@ -240,31 +307,57 @@ class FSTop(object):
         mgr_cmd = {'prefix': 'fs perf stats', 'format': 'json'}
         try:
             ret, buf, out = self.rados.mgr_command(json.dumps(mgr_cmd), b'')
-        except Exception as e:
+        except rados.Error as e:
             raise FSTopException(f'error in \'perf stats\' query: {e}')
         if ret != 0:
             raise FSTopException(f'error in \'perf stats\' query: {out}')
         return json.loads(buf.decode('utf-8'))
 
     def add_mds_client_metadata(self, stats_json):
-        """Fill client metadata from MDS sessions. mgr/stats 17.2.5 loses most of it: it
-        raises on clients (e.g. kernel 4.19) sending metric feature_bits "0x"."""
+        """Merge client metadata from MDS 'session ls' into stats_json.
+
+        mgr/stats 17.2.5 loses most of it: it raises on clients (e.g. kernel 4.19)
+        that send metric feature_bits "0x". A fetch starts when a client without
+        fetched metadata appears, at most every MDS_META_FETCH_INTERVAL seconds. It
+        runs in a daemon thread because MDS commands have no timeout, so a slow MDS
+        only delays metadata.
+        """
         clients = set(stats_json[GLOBAL_METRICS_KEY])
-        if clients - self.mds_meta_seen and self.fetch_mds_client_metadata():
-            self.mds_meta_seen |= clients
-        for client_id, meta in stats_json[CLIENT_METADATA_KEY].items():
-            meta.update(self.mds_client_meta.get(client_id, {}))
+        now = time.monotonic()
+        if (self.mds_meta_fetch is None and clients - self.mds_meta_seen
+                and now >= self.mds_meta_next_fetch):
+            future = run_in_daemon_thread(self.fetch_mds_client_metadata)
+            self.mds_meta_fetch = (future, clients, now)
+            self.mds_meta_next_fetch = now + MDS_META_FETCH_INTERVAL
+            wait([future], timeout=MDS_META_FETCH_WAIT)
+        if self.mds_meta_fetch:
+            future, fetched_clients, started = self.mds_meta_fetch
+            if future.done():
+                self.mds_meta_fetch = None
+                entries, self.mds_meta_error = future.result()
+                self.mds_client_meta.update(entries)
+                if not self.mds_meta_error:
+                    self.mds_meta_seen |= fetched_clients
+            else:
+                self.mds_meta_error = ('MDS session ls: no answer for '
+                                       f'{time.monotonic() - started:.0f}s')
+        # mgr/stats can report a client's metrics before its metadata entry exists
+        client_metadata = stats_json[CLIENT_METADATA_KEY]
+        for client_id in stats_json[GLOBAL_METRICS_KEY]:
+            client_metadata.setdefault(client_id, {}).update(
+                self.mds_client_meta.get(client_id, {}))
 
     def fetch_mds_client_metadata(self):
-        """Return False if some MDS did not answer, so the caller retries."""
+        """Return ({client_id: metadata}, error message or None) from 'session ls' on
+        every active MDS. Raise FSTopException if this user may not run it."""
         mon_cmd = {'prefix': 'fs dump', 'format': 'json'}
         ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b'')
         if ret != 0:
-            raise FSTopException(f'error in \'fs dump\': {out}')
+            return {}, f'\'fs dump\' failed: {out or os.strerror(-ret)}'
         gids = [info['gid'] for fs in json.loads(buf)['filesystems']
                 for info in fs['mdsmap']['info'].values() if info['state'] == 'up:active']
         cmd = json.dumps({'prefix': 'session ls', 'format': 'json'})
-        ok = True
+        entries, errors = {}, []
         for gid in gids:
             ret, buf, out = self.cephfs.mds_command(str(gid), cmd, '')
             if ret == -errno.EACCES:
@@ -272,26 +365,22 @@ class FSTop(object):
                                      'it needs mds \'allow *\' (use --id admin)')
             if ret != 0:
                 # e.g. the MDS failed over since 'fs dump'
-                ok = False
+                errors.append(f'gid {gid}: {out or os.strerror(-ret)}')
                 continue
             for session in json.loads(buf):
-                meta = session['client_metadata']
-                entry = {k: meta.get(k, 'N/A') for k in (CLIENT_METADATA_HOSTNAME_KEY,
-                                                         CLIENT_METADATA_MOUNT_ROOT_KEY,
-                                                         CLIENT_METADATA_MOUNT_POINT_KEY)}
-                if 'kernel_version' in meta:
-                    entry['kernel_version'] = meta['kernel_version']
-                bits = meta.get('metric_spec', {}).get('metric_flags', {}).get('feature_bits', '')
-                # clients set this; "0x" is what crashes mgr/stats, so treat any bad value as 0
-                try:
-                    features = int(bits[2:] or '0', 16)
-                except (ValueError, TypeError):
-                    features = 0
-                # bit i is MGR_STATS_COUNTERS[i], as in mgr/stats MDS_PERF_QUERY_COUNTERS_MAP
-                entry[CLIENT_METADATA_VALID_METRICS_KEY] = [
-                    c.lower() for i, c in enumerate(MGR_STATS_COUNTERS) if features & (1 << i)]
-                self.mds_client_meta[f'client.{session["id"]}'] = entry
-        return ok
+                entries[f'client.{session["id"]}'] = client_meta_from_session(
+                    session['client_metadata'])
+        error = f'MDS session ls failed ({"; ".join(errors)})' if errors else None
+        return entries, error
+
+    def update_io_speeds(self, stats_json):
+        """Return calc_io_speeds() for this refresh and keep its sizes for the next."""
+        now = time.monotonic()
+        counters = [m.upper() for m in stats_json[GLOBAL_COUNTERS_KEY]]
+        speeds, self.last_io_sizes = calc_io_speeds(stats_json[GLOBAL_METRICS_KEY], counters,
+                                                    self.last_io_sizes, now - self.last_time)
+        self.last_time = now
+        return speeds
 
     def items(self, item):
         if item == "CAP_HIT":
@@ -435,8 +524,7 @@ class FSTop(object):
         return True
 
     def refresh_client(self, client_id, metrics, counters, client_meta, x_coord_map, y_coord,
-                       duration):
-        size = 0
+                       io_speeds):
         remaining_hlen = self.width - 1
         for item in MAIN_WINDOW_TOP_LINE_ITEMS_START:
             coord = x_coord_map[item]
@@ -514,22 +602,8 @@ class FSTop(object):
                         remaining_hlen = 0
                     else:
                         remaining_hlen -= coord[1]
-                    size = 0
-                    if key == "READ_IO_SIZES":
-                        if m[1] > 0:
-                            global last_read_size
-                            last_size = last_read_size.get(client_id, m[1])
-                            size = m[1] - last_size
-                            last_read_size[client_id] = m[1]
-                    if key == "WRITE_IO_SIZES":
-                        if m[1] > 0:
-                            global last_write_size
-                            last_size = last_write_size.get(client_id, m[1])
-                            size = m[1] - last_size
-                            last_write_size[client_id] = m[1]
-                    self.mainw.addnstr(y_coord, coord[0],
-                                       f'{calc_speed(abs(size), duration)}',
-                                       hlen)
+                    speed = io_speeds[0 if key == "READ_IO_SIZES" else 1]
+                    self.mainw.addnstr(y_coord, coord[0], f'{speed}', hlen)
                 else:
                     # display 0th element from metric tuple
                     self.mainw.addnstr(y_coord, coord[0], f'{m[0]}', hlen)
@@ -574,16 +648,10 @@ class FSTop(object):
             if remaining_hlen == 0:
                 return
 
-    def refresh_clients(self, x_coord_map, stats_json):
-        global last_time
-        # one interval per refresh, not per client, or speeds are divided by microseconds
-        cur_time = time.time()
-        duration = cur_time - last_time
-        last_time = cur_time
+    def refresh_clients(self, x_coord_map, stats_json, io_speeds):
         counters = [m.upper() for m in stats_json[GLOBAL_COUNTERS_KEY]]
-        y_coord = 0
         max_rows = self.mainw.getmaxyx()[0]
-        for client_id, metrics in stats_json[GLOBAL_METRICS_KEY].items():
+        for y_coord, (client_id, metrics) in enumerate(stats_json[GLOBAL_METRICS_KEY].items()):
             # writing past the window's last row raises curses.error and blanks the whole list
             if y_coord >= max_rows:
                 break
@@ -593,14 +661,13 @@ class FSTop(object):
                                 stats_json[CLIENT_METADATA_KEY][client_id],
                                 x_coord_map,
                                 y_coord,
-                                duration)
-            y_coord += 1
+                                io_speeds[client_id])
 
-    def refresh_main_window(self, x_coord_map, stats_json):
+    def refresh_main_window(self, x_coord_map, stats_json, io_speeds):
         if self.mainw is None:
             return
         try:
-            self.refresh_clients(x_coord_map, stats_json)
+            self.refresh_clients(x_coord_map, stats_json, io_speeds)
         except curses.error:
             # writing the bottom-right cell raises after drawing it; show what was drawn
             pass
@@ -608,7 +675,7 @@ class FSTop(object):
 
     def refresh_header(self, stats_json):
         hlen = self.width - 2
-        if not stats_json['version'] == FS_TOP_SUPPORTED_VER:
+        if stats_json['version'] != FS_TOP_SUPPORTED_VER:
             self.header.addnstr(0, 0, 'perf stats version mismatch!', hlen)
             return False
         client_metadata = stats_json[CLIENT_METADATA_KEY]
@@ -623,10 +690,13 @@ class FSTop(object):
         self.header.addnstr(0, 0,
                             FS_TOP_VERSION_HEADER_FMT.format(prog_name=FS_TOP_PROG_STR, now=now),
                             hlen, curses.A_STANDOUT | curses.A_BOLD)
-        self.header.addnstr(1, 0, FS_TOP_CLIENT_HEADER_FMT.format(num_clients=num_clients,
-                                                                  num_mounts=num_mounts,
-                                                                  num_kclients=num_kclients,
-                                                                  num_libs=num_libs), hlen)
+        clients_line = FS_TOP_CLIENT_HEADER_FMT.format(num_clients=num_clients,
+                                                       num_mounts=num_mounts,
+                                                       num_kclients=num_kclients,
+                                                       num_libs=num_libs)
+        if self.mds_meta_error:
+            clients_line += f' - {self.mds_meta_error}'
+        self.header.addnstr(1, 0, clients_line, hlen)
         self.header.refresh()
         return True
 
@@ -645,7 +715,7 @@ class FSTop(object):
             try:
                 HEADER_WINDOW_COORD = (2, self.width - 1, 0, 0)
                 self.header = curses.newwin(*HEADER_WINDOW_COORD)
-                if self.height >= 3:
+                if self.height >= 4:
                     TOPLINE_WINDOW_COORD = (1, self.width - 1, 3, 0)
                     self.topl = curses.newwin(*TOPLINE_WINDOW_COORD)
                 else:
@@ -658,14 +728,18 @@ class FSTop(object):
             except curses.error:
                 # this may happen when creating the sub windows the
                 # terminal window size changed, just retry it
+                self.exit_ev.wait(timeout=self.refresh_interval_secs)
                 continue
 
             stats_json = self.perf_stats_query()
-            self.add_mds_client_metadata(stats_json)
+            io_speeds = {}
+            if stats_json['version'] == FS_TOP_SUPPORTED_VER:
+                self.add_mds_client_metadata(stats_json)
+                io_speeds = self.update_io_speeds(stats_json)
             try:
                 if self.refresh_header(stats_json):
                     x_coord_map = self.refresh_top_line_and_build_coord()
-                    self.refresh_main_window(x_coord_map, stats_json)
+                    self.refresh_main_window(x_coord_map, stats_json, io_speeds)
             except curses.error:
                 # this may happen when addstr the terminal window
                 # size changed, just retry it
@@ -691,7 +765,7 @@ if __name__ == '__main__':
                         help='Path to cluster configuration file')
     parser.add_argument('--selftest', dest='selftest', action='store_true',
                         help='Run in selftest mode')
-    parser.add_argument('-d', '--delay', nargs='?', default=DEFAULT_REFRESH_INTERVAL,
+    parser.add_argument('-d', '--delay', default=DEFAULT_REFRESH_INTERVAL,
                         type=float_greater_than, help='Interval to refresh data '
                         f'(default: {DEFAULT_REFRESH_INTERVAL})')
 
@@ -708,7 +782,7 @@ if __name__ == '__main__':
     except FSTopException as fst:
         err = True
         sys.stderr.write(f'{fst.get_error_msg()}\n')
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - report anything else and exit non-zero
         err = True
         sys.stderr.write(f'exception: {e}\n')
     finally:
