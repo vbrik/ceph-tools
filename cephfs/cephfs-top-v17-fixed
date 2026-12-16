@@ -282,7 +282,11 @@ class FSTop(object):
                 if 'kernel_version' in meta:
                     entry['kernel_version'] = meta['kernel_version']
                 bits = meta.get('metric_spec', {}).get('metric_flags', {}).get('feature_bits', '')
-                features = int(bits[2:] or '0', 16)  # "0x" is what crashes mgr/stats
+                # clients set this; "0x" is what crashes mgr/stats, so treat any bad value as 0
+                try:
+                    features = int(bits[2:] or '0', 16)
+                except (ValueError, TypeError):
+                    features = 0
                 # bit i is MGR_STATS_COUNTERS[i], as in mgr/stats MDS_PERF_QUERY_COUNTERS_MAP
                 entry[CLIENT_METADATA_VALID_METRICS_KEY] = [
                     c.lower() for i, c in enumerate(MGR_STATS_COUNTERS) if features & (1 << i)]
