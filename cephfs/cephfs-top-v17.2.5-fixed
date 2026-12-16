@@ -6,7 +6,9 @@
 # sort clients by a metric chosen from the 's' menu, as v18 does, but by
 # the current sample and with N/A last; redraw the last sample instead of
 # querying the mgr on every key; wait between refreshes after a curses error;
-# compute IO speed per mgr/stats update (mgr_stats_period), for every client; read client
+# compute IO speed per mgr/stats update (mgr_stats_period), for every client; show
+# chit and dlease as the hit % of that update, not since the session started, and add
+# read, write and metadata ops/s and the client's inode cache size (not upstream); read client
 # metadata from MDS 'session ls' in a background thread because mgr/stats fails
 # on metric feature_bits "0x"; default --id is admin; -d requires a value.
 """
@@ -115,16 +117,19 @@ MGR_STATS_COUNTERS = list(MAIN_WINDOW_TOP_LINE_METRICS.keys())
 # descending by the column
 SORT_MENU = [("CAP_HIT", "chit= CAP_HIT"), ("DENTRY_LEASE", "dlease= DENTRY_LEASE"),
              ("OPENED_FILES", "ofiles= OPENED_FILES"), ("PINNED_ICAPS", "oicaps= PINNED_ICAPS"),
-             ("OPENED_INODES", "oinodes= OPENED_INODES"),
+             ("OPENED_INODES", "oinodes= OPENED_INODES"), ("TOTAL_INODES", "tinodes= TOTAL_INODES"),
              ("READ_IO_SIZES", "rtio= READ_IO_SIZES"), ("READ_IO_AVG", "raio= READ_AVG_IO_SIZES"),
-             ("READ_IO_SPEED", "rsp= READ_IO_SPEED"), ("WRITE_IO_SIZES", "wtio= WRITE_IO_SIZES"),
+             ("READ_IO_SPEED", "rsp= READ_IO_SPEED"), ("READ_IO_OPS", "rops= READ_IO_OPS"),
+             ("WRITE_IO_SIZES", "wtio= WRITE_IO_SIZES"),
              ("WRITE_IO_AVG", "waio= WRITE_AVG_IO_SIZES"), ("WRITE_IO_SPEED", "wsp= WRITE_IO_SPEED"),
+             ("WRITE_IO_OPS", "wops= WRITE_IO_OPS"),
              ("AVG_READ_LATENCY", "rlatavg= AVG_READ_LATENCY"),
              ("STDEV_READ_LATENCY", "rlatsd= STDEV_READ_LATENCY"),
              ("AVG_WRITE_LATENCY", "wlatavg= AVG_WRITE_LATENCY"),
              ("STDEV_WRITE_LATENCY", "wlatsd= STDEV_WRITE_LATENCY"),
              ("AVG_METADATA_LATENCY", "mlatavg= AVG_METADATA_LATENCY"),
              ("STDEV_METADATA_LATENCY", "mlatsd= STDEV_METADATA_LATENCY"),
+             ("METADATA_OPS", "mops= METADATA_OPS"),
              ("CAP_HIT", "Default")]
 DEFAULT_SORT_COLUMN = "CAP_HIT"
 
@@ -142,10 +147,23 @@ CLIENT_METADATA_VALID_METRICS_KEY = "valid_metrics"
 GLOBAL_METRICS_KEY = "global_metrics"
 GLOBAL_COUNTERS_KEY = "global_counters"
 
-def calc_perc(c):
-    if c[0] == 0 and c[1] == 0:
-        return 0.0
-    return round((c[0] / (c[0] + c[1])) * 100, 2)
+class _Idle:
+    """client_values() value of a hit % over no lookups."""
+
+    def __str__(self):
+        return '-'
+
+    def __repr__(self):
+        return 'IDLE'
+
+
+IDLE = _Idle()
+
+
+def calc_perc(hits, misses):
+    if hits + misses == 0:
+        return IDLE
+    return round((hits / (hits + misses)) * 100, 2)
 
 
 def calc_lat(c):
@@ -171,44 +189,86 @@ def calc_avg_size(c):
     return round(c[1] / (c[0] * 1024 * 1024), 2)
 
 
-# in MB/s
-def calc_speed(size, duration):
+def calc_rate(count, duration):
     if duration == 0:
         return 0.0
-    return round(size / (duration * 1024 * 1024), 2)
+    return round(count / duration, 2)
 
 
-def calc_io_speeds(metrics_by_client, counters, prev_sizes, duration):
-    """Return ({client_id: (read MB/s, write MB/s)}, {client_id: (read B, write B)}).
+# column: (counter, indices of its pair, value of their change over a duration) for
+# calc_rates(); pairs are [ops, bytes], [sum of squares, ops] and [hits, misses]
+RATE_COLUMNS = {
+    "READ_IO_SPEED": ("READ_IO_SIZES", (1,), lambda d, t: calc_rate(d[0] / (1024 * 1024), t)),
+    "WRITE_IO_SPEED": ("WRITE_IO_SIZES", (1,), lambda d, t: calc_rate(d[0] / (1024 * 1024), t)),
+    "READ_IO_OPS": ("READ_IO_SIZES", (0,), lambda d, t: calc_rate(d[0], t)),
+    "WRITE_IO_OPS": ("WRITE_IO_SIZES", (0,), lambda d, t: calc_rate(d[0], t)),
+    "METADATA_OPS": ("STDEV_METADATA_LATENCY", (1,), lambda d, t: calc_rate(d[0], t)),
+    "CAP_HIT": ("CAP_HIT", (0, 1), lambda d, t: calc_perc(*d)),
+    "DENTRY_LEASE": ("DENTRY_LEASE", (0, 1), lambda d, t: calc_perc(*d)),
+}
 
-    metrics_by_client is 'fs perf stats' global_metrics, counters its upper-cased
-    global_counters. Pass the second dict back as prev_sizes next refresh. Computing
-    every client, drawn or not, keeps a client that comes into view from reporting
-    the bytes it moved while hidden. A client with no previous sample gets 0.
+
+def calc_rates(metrics_by_client, counters, prev, duration):
+    """Return ({client_id: {column: value}}, state) for the RATE_COLUMNS.
+
+    A value is of the change of its totals since prev, the state of the previous call,
+    over duration seconds. metrics_by_client is 'fs perf stats' global_metrics,
+    counters its upper-cased global_counters. Computing every client, drawn or not,
+    keeps a client that comes into view from reporting what it did while hidden.
+
+    Totals that are all 0 are a report the mgr lacks: a column keeps its totals and
+    value. mgr/stats does this to cap_hit, alternating each update between the rank
+    the client reports to and [0, 0] (no 'updated' check in the MDS MetricAggregator).
+    Totals that go down start over. Either way, and with no previous totals, a column
+    gets the value of no change.
     """
-    ridx = counters.index('READ_IO_SIZES')
-    widx = counters.index('WRITE_IO_SIZES')
-    speeds, sizes = {}, {}
+    rates, state = {}, {}
     for client_id, metrics in metrics_by_client.items():
-        cur = (metrics[ridx][1], metrics[widx][1])
-        prev = prev_sizes.get(client_id, cur)
-        speeds[client_id] = tuple(calc_speed(abs(c - p), duration) for c, p in zip(cur, prev))
-        sizes[client_id] = cur
-    return speeds, sizes
+        old = prev.get(client_id, {})
+        rates[client_id], state[client_id] = {}, {}
+        for col, (counter, indices, value_of) in RATE_COLUMNS.items():
+            pair = metrics[counters.index(counter)]
+            cur = tuple(pair[i] for i in indices)
+            last = old.get(col)  # (totals, value)
+            if any(cur):
+                base = last[0] if last and all(c >= b for c, b in zip(cur, last[0])) else cur
+                # shortcut: after a lacking report the change spans two updates, so a
+                # rate (not a %) reads up to 2x; only cap_hit is seen to lack reports
+                last = (cur, value_of([c - b for c, b in zip(cur, base)], duration))
+            if last:
+                state[client_id][col] = last
+                rates[client_id][col] = last[1]
+            else:
+                rates[client_id][col] = value_of([0] * len(indices), duration)
+    return rates, state
 
 
-CALC_BY_TYPE = {MetricType.METRIC_TYPE_PERCENTAGE: calc_perc,
-                MetricType.METRIC_TYPE_LATENCY: calc_lat,
+CALC_BY_TYPE = {MetricType.METRIC_TYPE_LATENCY: calc_lat,
                 MetricType.METRIC_TYPE_STDEV: calc_stdev,
+                MetricType.METRIC_TYPE_SIZE: calc_size,
                 MetricType.METRIC_TYPE_NONE: lambda m: m[0]}
 
+# columns shown after a counter's own, as (column, heading, value of the counter's
+# pair); None means the value is calc_rates()'s. A pair holds [ops, bytes] for
+# *_IO_SIZES and [opened, cached inodes] for OPENED_INODES.
+EXTRA_COLUMNS = {
+    "OPENED_INODES": [("TOTAL_INODES", "tinodes", lambda m: m[1])],
+    "READ_IO_SIZES": [("READ_IO_AVG", "raio(MB)", calc_avg_size),
+                      ("READ_IO_SPEED", "rsp(MB/s)", None),
+                      ("READ_IO_OPS", "rops(/s)", None)],
+    "WRITE_IO_SIZES": [("WRITE_IO_AVG", "waio(MB)", calc_avg_size),
+                       ("WRITE_IO_SPEED", "wsp(MB/s)", None),
+                       ("WRITE_IO_OPS", "wops(/s)", None)],
+    "STDEV_METADATA_LATENCY": [("METADATA_OPS", "mops(/s)", None)],
+}
 
-def client_values(metrics, counters, client_meta, io_speeds):
+
+def client_values(metrics, counters, client_meta, rates):
     """Return {column: value} for a client's metric columns, None where it is N/A.
 
-    metrics and counters are as in calc_io_speeds; io_speeds is the client's
-    (read, write) entry from it. Columns are top_line_and_coord() keys: the shown
-    counters, each *_IO_SIZES followed by its *_IO_AVG and *_IO_SPEED.
+    metrics and counters are as in calc_rates; rates is the client's entry from it.
+    Columns are top_line_and_coord() keys: the shown counters, each followed by its
+    EXTRA_COLUMNS. A column is N/A when the client does not report its counter.
     """
     valid = client_meta.get(CLIENT_METADATA_VALID_METRICS_KEY, [])
     values = {}
@@ -216,24 +276,20 @@ def client_values(metrics, counters, client_meta, io_speeds):
         if item in MAIN_WINDOW_TOP_LINE_METRICS_LEGACY:
             continue
         ok = item.lower() in valid
-        typ = MAIN_WINDOW_TOP_LINE_METRICS[item]
-        if typ == MetricType.METRIC_TYPE_SIZE:
-            prefix = item[:-len("_SIZES")]
-            speed = io_speeds[0 if item == "READ_IO_SIZES" else 1]
-            for col, value in ((item, calc_size(m)), (f'{prefix}_AVG', calc_avg_size(m)),
-                               (f'{prefix}_SPEED', speed)):
-                values[col] = value if ok else None
-        else:
-            values[item] = CALC_BY_TYPE[typ](m) if ok else None
+        own = rates[item] if item in rates else CALC_BY_TYPE[MAIN_WINDOW_TOP_LINE_METRICS[item]](m)
+        columns = [(item, own)] + [(col, rates[col] if calc is None else calc(m))
+                                   for col, _, calc in EXTRA_COLUMNS.get(item, [])]
+        for col, value in columns:
+            values[col] = value if ok else None
     return values
 
 
 def sort_clients(values_by_client, column):
     """Return the client ids of {client_id: client_values()} by column, highest first,
-    N/A (or not reported by the mgr) last; ties keep their order."""
+    then IDLE, then N/A (or not reported by the mgr); ties keep their order."""
     def key(client_id):
         value = values_by_client[client_id].get(column)
-        return (value is None, -(value or 0))
+        return (value is None, value is IDLE, 0 if value in (None, IDLE) else -value)
     return sorted(values_by_client, key=key)
 
 
@@ -345,10 +401,10 @@ class FSTop:
         self.exit_ev = Event()
         self.cephfs = None
         self.mgr_stats_period = DEFAULT_MGR_STATS_PERIOD
-        self.last_global_metrics = None  # mgr/stats sample the IO speeds were last computed on
-        self.io_change_time = None  # when that sample first appeared
-        self.last_io_sizes = {}
-        self.io_speeds = {}
+        self.last_global_metrics = None  # mgr/stats sample the rates were last computed on
+        self.rates_change_time = None  # when that sample first appeared
+        self.rate_state = {}
+        self.rates = {}
         self.mds_client_meta = {}
         self.mds_meta_seen = set()
         self.mds_meta_fetch = None  # (Future, clients it was started for, start time)
@@ -520,28 +576,29 @@ class FSTop:
         error = f'MDS session ls failed ({"; ".join(errors)})' if errors else None
         return entries, error
 
-    def update_io_speeds(self, stats_json):
-        """Return calc_io_speeds() for the latest mgr/stats update.
+    def update_rates(self, stats_json):
+        """Return calc_rates() for the latest mgr/stats update.
 
         mgr/stats updates once per mgr_stats_period, so a shorter refresh mostly gets
-        the same sample again: keep the last speeds until the sample changes, then
-        divide the bytes moved by the period. The period, not the time since the last
-        change: an unchanged sample means no IO, so after an idle stretch the bytes
-        were still moved within one period. Without a change for two periods every
-        client is idle: 0. A report the mgr misses makes one speed up to 2x too high.
+        the same sample again: keep the last rates until the sample changes, then
+        divide the change by the period. The period, not the time since the last
+        change: an unchanged sample means no activity, so after an idle stretch the
+        change still happened within one period. Without a change for two periods
+        every client is idle: rates of no change. A report the mgr misses makes one
+        rate up to 2x too high.
         """
         now = time.monotonic()
         metrics = stats_json[GLOBAL_METRICS_KEY]
-        if metrics == self.last_global_metrics:
-            if now - self.io_change_time > 2 * self.mgr_stats_period:
-                return {client_id: (0.0, 0.0) for client_id in metrics}
-            return self.io_speeds
         counters = [m.upper() for m in stats_json[GLOBAL_COUNTERS_KEY]]
-        self.io_speeds, self.last_io_sizes = calc_io_speeds(
-            metrics, counters, self.last_io_sizes, self.mgr_stats_period)
-        self.io_change_time = now
+        if metrics == self.last_global_metrics:
+            if now - self.rates_change_time > 2 * self.mgr_stats_period:
+                return calc_rates(metrics, counters, {}, self.mgr_stats_period)[0]
+            return self.rates
+        self.rates, self.rate_state = calc_rates(
+            metrics, counters, self.rate_state, self.mgr_stats_period)
+        self.rates_change_time = now
         self.last_global_metrics = metrics
-        return self.io_speeds
+        return self.rates
 
     def items(self, item):
         if item == "CAP_HIT":
@@ -593,31 +650,6 @@ class FSTop:
             # return empty string for none type
             return ''
 
-    def avg_items(self, item):
-        if item == "READ_IO_SIZES":
-            return "raio"
-        if item == "WRITE_IO_SIZES":
-            return "waio"
-        else:
-            # return empty string for none type
-            return ''
-
-    def speed_items(self, item):
-        if item == "READ_IO_SIZES":
-            return "rsp"
-        if item == "WRITE_IO_SIZES":
-            return "wsp"
-        else:
-            # return empty string for none type
-            return ''
-
-    def speed_mtype(self, typ):
-        if typ == MetricType.METRIC_TYPE_SIZE:
-            return "(MB/s)"
-        else:
-            # return empty string for none type
-            return ''
-
     def top_line_and_coord(self):
         """Return the table heading and {column: (x, width including ITEMS_PAD)}."""
         xp = 0
@@ -633,31 +665,12 @@ class FSTop:
         for item, typ in MAIN_WINDOW_TOP_LINE_METRICS.items():
             if item in MAIN_WINDOW_TOP_LINE_METRICS_LEGACY:
                 continue
-            it = f'{self.items(item)}{self.mtype(typ)}'
-            heading.append(it)
-            nlen = len(it) + len(ITEMS_PAD)
-            x_coord_map[item] = (xp, nlen)
-            xp += nlen
-
-            if item == "READ_IO_SIZES" or item == "WRITE_IO_SIZES":
-                # average io sizes
-                it = f'{self.avg_items(item)}{self.mtype(typ)}'
+            columns = [(item, f'{self.items(item)}{self.mtype(typ)}')]
+            columns += [(col, it) for col, it, _ in EXTRA_COLUMNS.get(item, [])]
+            for col, it in columns:
                 heading.append(it)
                 nlen = len(it) + len(ITEMS_PAD)
-                if item == "READ_IO_SIZES":
-                    x_coord_map["READ_IO_AVG"] = (xp, nlen)
-                if item == "WRITE_IO_SIZES":
-                    x_coord_map["WRITE_IO_AVG"] = (xp, nlen)
-                xp += nlen
-
-                # io speeds
-                it = f'{self.speed_items(item)}{self.speed_mtype(typ)}'
-                heading.append(it)
-                nlen = len(it) + len(ITEMS_PAD)
-                if item == "READ_IO_SIZES":
-                    x_coord_map["READ_IO_SPEED"] = (xp, nlen)
-                if item == "WRITE_IO_SIZES":
-                    x_coord_map["WRITE_IO_SPEED"] = (xp, nlen)
+                x_coord_map[col] = (xp, nlen)
                 xp += nlen
 
         for item in MAIN_WINDOW_TOP_LINE_ITEMS_END:
@@ -697,13 +710,13 @@ class FSTop:
         self.mainw.addstr(y_coord, x_coord_map[FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR][0],
                           mount_point_host_addr(client_meta))
 
-    def refresh_clients(self, x_coord_map, stats_json, io_speeds):
+    def refresh_clients(self, x_coord_map, stats_json, rates):
         """Draw a row per client into self.mainw, sorted by self.sort_column; return the
         column each row ends at."""
         counters = [m.upper() for m in stats_json[GLOBAL_COUNTERS_KEY]]
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         values = {client_id: client_values(metrics, counters, client_metadata[client_id],
-                                           io_speeds[client_id])
+                                           rates[client_id])
                   for client_id, metrics in stats_json[GLOBAL_METRICS_KEY].items()}
         ends = []
         for y_coord, client_id in enumerate(sort_clients(values, self.sort_column)):
@@ -716,7 +729,7 @@ class FSTop:
             ends.append(self.mainw.getyx()[1])
         return ends
 
-    def build_table(self, stats_json, io_speeds):
+    def build_table(self, stats_json, rates):
         """Draw the client table heading and rows whole into pads, for show_table()."""
         title, x_coord_map = self.top_line_and_coord()
         clients = stats_json[GLOBAL_METRICS_KEY]
@@ -729,7 +742,7 @@ class FSTop:
         self.topl = curses.newpad(1, pad_width)
         self.topl.addstr(0, 0, title, curses.A_STANDOUT | curses.A_BOLD)
         self.mainw = curses.newpad(max(1, len(clients)), pad_width)
-        row_ends = self.refresh_clients(x_coord_map, stats_json, io_speeds)
+        row_ends = self.refresh_clients(x_coord_map, stats_json, rates)
         self.table_size = (len(clients), max([len(title)] + row_ends))
 
     def show_table(self, key):
@@ -772,7 +785,7 @@ class FSTop:
                             's - sort menu', hlen, curses.A_DIM)
         return True
 
-    def draw(self, stats_json, io_speeds, key, fresh=False):
+    def draw(self, stats_json, rates, key, fresh=False):
         """Draw the screen from stats_json, scrolling the client table by key.
 
         Unless stats_json is a fresh sample, a scroll key only moves the view over the
@@ -785,7 +798,7 @@ class FSTop:
             curses.doupdate()
             return
         if fresh or self.table_size is None or scroll_steps(key, 1) == (0, 0):
-            self.draw_screen(stats_json, io_speeds, key)
+            self.draw_screen(stats_json, rates, key)
         if self.table_size is not None:
             try:
                 self.show_table(key)
@@ -811,7 +824,7 @@ class FSTop:
                  (3, 'Up/Down to select, Enter to sort by it, "q" to go back', curses.A_DIM)]
         lines += [(5 + i, label, curses.A_REVERSE if i == self.sort_row else curses.A_NORMAL)
                   for i, (_, label) in enumerate(SORT_MENU)]
-        # shortcut: rows below a short terminal (< 23 lines) are cut off; scroll if that matters
+        # shortcut: rows below a short terminal (< 27 lines) are cut off; scroll if that matters
         for y, text, attr in lines:
             try:
                 self.stdscr.addnstr(y, 0, text, self.width - 1, attr)
@@ -835,7 +848,7 @@ class FSTop:
             drow = scroll_steps(key, len(SORT_MENU))[0]
             self.sort_row = scroll(self.sort_row, drow, len(SORT_MENU), 1)
 
-    def draw_screen(self, stats_json, io_speeds, key):
+    def draw_screen(self, stats_json, rates, key):
         """Draw the header, and the client table for show_table(), from stats_json."""
         self.blank_screen(key)
         # getch() refreshes stdscr first: done now, that cannot paint over the windows below
@@ -848,7 +861,7 @@ class FSTop:
             header_ok = self.refresh_header(stats_json)
             self.header.noutrefresh()
             if header_ok and self.height >= 5:
-                self.build_table(stats_json, io_speeds)
+                self.build_table(stats_json, rates)
         except curses.error:
             # e.g. the terminal shrank while drawing; the next draw retries
             self.table_size = None
@@ -861,13 +874,13 @@ class FSTop:
             fresh = time.monotonic() >= next_query
             if fresh:
                 stats_json = self.perf_stats_query()
-                io_speeds = {}
+                rates = {}
                 if stats_json['version'] == FS_TOP_SUPPORTED_VER:
                     self.add_mds_client_metadata(stats_json)
-                    io_speeds = self.update_io_speeds(stats_json)
+                    rates = self.update_rates(stats_json)
                 # timed from the end of the query, so a slow mgr is not queried back to back
                 next_query = time.monotonic() + self.refresh_interval_secs
-            self.draw(stats_json, io_speeds, key, fresh)
+            self.draw(stats_json, rates, key, fresh)
             # querying on a key would hammer the mgr while one is held
             self.stdscr.timeout(max(0, round((next_query - time.monotonic()) * 1000)))
             key = self.stdscr.getch()
@@ -888,7 +901,8 @@ if __name__ == '__main__':
         description='Ceph Filesystem top utility',
         epilog='Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; '
                'Home/End jump to its first/last column. Press s to choose the metric clients '
-               'are sorted by (highest first). Select text with Shift+drag.')
+               'are sorted by (highest first). Select text with Shift+drag. chit, dlease and '
+               'the rates are of the last mgr/stats update; "-" means no lookups in it.')
     parser.add_argument('--cluster', nargs='?', const='ceph', default='ceph',
                         help='Ceph cluster to connect (default: ceph)')
     parser.add_argument('--id', nargs='?', const='admin', default='admin',

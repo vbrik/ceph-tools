@@ -22,12 +22,34 @@ MB = 1024 * 1024
 ALL_METRICS = [c.lower() for c in ct.MGR_STATS_COUNTERS]
 
 
-def metrics(read_bytes=0, write_bytes=0):
-    """A global_metrics entry in MGR_STATS_COUNTERS order with the given IO byte totals."""
+def metrics(read_bytes=0, write_bytes=0, **pairs):
+    """A global_metrics entry in MGR_STATS_COUNTERS order with the given IO byte totals,
+    and pairs as {counter: pair}."""
     m = [[0, 0] for _ in ct.MGR_STATS_COUNTERS]
     m[ct.MGR_STATS_COUNTERS.index("READ_IO_SIZES")] = [1, read_bytes]
     m[ct.MGR_STATS_COUNTERS.index("WRITE_IO_SIZES")] = [1, write_bytes]
+    for counter, pair in pairs.items():
+        m[ct.MGR_STATS_COUNTERS.index(counter)] = pair
     return m
+
+
+def rate_series(*samples, duration=1.0):
+    """calc_rates() of one client through the metrics samples, an entry per sample."""
+    state, out = {}, []
+    for m in samples:
+        r, state = ct.calc_rates({"c": m}, ct.MGR_STATS_COUNTERS, state, duration)
+        out.append(r["c"])
+    return out
+
+
+def rates(prev, cur, duration=1.0):
+    """calc_rates() of one client going from metrics prev to cur."""
+    return rate_series(prev, cur, duration=duration)[-1]
+
+
+def idle_rates(**columns):
+    """A client's calc_rates() entry for no change, with columns overridden."""
+    return {**rates(metrics(), metrics()), **columns}
 
 
 def session_meta(bits="0x000000000080ffff", **extra):
@@ -38,72 +60,149 @@ def session_meta(bits="0x000000000080ffff", **extra):
     return meta
 
 
-class CalcIoSpeedsTest(unittest.TestCase):
-    def test_first_sample_is_zero(self):
-        speeds, sizes = ct.calc_io_speeds(
-            {"client.1": metrics(5 * MB, 7 * MB)}, ct.MGR_STATS_COUNTERS, {}, 1.0
+class CalcRatesTest(unittest.TestCase):
+    def test_first_sample_is_no_change(self):
+        r, state = ct.calc_rates(
+            {"client.1": metrics(5 * MB, 7 * MB, CAP_HIT=[9, 1])},
+            ct.MGR_STATS_COUNTERS,
+            {},
+            1.0,
         )
-        self.assertEqual(speeds, {"client.1": (0.0, 0.0)})
-        self.assertEqual(sizes, {"client.1": (5 * MB, 7 * MB)})
+        self.assertEqual(
+            r["client.1"],
+            {
+                "READ_IO_SPEED": 0.0,
+                "WRITE_IO_SPEED": 0.0,
+                "READ_IO_OPS": 0.0,
+                "WRITE_IO_OPS": 0.0,
+                "METADATA_OPS": 0.0,
+                "CAP_HIT": ct.IDLE,
+                "DENTRY_LEASE": ct.IDLE,
+            },
+        )
+        self.assertEqual(set(state), {"client.1"})
 
-    def test_speed_is_delta_over_duration(self):
-        prev = {"client.1": (MB, 2 * MB)}
-        speeds, _ = ct.calc_io_speeds(
-            {"client.1": metrics(5 * MB, 8 * MB)}, ct.MGR_STATS_COUNTERS, prev, 2.0
+    def test_rates_are_change_over_duration(self):
+        prev = metrics(
+            READ_IO_SIZES=[10, MB],
+            WRITE_IO_SIZES=[20, 2 * MB],
+            STDEV_METADATA_LATENCY=[5, 100],
         )
-        self.assertEqual(speeds["client.1"], (2.0, 3.0))
+        cur = metrics(
+            READ_IO_SIZES=[30, 5 * MB],
+            WRITE_IO_SIZES=[24, 8 * MB],
+            STDEV_METADATA_LATENCY=[9, 107],
+        )
+        r = rates(prev, cur, 2.0)
+        self.assertEqual(
+            [
+                r[c]
+                for c in (
+                    "READ_IO_SPEED",
+                    "WRITE_IO_SPEED",
+                    "READ_IO_OPS",
+                    "WRITE_IO_OPS",
+                    "METADATA_OPS",
+                )
+            ],
+            [2.0, 3.0, 10.0, 2.0, 3.5],
+        )
+
+    def test_hit_perc_is_of_the_change_not_since_session_start(self):
+        prev = metrics(CAP_HIT=[900, 100], DENTRY_LEASE=[50, 1])
+        cur = metrics(CAP_HIT=[910, 130], DENTRY_LEASE=[51, 1])
+        r = rates(prev, cur)
+        self.assertEqual((r["CAP_HIT"], r["DENTRY_LEASE"]), (25.0, 100.0))
+
+    def test_no_lookups_is_idle_and_all_misses_is_zero(self):
+        prev = metrics(CAP_HIT=[900, 100], DENTRY_LEASE=[50, 1])
+        cur = metrics(CAP_HIT=[900, 100], DENTRY_LEASE=[50, 5])
+        r = rates(prev, cur)
+        self.assertEqual((r["CAP_HIT"], r["DENTRY_LEASE"]), (ct.IDLE, 0.0))
+
+    def test_zero_totals_keep_the_previous_totals_and_value(self):
+        # mgr/stats alternates cap_hit between a client's totals and [0, 0]
+        series = rate_series(
+            *(
+                metrics(CAP_HIT=pair)
+                for pair in ([900, 100], [920, 100], [0, 0], [930, 130])
+            )
+        )
+        self.assertEqual([r["CAP_HIT"] for r in series], [ct.IDLE, 100.0, 100.0, 25.0])
+
+    def test_first_nonzero_totals_are_a_start_not_a_change(self):
+        series = rate_series(
+            *(metrics(CAP_HIT=pair) for pair in ([0, 0], [900, 100], [910, 130]))
+        )
+        self.assertEqual([r["CAP_HIT"] for r in series], [ct.IDLE, ct.IDLE, 25.0])
+
+    def test_totals_that_go_down_start_over(self):
+        series = rate_series(
+            metrics(MB, MB, CAP_HIT=[900, 100]),
+            metrics(MB // 2, 2 * MB, CAP_HIT=[5, 1]),
+            metrics(MB, 3 * MB, CAP_HIT=[8, 1]),
+        )
+        self.assertEqual(
+            [(r["READ_IO_SPEED"], r["WRITE_IO_SPEED"], r["CAP_HIT"]) for r in series],
+            [(0.0, 0.0, ct.IDLE), (0.0, 1.0, ct.IDLE), (0.5, 1.0, 100.0)],
+        )
+
+    def test_only_the_used_totals_are_checked(self):
+        # the sum of squares in stdev_metadata_latency can wrap; only its count is used
+        r = rates(
+            metrics(STDEV_METADATA_LATENCY=[2**63, 10]),
+            metrics(STDEV_METADATA_LATENCY=[5, 14]),
+        )
+        self.assertEqual(r["METADATA_OPS"], 4.0)
 
     def test_every_client_advances_so_none_spikes_when_it_comes_into_view(self):
         clients = {f"client.{i}": metrics(i * MB, 0) for i in range(100)}
-        _, sizes = ct.calc_io_speeds(clients, ct.MGR_STATS_COUNTERS, {}, 1.0)
-        self.assertEqual(set(sizes), set(clients))
+        _, state = ct.calc_rates(clients, ct.MGR_STATS_COUNTERS, {}, 1.0)
+        self.assertEqual(set(state), set(clients))
 
     def test_departed_clients_are_dropped(self):
-        _, sizes = ct.calc_io_speeds(
-            {"client.2": metrics()}, ct.MGR_STATS_COUNTERS, {"client.1": (1, 1)}, 1.0
+        _, state = ct.calc_rates(
+            {"client.1": metrics()}, ct.MGR_STATS_COUNTERS, {}, 1.0
         )
-        self.assertEqual(set(sizes), {"client.2"})
+        _, state = ct.calc_rates(
+            {"client.2": metrics()}, ct.MGR_STATS_COUNTERS, state, 1.0
+        )
+        self.assertEqual(set(state), {"client.2"})
 
     def test_follows_reported_counter_order(self):
         counters = list(reversed(ct.MGR_STATS_COUNTERS))
-        m = list(reversed(metrics(4 * MB, 6 * MB)))
-        speeds, _ = ct.calc_io_speeds(
-            {"client.1": m}, counters, {"client.1": (0, 0)}, 1.0
+        m0 = list(reversed(metrics(MB, MB, CAP_HIT=[1, 1])))
+        _, state = ct.calc_rates({"client.1": m0}, counters, {}, 1.0)
+        m = list(reversed(metrics(5 * MB, 7 * MB, CAP_HIT=[2, 4])))
+        r, _ = ct.calc_rates({"client.1": m}, counters, state, 1.0)
+        self.assertEqual(
+            [r["client.1"][c] for c in ("READ_IO_SPEED", "WRITE_IO_SPEED", "CAP_HIT")],
+            [4.0, 6.0, 25.0],
         )
-        self.assertEqual(speeds["client.1"], (4.0, 6.0))
-
-    def test_counter_reset_does_not_go_negative(self):
-        speeds, _ = ct.calc_io_speeds(
-            {"client.1": metrics(0, 0)},
-            ct.MGR_STATS_COUNTERS,
-            {"client.1": (MB, MB)},
-            1.0,
-        )
-        self.assertEqual(speeds["client.1"], (1.0, 1.0))
 
     def test_zero_duration(self):
-        speeds, _ = ct.calc_io_speeds(
-            {"client.1": metrics(MB, MB)},
-            ct.MGR_STATS_COUNTERS,
-            {"client.1": (0, 0)},
-            0,
-        )
-        self.assertEqual(speeds["client.1"], (0.0, 0.0))
+        r = rates(metrics(READ_IO_SIZES=[1, 1]), metrics(READ_IO_SIZES=[5, MB]), 0)
+        self.assertEqual((r["READ_IO_SPEED"], r["READ_IO_OPS"]), (0.0, 0.0))
 
 
-class UpdateIoSpeedsTest(unittest.TestCase):
+class UpdateRatesTest(unittest.TestCase):
     def setUp(self):
         self.top = ct.FSTop(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
         )
 
-    def speeds(self, at, write_bytes):
+    def rates(self, at, write_bytes, cap_hit=(1, 1)):
+        # nonzero totals: calc_rates() takes all-zero totals for a lacking report
+        m = metrics(0, MB + write_bytes, CAP_HIT=list(cap_hit))
         stats = {
             ct.GLOBAL_COUNTERS_KEY: ALL_METRICS,
-            ct.GLOBAL_METRICS_KEY: {"client.1": metrics(0, write_bytes)},
+            ct.GLOBAL_METRICS_KEY: {"client.1": m},
         }
         with mock.patch.object(ct.time, "monotonic", return_value=at):
-            return self.top.update_io_speeds(stats)["client.1"][1]
+            return self.top.update_rates(stats)["client.1"]
+
+    def speeds(self, at, write_bytes):
+        return self.rates(at, write_bytes)["WRITE_IO_SPEED"]
 
     def test_speed_is_held_between_mgr_updates(self):
         # mgr/stats updates every 5s (the default period), polled every second
@@ -121,6 +220,12 @@ class UpdateIoSpeedsTest(unittest.TestCase):
         self.assertEqual(self.speeds(12, 5 * MB), 1.0)  # within two periods
         self.assertEqual(self.speeds(13, 5 * MB), 0.0)
         self.assertEqual(self.speeds(14, 5 * MB), 0.0)
+
+    def test_hit_perc_goes_idle_when_updates_stop(self):
+        self.rates(0, 0)
+        self.assertEqual(self.rates(2, 0, (4, 2))["CAP_HIT"], 75.0)
+        self.assertEqual(self.rates(12, 0, (4, 2))["CAP_HIT"], 75.0)
+        self.assertIs(self.rates(13, 0, (4, 2))["CAP_HIT"], ct.IDLE)
 
     def test_change_after_idle_counts_one_period_and_goes_stale_on_time(self):
         self.speeds(0, 0)
@@ -252,7 +357,7 @@ class RunDisplayTest(unittest.TestCase):
             mock.patch.object(ct.time, "monotonic", lambda: now[0]),
             mock.patch.object(top, "perf_stats_query", return_value=stats) as query,
             mock.patch.object(top, "add_mds_client_metadata"),
-            mock.patch.object(top, "update_io_speeds", return_value={}) as speeds,
+            mock.patch.object(top, "update_rates", return_value={}) as update_rates,
             mock.patch.object(top, "draw") as draw,
             mock.patch.object(
                 c, "getmouse", return_value=(0, 1, 2, 0, ct.BUTTON5_PRESSED)
@@ -260,7 +365,7 @@ class RunDisplayTest(unittest.TestCase):
         ):
             top.run_display()
         self.assertEqual(query.call_count, 2)
-        self.assertEqual(speeds.call_count, 2)
+        self.assertEqual(update_rates.call_count, 2)
         self.assertEqual(
             [call.args[2] for call in draw.call_args_list],
             [-1, c.KEY_DOWN, c.KEY_NPAGE, ct.WHEEL_DOWN, -1, c.KEY_RESIZE],
@@ -357,7 +462,7 @@ class SortMenuKeysTest(unittest.TestCase):
         with (
             mock.patch.object(top, "perf_stats_query", return_value=stats),
             mock.patch.object(top, "add_mds_client_metadata"),
-            mock.patch.object(top, "update_io_speeds", return_value={}),
+            mock.patch.object(top, "update_rates", return_value={}),
             mock.patch.object(top, "draw_sort_menu") as menu,
             mock.patch.object(top, "draw_screen") as screen,
             mock.patch.object(ct.curses, "doupdate"),
@@ -381,43 +486,91 @@ class ClientValuesTest(unittest.TestCase):
         text_columns = (
             ct.MAIN_WINDOW_TOP_LINE_ITEMS_START + ct.MAIN_WINDOW_TOP_LINE_ITEMS_END
         )
-        values = ct.client_values(metrics(), ct.MGR_STATS_COUNTERS, self.meta, (0, 0))
+        values = ct.client_values(
+            metrics(), ct.MGR_STATS_COUNTERS, self.meta, idle_rates()
+        )
         self.assertEqual(set(values), set(x_coord_map) - set(text_columns))
         self.assertLessEqual({col for col, _ in ct.SORT_MENU}, set(values))
 
     def test_values(self):
-        m = metrics(6 * MB, 9 * MB)
-        m[ct.MGR_STATS_COUNTERS.index("CAP_HIT")] = [3, 1]
-        m[ct.MGR_STATS_COUNTERS.index("OPENED_FILES")] = [12, 40]
-        m[ct.MGR_STATS_COUNTERS.index("WRITE_IO_SIZES")] = [3, 9 * MB]
-        values = ct.client_values(m, ct.MGR_STATS_COUNTERS, self.meta, (1.5, 2.5))
-        self.assertEqual(values["CAP_HIT"], 75.0)
-        self.assertEqual(values["OPENED_FILES"], 12)
+        m = metrics(
+            6 * MB,
+            CAP_HIT=[3, 1],  # since session start: not shown
+            OPENED_FILES=[12, 40],
+            OPENED_INODES=[5, 40],
+            WRITE_IO_SIZES=[3, 9 * MB],
+        )
+        r = idle_rates(
+            CAP_HIT=10.0,
+            READ_IO_SPEED=1.5,
+            READ_IO_OPS=4.0,
+            WRITE_IO_SPEED=2.5,
+            WRITE_IO_OPS=6.0,
+            METADATA_OPS=7.0,
+        )
+        values = ct.client_values(m, ct.MGR_STATS_COUNTERS, self.meta, r)
+        self.assertEqual(values["CAP_HIT"], 10.0)
+        self.assertIs(values["DENTRY_LEASE"], ct.IDLE)
         self.assertEqual(
-            [values[c] for c in ("READ_IO_SIZES", "READ_IO_AVG", "READ_IO_SPEED")],
-            [6.0, 6.0, 1.5],
+            [values[c] for c in ("OPENED_FILES", "OPENED_INODES", "TOTAL_INODES")],
+            [12, 5, 40],
         )
         self.assertEqual(
-            [values[c] for c in ("WRITE_IO_SIZES", "WRITE_IO_AVG", "WRITE_IO_SPEED")],
-            [9.0, 3.0, 2.5],
+            [
+                values[c]
+                for c in (
+                    "READ_IO_SIZES",
+                    "READ_IO_AVG",
+                    "READ_IO_SPEED",
+                    "READ_IO_OPS",
+                )
+            ],
+            [6.0, 6.0, 1.5, 4.0],
         )
+        self.assertEqual(
+            [
+                values[c]
+                for c in (
+                    "WRITE_IO_SIZES",
+                    "WRITE_IO_AVG",
+                    "WRITE_IO_SPEED",
+                    "WRITE_IO_OPS",
+                )
+            ],
+            [9.0, 3.0, 2.5, 6.0],
+        )
+        self.assertEqual(values["METADATA_OPS"], 7.0)
 
     def test_unreported_metric_and_its_derived_columns_are_none(self):
-        meta = {
-            "valid_metrics": [
-                m for m in ALL_METRICS if m not in ("cap_hit", "read_io_sizes")
-            ]
-        }
-        values = ct.client_values(metrics(MB, MB), ct.MGR_STATS_COUNTERS, meta, (1, 1))
+        unreported = (
+            "cap_hit",
+            "opened_inodes",
+            "read_io_sizes",
+            "stdev_metadata_latency",
+        )
+        meta = {"valid_metrics": [m for m in ALL_METRICS if m not in unreported]}
+        r = idle_rates(CAP_HIT=50.0, READ_IO_SPEED=1.0, READ_IO_OPS=1.0)
+        values = ct.client_values(metrics(MB, MB), ct.MGR_STATS_COUNTERS, meta, r)
         none = {col for col, value in values.items() if value is None}
         self.assertEqual(
-            none, {"CAP_HIT", "READ_IO_SIZES", "READ_IO_AVG", "READ_IO_SPEED"}
+            none,
+            {
+                "CAP_HIT",
+                "OPENED_INODES",
+                "TOTAL_INODES",
+                "READ_IO_SIZES",
+                "READ_IO_AVG",
+                "READ_IO_SPEED",
+                "READ_IO_OPS",
+                "STDEV_METADATA_LATENCY",
+                "METADATA_OPS",
+            },
         )
         self.assertTrue(
             all(
                 v is None
                 for v in ct.client_values(
-                    metrics(), ct.MGR_STATS_COUNTERS, {}, (0, 0)
+                    metrics(), ct.MGR_STATS_COUNTERS, {}, idle_rates()
                 ).values()
             )
         )
@@ -426,7 +579,7 @@ class ClientValuesTest(unittest.TestCase):
         counters = list(reversed(ct.MGR_STATS_COUNTERS))
         m = metrics()
         m[ct.MGR_STATS_COUNTERS.index("OPENED_FILES")] = [12, 0]
-        values = ct.client_values(list(reversed(m)), counters, self.meta, (0, 0))
+        values = ct.client_values(list(reversed(m)), counters, self.meta, idle_rates())
         self.assertEqual(values["OPENED_FILES"], 12)
 
 
@@ -435,19 +588,18 @@ class RefreshClientsTest(unittest.TestCase):
         top = ct.FSTop(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
         )
-        chit, ofiles = (
-            ct.MGR_STATS_COUNTERS.index(c) for c in ("CAP_HIT", "OPENED_FILES")
-        )
-        clients = {}
-        for i, (hits, files) in enumerate([(10, 3), (90, 1), (50, 2)], 1):
-            clients[f"client.{i}"] = m = metrics()
-            m[chit], m[ofiles] = [hits, 100 - hits], [files, 0]
+        clients = {
+            f"client.{i}": metrics(OPENED_FILES=[files, 0])
+            for i, files in enumerate((3, 1, 2), 1)
+        }
         stats = {
             "global_counters": [c.lower() for c in ct.MGR_STATS_COUNTERS],
             "global_metrics": clients,
             "client_metadata": {c: {"valid_metrics": ALL_METRICS} for c in clients},
         }
-        speeds = {c: (0.0, 0.0) for c in clients}
+        r = {
+            c: idle_rates(CAP_HIT=hits) for c, hits in zip(clients, (10.0, 90.0, 50.0))
+        }
         _, x_coord_map = top.top_line_and_coord()
         x_client_id = x_coord_map[ct.FS_TOP_MAIN_WINDOW_COL_CLIENT_ID][0]
         for column, order in (
@@ -458,13 +610,33 @@ class RefreshClientsTest(unittest.TestCase):
                 top.sort_column = column
                 top.mainw = mock.Mock()
                 top.mainw.getyx.return_value = (0, 0)
-                top.refresh_clients(x_coord_map, stats, speeds)
+                top.refresh_clients(x_coord_map, stats, r)
                 drawn = {
                     call.args[0]: call.args[2]
                     for call in top.mainw.addnstr.call_args_list
                     if call.args[1] == x_client_id
                 }
                 self.assertEqual([drawn[y] for y in range(3)], order)
+
+    def test_idle_draws_a_dash_and_unreported_na(self):
+        top = ct.FSTop(
+            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
+        )
+        meta = {"valid_metrics": [m for m in ALL_METRICS if m != "dentry_lease"]}
+        stats = {
+            "global_counters": [c.lower() for c in ct.MGR_STATS_COUNTERS],
+            "global_metrics": {"client.1": metrics()},
+            "client_metadata": {"client.1": meta},
+        }
+        _, x_coord_map = top.top_line_and_coord()
+        top.mainw = mock.Mock()
+        top.mainw.getyx.return_value = (0, 0)
+        top.refresh_clients(x_coord_map, stats, {"client.1": idle_rates()})
+        drawn = {
+            call.args[1]: call.args[2] for call in top.mainw.addnstr.call_args_list
+        }
+        self.assertEqual(drawn[x_coord_map["CAP_HIT"][0]], "-")
+        self.assertEqual(drawn[x_coord_map["DENTRY_LEASE"][0]], "N/A")
 
 
 class SortClientsTest(unittest.TestCase):
@@ -475,17 +647,20 @@ class SortClientsTest(unittest.TestCase):
             "client.3": {"CAP_HIT": 90.0},
             "client.4": {"CAP_HIT": 0.0},
             "client.5": {"CAP_HIT": 10.0},
+            "client.6": {"CAP_HIT": ct.IDLE},
         }
         self.assertEqual(
             ct.sort_clients(values, "CAP_HIT"),
-            ["client.3", "client.1", "client.5", "client.4", "client.2"],
+            ["client.3", "client.1", "client.5", "client.4", "client.6", "client.2"],
         )
 
     def test_column_the_mgr_does_not_report_sorts_as_na(self):
         counters = [c for c in ct.MGR_STATS_COUNTERS if c != "STDEV_METADATA_LATENCY"]
         meta = {"valid_metrics": ALL_METRICS}
         values = {
-            c: ct.client_values(metrics()[: len(counters)], counters, meta, (0, 0))
+            c: ct.client_values(
+                metrics()[: len(counters)], counters, meta, idle_rates()
+            )
             for c in ("client.1", "client.2")
         }
         self.assertEqual(

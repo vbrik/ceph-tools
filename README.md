@@ -150,7 +150,8 @@ always matches the installed version. `--print-completion` also takes `zsh`,
 - **`cephfs/top.py`**: `top`-style live view of CephFS client load across MDS
   ranks: request rate, caps, leases, in-flight requests.
 - **`cephfs/cephfs-top-v17.2.5-fixed`**: Ceph v17.2.5 ships broken `cephfs-top`.
-  This is the fixed version of it.
+  This is the fixed version of it, which also shows per-client read, write and
+  metadata ops/s, inode cache size, and recent cap and dentry lease hit rates.
 - **`cephfs/mds-ops-pretty.py`**: Readable MDS ops (`dump_ops_in_flight`,
   `dump_blocked`, `dump_historic`), with inodes resolved to paths and clients
   to hosts and users.
