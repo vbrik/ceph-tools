@@ -149,6 +149,8 @@ always matches the installed version. `--print-completion` also takes `zsh`,
 
 - **`cephfs/top.py`**: `top`-style live view of CephFS client load across MDS
   ranks: request rate, caps, leases, in-flight requests.
+- **`cephfs/cephfs-top-v17-fixed`**: Ceph v17.2.5 ships broken `cephfs-top`.
+  This is the fixed version of it.
 - **`cephfs/mds-ops-pretty.py`**: Readable MDS ops (`dump_ops_in_flight`,
   `dump_blocked`, `dump_historic`), with inodes resolved to paths and clients
   to hosts and users.
@@ -208,3 +210,7 @@ MIT (see `LICENSE`), except the unmodified third-party tools in `external/`:
 `cephfs/cephfs-find-wide-dirs` is a build of
 [vbrik/cephfs-find-wide-dirs](https://github.com/vbrik/cephfs-find-wide-dirs),
 which states no license.
+
+`cephfs/cephfs-top-v17-fixed` is a modified copy of
+`src/tools/cephfs/top/cephfs-top` from [Ceph](https://github.com/ceph/ceph)
+v17.2.5 (LGPL-2.1 or LGPL-3).
