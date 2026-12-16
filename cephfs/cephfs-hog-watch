@@ -18,7 +18,6 @@ import sys
 import time
 from collections import OrderedDict
 from concurrent.futures import Future, wait
-from datetime import datetime
 from enum import Enum, unique
 from threading import Event, Thread
 
@@ -27,12 +26,8 @@ import rados
 import cephfs
 
 
-class FSTopException(Exception):
-    def __init__(self, msg=""):
-        self.error_msg = msg
-
-    def get_error_msg(self):
-        return self.error_msg
+class ToolError(Exception):
+    """A failure that ends the tool; its message is printed to stderr."""
 
 
 @unique
@@ -44,10 +39,10 @@ class MetricType(Enum):
     METRIC_TYPE_STDEV = 4
 
 
-FS_TOP_PROG_STR = "cephfs-hog-watch"
-
-# version match b/w fstop and stats emitted by mgr/stats
-FS_TOP_SUPPORTED_VER = 1
+# 'fs perf stats' output version this tool understands
+MGR_STATS_VERSION = 1
+# lines above the client table: client counts, and sort column and keys
+HEADER_LINES = 2
 
 ITEMS_PAD_LEN = 1
 ITEMS_PAD = " " * ITEMS_PAD_LEN
@@ -65,16 +60,16 @@ MDS_META_FETCH_WAIT = 1
 MDS_CHECK_WAIT = 5
 
 # metadata provided by mgr/stats
-FS_TOP_MAIN_WINDOW_COL_CLIENT_ID = "client_id"
-FS_TOP_MAIN_WINDOW_COL_MNT_ROOT = "mount_root"
-FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR = "mount_point@host/addr"
+COL_CLIENT_ID = "client_id"
+COL_MOUNT_ROOT = "mount_root"
+COL_MOUNT_POINT_HOST_ADDR = "mount_point@host/addr"
 
 MAIN_WINDOW_TOP_LINE_ITEMS_START = [
     ITEMS_PAD,
-    FS_TOP_MAIN_WINDOW_COL_CLIENT_ID,
-    FS_TOP_MAIN_WINDOW_COL_MNT_ROOT,
+    COL_CLIENT_ID,
+    COL_MOUNT_ROOT,
 ]
-MAIN_WINDOW_TOP_LINE_ITEMS_END = [FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR]
+MAIN_WINDOW_TOP_LINE_ITEMS_END = [COL_MOUNT_POINT_HOST_ADDR]
 
 # counters without a column of their own, read only by RATE_COLUMNS
 HIDDEN_COUNTERS = [
@@ -210,8 +205,7 @@ SORT_MENU = [
 ]
 DEFAULT_SORT_COLUMN = "CAP_HIT"
 
-FS_TOP_VERSION_HEADER_FMT = "{prog_name} - {now}"
-FS_TOP_CLIENT_HEADER_FMT = (
+CLIENT_HEADER_FMT = (
     "Client(s): {num_clients} - {num_mounts} FUSE, "
     "{num_kclients} kclient, {num_libs} libcephfs"
 )
@@ -442,16 +436,16 @@ def is_pair(value):
 
 
 def check_perf_stats(stats):
-    """Raise FSTopException unless an 'fs perf stats' answer has the structure this tool
+    """Raise ToolError unless an 'fs perf stats' answer has the structure this tool
     reads. Only structure: some clients send odd values (see calc_rates)."""
 
     def bad(what):
-        return FSTopException(f"incompatible 'fs perf stats' output: {what}")
+        return ToolError(f"incompatible 'fs perf stats' output: {what}")
 
     if not isinstance(stats, dict):
         raise bad("not a JSON object")
-    if stats.get("version") != FS_TOP_SUPPORTED_VER:
-        raise bad(f"version {stats.get('version')!r}, expected {FS_TOP_SUPPORTED_VER}")
+    if stats.get("version") != MGR_STATS_VERSION:
+        raise bad(f"version {stats.get('version')!r}, expected {MGR_STATS_VERSION}")
     for key, typ in (
         (GLOBAL_COUNTERS_KEY, list),
         (GLOBAL_METRICS_KEY, dict),
@@ -476,11 +470,11 @@ def check_perf_stats(stats):
 
 
 def check_session_ls(sessions):
-    """Raise FSTopException unless an MDS 'session ls' answer has the structure
+    """Raise ToolError unless an MDS 'session ls' answer has the structure
     fetch_mds_client_metadata() and client_meta_from_session() read."""
 
     def bad(what):
-        return FSTopException(f"incompatible MDS 'session ls' output: {what}")
+        return ToolError(f"incompatible MDS 'session ls' output: {what}")
 
     if not isinstance(sessions, list):
         raise bad("not a JSON array")
@@ -615,7 +609,7 @@ def mount_point_host_addr(client_meta):
     return "{}@{}/{}".format(*(client_meta[k] for k in keys))
 
 
-class FSTop:
+class App:
     def __init__(self, args):
         self.rados = None
         self.stdscr = None  # curses instance
@@ -672,14 +666,14 @@ class FSTop:
             self.rados = r_rados
         except rados.Error as e:
             if e.errno == errno.ENOENT:
-                raise FSTopException(f"cluster {self.cluster_name} does not exist")
+                raise ToolError(f"cluster {self.cluster_name} does not exist")
             else:
-                raise FSTopException(f"error connecting to cluster: {e}")
+                raise ToolError(f"error connecting to cluster: {e}")
         try:
             self.cephfs = cephfs.LibCephFS(rados_inst=self.rados)
             self.cephfs.init()
         except cephfs.Error as e:
-            raise FSTopException(f"error initializing libcephfs: {e}")
+            raise ToolError(f"error initializing libcephfs: {e}")
         self.verify_perf_stats_support()
         self.check_compatibility()
         self.mgr_stats_period = self.read_mgr_stats_period()
@@ -717,17 +711,17 @@ class FSTop:
         try:
             ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b"")
         except rados.Error as e:
-            raise FSTopException(f"error checking 'stats' module: {e}")
+            raise ToolError(f"error checking 'stats' module: {e}")
         if ret != 0:
-            raise FSTopException(f"error checking 'stats' module: {out}")
+            raise ToolError(f"error checking 'stats' module: {out}")
         if "stats" not in json.loads(buf.decode("utf-8"))["enabled_modules"]:
-            raise FSTopException(
+            raise ToolError(
                 "'stats' module not enabled. Use 'ceph mgr module "
                 "enable stats' to enable"
             )
 
     def check_compatibility(self):
-        """Raise FSTopException unless mgr/stats and MDS answers have the structure this
+        """Raise ToolError unless mgr/stats and MDS answers have the structure this
         tool reads. 'session ls' is checked only if every MDS answers in MDS_CHECK_WAIT
         seconds: MDS commands have no timeout, and a slow MDS is not an incompatible one."""
         check_perf_stats(self.perf_stats_query())
@@ -758,9 +752,9 @@ class FSTop:
         try:
             ret, buf, out = self.rados.mgr_command(json.dumps(mgr_cmd), b"")
         except rados.Error as e:
-            raise FSTopException(f"error in 'perf stats' query: {e}")
+            raise ToolError(f"error in 'perf stats' query: {e}")
         if ret != 0:
-            raise FSTopException(f"error in 'perf stats' query: {out}")
+            raise ToolError(f"error in 'perf stats' query: {out}")
         return json.loads(buf.decode("utf-8"))
 
     def add_mds_client_metadata(self, stats_json):
@@ -815,7 +809,7 @@ class FSTop:
 
     def fetch_mds_sessions(self):
         """Return ([the 'session ls' answer of each active MDS], error message or None).
-        Raise FSTopException if this user may not run it."""
+        Raise ToolError if this user may not run it."""
         mon_cmd = {"prefix": "fs dump", "format": "json"}
         ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b"")
         if ret != 0:
@@ -831,7 +825,7 @@ class FSTop:
         for gid in gids:
             ret, buf, out = self.cephfs.mds_command(str(gid), cmd, "")
             if ret == -errno.EACCES:
-                raise FSTopException(
+                raise ToolError(
                     f"'session ls' denied for client.{self.client_name}: "
                     "it needs mds 'allow *' (use --id admin)"
                 )
@@ -945,12 +939,12 @@ class FSTop:
         for item in MAIN_WINDOW_TOP_LINE_ITEMS_START:
             coord = x_coord_map[item]
             hlen = coord[1] - len(ITEMS_PAD)
-            if item == FS_TOP_MAIN_WINDOW_COL_CLIENT_ID:
+            if item == COL_CLIENT_ID:
                 self.mainw.addnstr(
                     y_coord, coord[0], wrap(client_id.split(".")[1], hlen), hlen
                 )
-            elif item == FS_TOP_MAIN_WINDOW_COL_MNT_ROOT:
-                if FSTop.has_metric(client_meta, CLIENT_METADATA_MOUNT_ROOT_KEY):
+            elif item == COL_MOUNT_ROOT:
+                if App.has_metric(client_meta, CLIENT_METADATA_MOUNT_ROOT_KEY):
                     self.mainw.addnstr(
                         y_coord,
                         coord[0],
@@ -967,7 +961,7 @@ class FSTop:
         # the only MAIN_WINDOW_TOP_LINE_ITEMS_END column; last because it is long
         self.mainw.addstr(
             y_coord,
-            x_coord_map[FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR][0],
+            x_coord_map[COL_MOUNT_POINT_HOST_ADDR][0],
             mount_point_host_addr(client_meta),
         )
 
@@ -1007,7 +1001,7 @@ class FSTop:
                     self.col_width.get(col, 0), len(cell_text(value))
                 )
         title, x_coord_map = self.top_line_and_coord(self.col_width)
-        mount_x = x_coord_map[FS_TOP_MAIN_WINDOW_COL_MNTPT_HOST_ADDR][0]
+        mount_x = x_coord_map[COL_MOUNT_POINT_HOST_ADDR][0]
         longest = max(
             (len(mount_point_host_addr(client_metadata[c])) for c in clients), default=0
         )
@@ -1021,22 +1015,24 @@ class FSTop:
         self.table_size = (len(clients), max([len(title)] + row_ends))
 
     def show_table(self, key):
-        """Show from row 3 down the part of the table pads that the scroll offsets, moved by
+        """Show below the header the part of the table pads that the scroll offsets, moved by
         key, select. The heading scrolls only sideways, with the rows."""
         rows, width = self.table_size
-        view_rows, view_cols = self.height - 4, self.width - 1
+        view_rows, view_cols = self.height - HEADER_LINES - 1, self.width - 1
         drow, dcol = scroll_steps(key, view_rows)
         # clamped on every draw, as clients come and go and the terminal resizes
         self.voff = scroll(self.voff, drow, rows, view_rows)
         self.hoff = scroll(self.hoff, dcol, width, view_cols)
-        self.topl.noutrefresh(0, self.hoff, 3, 0, 3, view_cols - 1)
+        self.topl.noutrefresh(
+            0, self.hoff, HEADER_LINES, 0, HEADER_LINES, view_cols - 1
+        )
         self.mainw.noutrefresh(
-            self.voff, self.hoff, 4, 0, self.height - 1, view_cols - 1
+            self.voff, self.hoff, HEADER_LINES + 1, 0, self.height - 1, view_cols - 1
         )
 
     def refresh_header(self, stats_json):
         hlen = self.width - 2
-        if stats_json["version"] != FS_TOP_SUPPORTED_VER:
+        if stats_json["version"] != MGR_STATS_VERSION:
             self.header.addnstr(0, 0, "perf stats version mismatch!", hlen)
             return False
         client_metadata = stats_json[CLIENT_METADATA_KEY]
@@ -1057,15 +1053,7 @@ class FSTop:
             ]
         )
         num_libs = num_clients - (num_mounts + num_kclients)
-        now = datetime.now().ctime()
-        self.header.addnstr(
-            0,
-            0,
-            FS_TOP_VERSION_HEADER_FMT.format(prog_name=FS_TOP_PROG_STR, now=now),
-            hlen,
-            curses.A_STANDOUT | curses.A_BOLD,
-        )
-        clients_line = FS_TOP_CLIENT_HEADER_FMT.format(
+        clients_line = CLIENT_HEADER_FMT.format(
             num_clients=num_clients,
             num_mounts=num_mounts,
             num_kclients=num_kclients,
@@ -1073,9 +1061,9 @@ class FSTop:
         )
         if self.mds_meta_error:
             clients_line += f" - {self.mds_meta_error}"
-        self.header.addnstr(1, 0, clients_line, hlen)
+        self.header.addnstr(0, 0, clients_line, hlen)
         self.header.addnstr(
-            2,
+            1,
             0,
             f"Sort - {sort_column_name(self.sort_column)} | s - sort menu | q - quit",
             hlen,
@@ -1197,13 +1185,13 @@ class FSTop:
         # getch() refreshes stdscr first: done now, that cannot paint over the windows below
         self.stdscr.noutrefresh()
         self.table_size = None
-        if self.height <= 2 or self.width <= 2:
+        if self.height < HEADER_LINES or self.width <= 2:
             return
         try:
-            self.header = curses.newwin(3, self.width - 1, 0, 0)
+            self.header = curses.newwin(HEADER_LINES, self.width - 1, 0, 0)
             header_ok = self.refresh_header(stats_json)
             self.header.noutrefresh()
-            if header_ok and self.height >= 5:
+            if header_ok and self.height >= HEADER_LINES + 2:
                 self.build_table(stats_json, rates)
         except curses.error:
             # e.g. the terminal shrank while drawing; the next draw retries
@@ -1218,7 +1206,7 @@ class FSTop:
             if fresh:
                 stats_json = self.perf_stats_query()
                 rates = {}
-                if stats_json["version"] == FS_TOP_SUPPORTED_VER:
+                if stats_json["version"] == MGR_STATS_VERSION:
                     self.add_mds_client_metadata(stats_json)
                     rates = self.update_rates(stats_json)
                 # timed from the end of the query, so a slow mgr is not queried back to back
@@ -1281,16 +1269,16 @@ if __name__ == "__main__":
     # 1 s default makes Esc feel dead. Set before initscr; ESCDELAY in the env wins.
     os.environ.setdefault("ESCDELAY", "100")
     err = False
-    ft = FSTop(args)
+    app = App(args)
     try:
-        ft.init()
-        curses.wrapper(ft.setup_curses)
-    except FSTopException as fst:
+        app.init()
+        curses.wrapper(app.setup_curses)
+    except ToolError as e:
         err = True
-        sys.stderr.write(f"{fst.get_error_msg()}\n")
+        sys.stderr.write(f"{e}\n")
     except Exception as e:  # noqa: BLE001 - report anything else and exit non-zero
         err = True
         sys.stderr.write(f"exception: {e}\n")
     finally:
-        ft.fini()
+        app.fini()
     sys.exit(0 if not err else -1)

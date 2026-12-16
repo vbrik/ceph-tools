@@ -187,7 +187,7 @@ class CalcRatesTest(unittest.TestCase):
 
 class UpdateRatesTest(unittest.TestCase):
     def setUp(self):
-        self.top = ct.FSTop(
+        self.app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
         )
 
@@ -199,7 +199,7 @@ class UpdateRatesTest(unittest.TestCase):
             ct.GLOBAL_METRICS_KEY: {"client.1": m},
         }
         with mock.patch.object(ct.time, "monotonic", return_value=at):
-            return self.top.update_rates(stats)["client.1"]
+            return self.app.update_rates(stats)["client.1"]
 
     def speeds(self, at, write_bytes):
         return self.rates(at, write_bytes)["WRITE_IO_SPEED"]
@@ -235,19 +235,19 @@ class UpdateRatesTest(unittest.TestCase):
         self.assertEqual(self.speeds(73, 51 * MB), 0.0)
 
     def test_divides_by_mgr_stats_period(self):
-        self.top.mgr_stats_period = 2
+        self.app.mgr_stats_period = 2
         self.speeds(0, 0)
         self.assertEqual(self.speeds(1, 10 * MB), 5.0)
 
 
 class ReadMgrStatsPeriodTest(unittest.TestCase):
     def period(self, **mon_command):
-        top = ct.FSTop(
+        app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
         )
-        top.rados = mock.Mock()
-        top.rados.mon_command.configure_mock(**mon_command)
-        return top.read_mgr_stats_period()
+        app.rados = mock.Mock()
+        app.rados.mon_command.configure_mock(**mon_command)
+        return app.read_mgr_stats_period()
 
     def test_reads_config(self):
         self.assertEqual(self.period(return_value=(0, b"2\n", "")), 2)
@@ -328,7 +328,7 @@ class MouseKeyTest(unittest.TestCase):
 
 class RunDisplayTest(unittest.TestCase):
     def test_keys_redraw_the_last_sample_and_queries_keep_their_interval(self):
-        top = ct.FSTop(
+        app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
         )
         now = [1000.0]
@@ -344,26 +344,26 @@ class RunDisplayTest(unittest.TestCase):
 
         def getch():
             if not events:
-                top.exit_ev.set()
+                app.exit_ev.set()
                 return -1
             key, waited = events.pop(0)
             now[0] += waited
             return key
 
-        top.stdscr = mock.Mock()
-        top.stdscr.getch.side_effect = getch
-        stats = {"version": ct.FS_TOP_SUPPORTED_VER}
+        app.stdscr = mock.Mock()
+        app.stdscr.getch.side_effect = getch
+        stats = {"version": ct.MGR_STATS_VERSION}
         with (
             mock.patch.object(ct.time, "monotonic", lambda: now[0]),
-            mock.patch.object(top, "perf_stats_query", return_value=stats) as query,
-            mock.patch.object(top, "add_mds_client_metadata"),
-            mock.patch.object(top, "update_rates", return_value={}) as update_rates,
-            mock.patch.object(top, "draw") as draw,
+            mock.patch.object(app, "perf_stats_query", return_value=stats) as query,
+            mock.patch.object(app, "add_mds_client_metadata"),
+            mock.patch.object(app, "update_rates", return_value={}) as update_rates,
+            mock.patch.object(app, "draw") as draw,
             mock.patch.object(
                 c, "getmouse", return_value=(0, 1, 2, 0, ct.BUTTON5_PRESSED)
             ),
         ):
-            top.run_display()
+            app.run_display()
         self.assertEqual(query.call_count, 2)
         self.assertEqual(update_rates.call_count, 2)
         self.assertEqual(
@@ -376,23 +376,23 @@ class RunDisplayTest(unittest.TestCase):
         )
         # getch waits only until the next query is due
         self.assertEqual(
-            [call.args[0] for call in top.stdscr.timeout.call_args_list],
+            [call.args[0] for call in app.stdscr.timeout.call_args_list],
             [10000, 9000, 7000, 6000, 10000, 9000],
         )
 
 
 class DrawTest(unittest.TestCase):
     def draw(self, key, fresh):
-        top = ct.FSTop(
+        app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
         )
-        top.table_size = (10, 10)
+        app.table_size = (10, 10)
         with (
-            mock.patch.object(top, "draw_screen") as screen,
-            mock.patch.object(top, "show_table") as show,
+            mock.patch.object(app, "draw_screen") as screen,
+            mock.patch.object(app, "show_table") as show,
             mock.patch.object(ct.curses, "doupdate"),
         ):
-            top.draw({}, {}, key, fresh)
+            app.draw({}, {}, key, fresh)
         show.assert_called_once_with(key)
         return screen.called
 
@@ -403,97 +403,113 @@ class DrawTest(unittest.TestCase):
         self.assertTrue(self.draw(ct.curses.KEY_DOWN, fresh=True))
 
 
+class RefreshHeaderTest(unittest.TestCase):
+    def test_header_fills_its_lines_starting_with_client_counts(self):
+        app = ct.App(
+            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
+        )
+        app.width, app.header = 80, mock.MagicMock()
+        stats = {
+            "version": ct.MGR_STATS_VERSION,
+            ct.CLIENT_METADATA_KEY: {"client.1": {"kernel_version": "4.19"}},
+        }
+        self.assertTrue(app.refresh_header(stats))
+        lines = [c.args[:3] for c in app.header.addnstr.call_args_list]
+        self.assertEqual([y for y, _, _ in lines], list(range(ct.HEADER_LINES)))
+        self.assertTrue(lines[0][2].startswith("Client(s): 1 - 0 FUSE, 1 kclient"))
+
+
 class SortMenuKeysTest(unittest.TestCase):
     def setUp(self):
-        self.top = ct.FSTop(
+        self.app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
         )
 
     def press(self, *keys):
         for key in keys:
-            self.top.handle_sort_key(key)
+            self.app.handle_sort_key(key)
 
     def test_defaults_to_cap_hit(self):
-        self.assertEqual(self.top.sort_column, "CAP_HIT")
-        self.assertIsNone(self.top.sort_row)
+        self.assertEqual(self.app.sort_column, "CAP_HIT")
+        self.assertIsNone(self.app.sort_row)
 
     def test_only_s_opens_the_menu_at_the_current_column(self):
         c = ct.curses
         self.press(c.KEY_DOWN, ord("q"), c.KEY_ENTER, -1)
-        self.assertIsNone(self.top.sort_row)
-        self.top.sort_column = "WRITE_IO_SPEED"
+        self.assertIsNone(self.app.sort_row)
+        self.app.sort_column = "WRITE_IO_SPEED"
         self.press(ord("s"))
-        self.assertEqual(ct.SORT_MENU[self.top.sort_row][0], "WRITE_IO_SPEED")
+        self.assertEqual(ct.SORT_MENU[self.app.sort_row][0], "WRITE_IO_SPEED")
 
     def test_enter_sorts_by_the_selected_column_and_scrolls_to_the_top(self):
-        self.top.voff = 40
+        self.app.voff = 40
         self.press(ord("s"), ct.curses.KEY_DOWN, ct.curses.KEY_DOWN, ord("\n"))
-        self.assertEqual(self.top.sort_column, "OPENED_FILES")
-        self.assertIsNone(self.top.sort_row)
-        self.assertEqual(self.top.voff, 0)
+        self.assertEqual(self.app.sort_column, "OPENED_FILES")
+        self.assertIsNone(self.app.sort_row)
+        self.assertEqual(self.app.voff, 0)
 
     def test_q_and_esc_close_without_changing_the_sort(self):
         for key in ct.QUIT_KEYS:
-            self.top.voff = 40
+            self.app.voff = 40
             self.press(ord("s"), ct.curses.KEY_DOWN, key)
-            self.assertEqual(self.top.sort_column, "CAP_HIT")
-            self.assertIsNone(self.top.sort_row)
-            self.assertEqual(self.top.voff, 40)
+            self.assertEqual(self.app.sort_column, "CAP_HIT")
+            self.assertIsNone(self.app.sort_row)
+            self.assertEqual(self.app.voff, 40)
 
     def test_selection_stays_in_the_menu(self):
         c = ct.curses
         self.press(ord("s"), c.KEY_UP)
-        self.assertEqual(self.top.sort_row, 0)
+        self.assertEqual(self.app.sort_row, 0)
         self.press(c.KEY_NPAGE, ct.WHEEL_DOWN)
-        self.assertEqual(self.top.sort_row, len(ct.SORT_MENU) - 1)
+        self.assertEqual(self.app.sort_row, len(ct.SORT_MENU) - 1)
 
     def test_default_entry_sorts_by_cap_hit(self):
-        self.top.sort_column = "OPENED_FILES"
+        self.app.sort_column = "OPENED_FILES"
         self.press(ord("s"), ct.curses.KEY_NPAGE, ct.curses.KEY_ENTER)
-        self.assertEqual(self.top.sort_column, "CAP_HIT")
+        self.assertEqual(self.app.sort_column, "CAP_HIT")
 
     def run_keys(self, *keys):
         """Run run_display() on keys; return how many keys were left unread."""
         keys = list(keys)
-        top = self.top
-        top.stdscr = mock.Mock()
-        top.stdscr.getch.side_effect = lambda: (
-            keys.pop(0) if keys else top.exit_ev.set()
+        app = self.app
+        app.stdscr = mock.Mock()
+        app.stdscr.getch.side_effect = lambda: (
+            keys.pop(0) if keys else app.exit_ev.set()
         )
-        stats = {"version": ct.FS_TOP_SUPPORTED_VER}
+        stats = {"version": ct.MGR_STATS_VERSION}
         with (
-            mock.patch.object(top, "perf_stats_query", return_value=stats),
-            mock.patch.object(top, "add_mds_client_metadata"),
-            mock.patch.object(top, "update_rates", return_value={}),
-            mock.patch.object(top, "draw"),
+            mock.patch.object(app, "perf_stats_query", return_value=stats),
+            mock.patch.object(app, "add_mds_client_metadata"),
+            mock.patch.object(app, "update_rates", return_value={}),
+            mock.patch.object(app, "draw"),
         ):
-            top.run_display()
+            app.run_display()
         return len(keys)
 
     def test_quit_keys_quit_from_the_table_but_close_the_menu_first(self):
         for key in ct.QUIT_KEYS:
             self.assertEqual(self.run_keys(key, ord("s")), 1)
             self.assertEqual(self.run_keys(ord("s"), key, key, ord("s")), 1)
-            self.assertIsNone(self.top.sort_row)
+            self.assertIsNone(self.app.sort_row)
 
     def test_run_display_feeds_keys_to_the_menu_and_draws_it(self):
         keys = [ord("s"), ct.curses.KEY_DOWN]
-        top = self.top
-        top.stdscr = mock.Mock()
-        top.stdscr.getch.side_effect = lambda: (
-            keys.pop(0) if keys else top.exit_ev.set()
+        app = self.app
+        app.stdscr = mock.Mock()
+        app.stdscr.getch.side_effect = lambda: (
+            keys.pop(0) if keys else app.exit_ev.set()
         )
-        stats = {"version": ct.FS_TOP_SUPPORTED_VER}
+        stats = {"version": ct.MGR_STATS_VERSION}
         with (
-            mock.patch.object(top, "perf_stats_query", return_value=stats),
-            mock.patch.object(top, "add_mds_client_metadata"),
-            mock.patch.object(top, "update_rates", return_value={}),
-            mock.patch.object(top, "draw_sort_menu") as menu,
-            mock.patch.object(top, "draw_screen") as screen,
+            mock.patch.object(app, "perf_stats_query", return_value=stats),
+            mock.patch.object(app, "add_mds_client_metadata"),
+            mock.patch.object(app, "update_rates", return_value={}),
+            mock.patch.object(app, "draw_sort_menu") as menu,
+            mock.patch.object(app, "draw_screen") as screen,
             mock.patch.object(ct.curses, "doupdate"),
         ):
-            top.run_display()
-        self.assertEqual(top.sort_row, 1)
+            app.run_display()
+        self.assertEqual(app.sort_row, 1)
         # the table before 's'; the menu, not the table, after it
         self.assertEqual(screen.call_count, 1)
         self.assertEqual(menu.call_count, 2)
@@ -504,10 +520,10 @@ class ClientValuesTest(unittest.TestCase):
         self.meta = {"valid_metrics": ALL_METRICS}
 
     def test_columns_are_the_shown_metric_columns(self):
-        top = ct.FSTop(
+        app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
         )
-        _, x_coord_map = top.top_line_and_coord()
+        _, x_coord_map = app.top_line_and_coord()
         text_columns = (
             ct.MAIN_WINDOW_TOP_LINE_ITEMS_START + ct.MAIN_WINDOW_TOP_LINE_ITEMS_END
         )
@@ -610,7 +626,7 @@ class ClientValuesTest(unittest.TestCase):
 
 class RefreshClientsTest(unittest.TestCase):
     def test_rows_follow_the_sort_column(self):
-        top = ct.FSTop(
+        app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
         )
         clients = {
@@ -625,26 +641,26 @@ class RefreshClientsTest(unittest.TestCase):
         r = {
             c: idle_rates(CAP_HIT=hits) for c, hits in zip(clients, (10.0, 90.0, 50.0))
         }
-        _, x_coord_map = top.top_line_and_coord()
-        x_client_id = x_coord_map[ct.FS_TOP_MAIN_WINDOW_COL_CLIENT_ID][0]
+        _, x_coord_map = app.top_line_and_coord()
+        x_client_id = x_coord_map[ct.COL_CLIENT_ID][0]
         for column, order in (
             ("CAP_HIT", ["2", "3", "1"]),
             ("OPENED_FILES", ["1", "3", "2"]),
         ):
             with self.subTest(column=column):
-                top.sort_column = column
-                top.mainw = mock.Mock()
-                top.mainw.getyx.return_value = (0, 0)
-                top.refresh_clients(x_coord_map, stats, r)
+                app.sort_column = column
+                app.mainw = mock.Mock()
+                app.mainw.getyx.return_value = (0, 0)
+                app.refresh_clients(x_coord_map, stats, r)
                 drawn = {
                     call.args[0]: call.args[2]
-                    for call in top.mainw.addnstr.call_args_list
+                    for call in app.mainw.addnstr.call_args_list
                     if call.args[1] == x_client_id
                 }
                 self.assertEqual([drawn[y] for y in range(3)], order)
 
     def test_idle_draws_a_dash_and_unreported_na(self):
-        top = ct.FSTop(
+        app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
         )
         meta = {"valid_metrics": [m for m in ALL_METRICS if m != "dentry_lease"]}
@@ -653,12 +669,12 @@ class RefreshClientsTest(unittest.TestCase):
             "global_metrics": {"client.1": metrics()},
             "client_metadata": {"client.1": meta},
         }
-        _, x_coord_map = top.top_line_and_coord()
-        top.mainw = mock.Mock()
-        top.mainw.getyx.return_value = (0, 0)
-        top.refresh_clients(x_coord_map, stats, {"client.1": idle_rates()})
+        _, x_coord_map = app.top_line_and_coord()
+        app.mainw = mock.Mock()
+        app.mainw.getyx.return_value = (0, 0)
+        app.refresh_clients(x_coord_map, stats, {"client.1": idle_rates()})
         drawn = {
-            call.args[1]: call.args[2] for call in top.mainw.addnstr.call_args_list
+            call.args[1]: call.args[2] for call in app.mainw.addnstr.call_args_list
         }
         self.assertEqual(drawn[x_coord_map["CAP_HIT"][0]], "-")
         self.assertEqual(drawn[x_coord_map["DENTRY_LEASE"][0]], "N/A")
@@ -746,7 +762,7 @@ class ClientMetaFromSessionTest(unittest.TestCase):
 
 class AddMdsClientMetadataTest(unittest.TestCase):
     def setUp(self):
-        self.top = ct.FSTop(
+        self.app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
         )
         self.now = 1000.0
@@ -774,8 +790,8 @@ class AddMdsClientMetadataTest(unittest.TestCase):
             None,
         )
         stats = self.stats("client.1")
-        with mock.patch.object(self.top, "fetch_mds_client_metadata", self.fetch):
-            self.top.add_mds_client_metadata(stats)
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
+            self.app.add_mds_client_metadata(stats)
         self.assertEqual(
             stats["client_metadata"]["client.1"],
             {"IP": "v1:1.2.3.4", "hostname": "h1", "valid_metrics": ["cap_hit"]},
@@ -784,43 +800,43 @@ class AddMdsClientMetadataTest(unittest.TestCase):
     def test_creates_entry_mgr_has_not_reported_yet(self):
         self.result = ({"client.1": {"hostname": "h1"}}, None)
         stats = self.stats("client.1", "client.2", metadata={})
-        with mock.patch.object(self.top, "fetch_mds_client_metadata", self.fetch):
-            self.top.add_mds_client_metadata(stats)
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
+            self.app.add_mds_client_metadata(stats)
         self.assertEqual(
             stats["client_metadata"], {"client.1": {"hostname": "h1"}, "client.2": {}}
         )
 
     def test_known_clients_do_not_refetch(self):
-        with mock.patch.object(self.top, "fetch_mds_client_metadata", self.fetch):
-            self.top.add_mds_client_metadata(self.stats("client.1"))
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
+            self.app.add_mds_client_metadata(self.stats("client.1"))
             self.now += 3600
-            self.top.add_mds_client_metadata(self.stats("client.1"))
+            self.app.add_mds_client_metadata(self.stats("client.1"))
         self.assertEqual(self.fetches, 1)
 
     def test_new_client_refetches_after_interval_only(self):
-        with mock.patch.object(self.top, "fetch_mds_client_metadata", self.fetch):
-            self.top.add_mds_client_metadata(self.stats("client.1"))
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
+            self.app.add_mds_client_metadata(self.stats("client.1"))
             self.now += ct.MDS_META_FETCH_INTERVAL - 1
-            self.top.add_mds_client_metadata(self.stats("client.1", "client.2"))
+            self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
             self.assertEqual(self.fetches, 1)
             self.now += 1
-            self.top.add_mds_client_metadata(self.stats("client.1", "client.2"))
+            self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
         self.assertEqual(self.fetches, 2)
 
     def test_failed_fetch_is_shown_and_retried_after_interval(self):
         self.result = ({}, "MDS session ls failed (gid 7: busy)")
-        with mock.patch.object(self.top, "fetch_mds_client_metadata", self.fetch):
-            self.top.add_mds_client_metadata(self.stats("client.1"))
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
+            self.app.add_mds_client_metadata(self.stats("client.1"))
             self.assertEqual(
-                self.top.mds_meta_error, "MDS session ls failed (gid 7: busy)"
+                self.app.mds_meta_error, "MDS session ls failed (gid 7: busy)"
             )
-            self.top.add_mds_client_metadata(self.stats("client.1"))
+            self.app.add_mds_client_metadata(self.stats("client.1"))
             self.assertEqual(self.fetches, 1)
             self.result = ({}, None)
             self.now += ct.MDS_META_FETCH_INTERVAL
-            self.top.add_mds_client_metadata(self.stats("client.1"))
+            self.app.add_mds_client_metadata(self.stats("client.1"))
         self.assertEqual(self.fetches, 2)
-        self.assertIsNone(self.top.mds_meta_error)
+        self.assertIsNone(self.app.mds_meta_error)
 
     def test_slow_fetch_does_not_block_and_lands_later(self):
         release = threading.Event()
@@ -830,35 +846,35 @@ class AddMdsClientMetadataTest(unittest.TestCase):
             return {"client.1": {"hostname": "h1"}}, None
 
         with (
-            mock.patch.object(self.top, "fetch_mds_client_metadata", slow_fetch),
+            mock.patch.object(self.app, "fetch_mds_client_metadata", slow_fetch),
             mock.patch.object(ct, "MDS_META_FETCH_WAIT", 0.01),
         ):
             stats = self.stats("client.1")
-            self.top.add_mds_client_metadata(stats)
+            self.app.add_mds_client_metadata(stats)
             self.assertNotIn("hostname", stats["client_metadata"]["client.1"])
-            self.assertIn("no answer", self.top.mds_meta_error)
+            self.assertIn("no answer", self.app.mds_meta_error)
             release.set()
-            self.top.mds_meta_fetch[0].result(timeout=5)
+            self.app.mds_meta_fetch[0].result(timeout=5)
             stats = self.stats("client.1")
-            self.top.add_mds_client_metadata(stats)
+            self.app.add_mds_client_metadata(stats)
         self.assertEqual(stats["client_metadata"]["client.1"]["hostname"], "h1")
-        self.assertIsNone(self.top.mds_meta_error)
+        self.assertIsNone(self.app.mds_meta_error)
 
     def test_permission_error_propagates(self):
         def denied():
-            raise ct.FSTopException("denied")
+            raise ct.ToolError("denied")
 
         with (
-            mock.patch.object(self.top, "fetch_mds_client_metadata", denied),
-            self.assertRaises(ct.FSTopException),
+            mock.patch.object(self.app, "fetch_mds_client_metadata", denied),
+            self.assertRaises(ct.ToolError),
         ):
-            self.top.add_mds_client_metadata(self.stats("client.1"))
+            self.app.add_mds_client_metadata(self.stats("client.1"))
 
 
 class FetchMdsClientMetadataTest(unittest.TestCase):
     def setUp(self):
-        self.top = ct.FSTop(
-            argparse.Namespace(id="fstop", cluster="ceph", conffile=None, delay=1)
+        self.app = ct.App(
+            argparse.Namespace(id="watcher", cluster="ceph", conffile=None, delay=1)
         )
         fs_dump = {
             "filesystems": [
@@ -873,32 +889,32 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
                 }
             ]
         }
-        self.top.rados = mock.Mock()
-        self.top.rados.mon_command.return_value = (
+        self.app.rados = mock.Mock()
+        self.app.rados.mon_command.return_value = (
             0,
             ct.json.dumps(fs_dump).encode(),
             "",
         )
-        self.top.cephfs = mock.Mock()
+        self.app.cephfs = mock.Mock()
 
     def test_merges_active_mdses_and_reports_failures(self):
         sessions = ct.json.dumps([{"id": 5, "client_metadata": session_meta("0x")}])
-        self.top.cephfs.mds_command.side_effect = [
+        self.app.cephfs.mds_command.side_effect = [
             (0, sessions.encode(), ""),
             (-2, b"", ""),
         ]
-        entries, error = self.top.fetch_mds_client_metadata()
+        entries, error = self.app.fetch_mds_client_metadata()
         self.assertEqual(list(entries), ["client.5"])
         self.assertEqual(entries["client.5"]["valid_metrics"], [])
         self.assertEqual(error, f"MDS session ls failed (gid 2: {os.strerror(2)})")
         self.assertEqual(
-            [c.args[0] for c in self.top.cephfs.mds_command.call_args_list], ["1", "2"]
+            [c.args[0] for c in self.app.cephfs.mds_command.call_args_list], ["1", "2"]
         )
 
     def test_denied_raises(self):
-        self.top.cephfs.mds_command.return_value = (-ct.errno.EACCES, b"", "")
-        with self.assertRaisesRegex(ct.FSTopException, "client.fstop"):
-            self.top.fetch_mds_client_metadata()
+        self.app.cephfs.mds_command.return_value = (-ct.errno.EACCES, b"", "")
+        with self.assertRaisesRegex(ct.ToolError, "client.watcher"):
+            self.app.fetch_mds_client_metadata()
 
 
 class CliTest(unittest.TestCase):
