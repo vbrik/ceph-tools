@@ -4,7 +4,8 @@
 # (LGPL-2.1 or LGPL-3). Changes: scroll the client table with the arrow keys,
 # PgUp/PgDn and Home/End, as v18 does, and with the mouse wheel (not upstream);
 # sort clients by a metric chosen from the 's' menu, as v18 does, but by
-# the current sample and with N/A last; redraw the last sample instead of
+# the current sample and with N/A last, the menu (scrolling) saying what each column is
+# and how it is computed; redraw the last sample instead of
 # querying the mgr on every key; wait between refreshes after a curses error;
 # compute IO speed per mgr/stats update (mgr_stats_period), for every client; show
 # chit, dlease, average IO sizes and latencies as of that update, not since the session
@@ -66,9 +67,9 @@ FS_TOP_SUPPORTED_VER = 1
 
 ITEMS_PAD_LEN = 1
 ITEMS_PAD = " " * ITEMS_PAD_LEN
-DEFAULT_REFRESH_INTERVAL = 1
+DEFAULT_REFRESH_INTERVAL = 10
 # min refresh interval allowed
-MIN_REFRESH_INTERVAL = 0.5
+MIN_REFRESH_INTERVAL = 1
 # seconds between mgr/stats updates if the mgr_stats_period config cannot be read
 DEFAULT_MGR_STATS_PERIOD = 5
 # min seconds between MDS 'session ls' fetches, so client churn or a failing MDS
@@ -113,20 +114,55 @@ MAIN_WINDOW_TOP_LINE_METRICS = OrderedDict([
 ])
 MGR_STATS_COUNTERS = list(MAIN_WINDOW_TOP_LINE_METRICS.keys())
 
-# the 's' menu: (client_values() column, label); clients sort descending by the column
-SORT_MENU = [("CAP_HIT", "chit= cap hit %"), ("DENTRY_LEASE", "dlease= dentry lease hit %"),
-             ("OPENED_FILES", "ofiles= open files"), ("PINNED_ICAPS", "caps= inodes with caps"),
-             ("OPENED_INODES", "oinodes= inodes with open files"),
-             ("TOTAL_INODES", "tinodes= inodes cached"),
-             ("READ_IO_SIZES", "rtio= read since mount"), ("READ_IO_AVG", "rsz= average read size"),
-             ("READ_IO_SPEED", "rsp= read throughput"), ("READ_IO_OPS", "rops= read ops/s"),
-             ("WRITE_IO_SIZES", "wtio= written since mount"),
-             ("WRITE_IO_AVG", "wsz= average write size"),
-             ("WRITE_IO_SPEED", "wsp= write throughput"), ("WRITE_IO_OPS", "wops= write ops/s"),
-             ("AVG_READ_LATENCY", "rlat= read latency"),
-             ("AVG_WRITE_LATENCY", "wlat= write latency"),
-             ("AVG_METADATA_LATENCY", "mlat= metadata latency"),
-             ("METADATA_OPS", "mops= metadata ops/s")]
+# kinds of SORT_MENU columns
+NOW, SINCE_MOUNT, LAST_UPDATE = 'now', 'since mount', 'last update'
+
+
+def _io_menu(rw, r):
+    """Return the SORT_MENU rows of reads or writes (rw 'read' or 'write', r 'r' or 'w')."""
+    sizes = f'{rw}_io_sizes'
+    pair = f'{sizes} = [ops, bytes]'
+    did = 'read' if rw == 'read' else 'written'
+    return [
+        (f'{rw.upper()}_IO_SIZES', f'{r}tio', SINCE_MOUNT, f'data {did} (MiB)',
+         f'{sizes}[1] / 2^20; {pair}'),
+        (f'{rw.upper()}_IO_AVG', f'{r}sz', LAST_UPDATE, f'average {rw} size (KiB)',
+         f'd({sizes}[1]) / d({sizes}[0]) / 1024; {pair}'),
+        (f'{rw.upper()}_IO_SPEED', f'{r}sp', LAST_UPDATE, f'{rw} throughput (MiB/s)',
+         f'd({sizes}[1]) / 2^20 / T; {pair}'),
+        (f'{rw.upper()}_IO_OPS', f'{r}ops', LAST_UPDATE, f'{rw}s per second',
+         f'd({sizes}[0]) / T; {pair}'),
+    ]
+
+
+def _latency_menu(op, m, what):
+    """Return the SORT_MENU row of the average latency of op ('read', 'write', 'metadata')."""
+    return (f'AVG_{op.upper()}_LATENCY', f'{m}lat', LAST_UPDATE, f'average {what} latency (ms)',
+            f'd({op}_latency) / d(stdev_{op}_latency[1]); {op}_latency = latency sum '
+            f'[sec, nsec], stdev_{op}_latency[1] = ops')
+
+
+# the 's' menu: (client_values() column, name, kind, description, how it is computed);
+# clients sort descending by the column. Formulas are ASCII: a C locale cannot draw more.
+SORT_MENU = [
+    ('CAP_HIT', 'chit', LAST_UPDATE, '% of cap checks answered by caps already held',
+     'd(cap_hit[0]) / (d(cap_hit[0]) + d(cap_hit[1])) * 100; cap_hit = [hits, misses]'),
+    ('DENTRY_LEASE', 'dlease', LAST_UPDATE, '% of dentry lookups answered by a valid lease',
+     'd(dentry_lease[0]) / (d(dentry_lease[0]) + d(dentry_lease[1])) * 100; '
+     'dentry_lease = [hits, misses]'),
+    ('OPENED_FILES', 'ofiles', NOW, 'open file handles', 'opened_files[0]'),
+    ('PINNED_ICAPS', 'caps', NOW, 'inodes the client holds caps on', 'pinned_icaps[0]'),
+    ('OPENED_INODES', 'oinodes', NOW, 'inodes with an open file', 'opened_inodes[0]'),
+    ('TOTAL_INODES', 'tinodes', NOW, "inodes in the client's cache",
+     'opened_inodes[1], sent as u64 but signed'),
+    *_io_menu('read', 'r'),
+    *_io_menu('write', 'w'),
+    _latency_menu('read', 'r', 'read'),
+    _latency_menu('write', 'w', 'write'),
+    _latency_menu('metadata', 'm', 'metadata (MDS request)'),
+    ('METADATA_OPS', 'mops', LAST_UPDATE, 'metadata (MDS) requests per second',
+     'd(stdev_metadata_latency[1]) / T; stdev_metadata_latency[1] = ops'),
+]
 DEFAULT_SORT_COLUMN = "CAP_HIT"
 
 FS_TOP_VERSION_HEADER_FMT = '{prog_name} - {now}'
@@ -308,7 +344,7 @@ def sort_clients(values_by_client, column):
 
 def sort_column_name(column):
     """Return the short name the 's' menu gives column, e.g. 'chit'."""
-    return next(label for col, label in SORT_MENU if col == column).split('=')[0]
+    return next(row[1] for row in SORT_MENU if row[0] == column)
 
 
 def client_meta_from_session(meta):
@@ -429,6 +465,7 @@ class FSTop:
         self.col_width = {}  # widest text seen per client_values() column, so columns never shrink
         self.sort_column = DEFAULT_SORT_COLUMN
         self.sort_row = None  # selected SORT_MENU row while the 's' menu is shown, else None
+        self.menu_off = 0  # first SORT_MENU row shown
 
     def refresh_window_size(self):
         self.height, self.width = self.stdscr.getmaxyx()
@@ -821,13 +858,27 @@ class FSTop:
         self.refresh_window_size()
 
     def draw_sort_menu(self, key):
-        """Draw the 's' menu, laid out as in v18, with the selected row reversed."""
+        """Draw the 's' menu: the columns, scrolled to keep the selected row (reversed) in
+        view, and how the selected one is computed."""
         self.blank_screen(key)
-        lines = [(1, 'Fields', curses.A_STANDOUT | curses.A_BOLD),
-                 (3, 'Up/Down to select, Enter to sort by it, "q" to go back', curses.A_DIM)]
-        lines += [(5 + i, label, curses.A_REVERSE if i == self.sort_row else curses.A_NORMAL)
-                  for i, (_, label) in enumerate(SORT_MENU)]
-        # shortcut: rows below a short terminal (< 27 lines) are cut off; scroll if that matters
+        period = f'{self.mgr_stats_period:g}'
+        view = max(1, self.height - 7)  # 4 lines above the list, 3 below
+        # move the list only as far as the selected row needs
+        self.menu_off = scroll(min(max(self.menu_off, self.sort_row - view + 1), self.sort_row),
+                               0, len(SORT_MENU), view)
+        shown = SORT_MENU[self.menu_off:self.menu_off + view]
+        lines = [(0, 'Sort clients by (highest first)', curses.A_STANDOUT | curses.A_BOLD),
+                 (1, 'Up/Down to select, Enter to sort by it, "q" to go back', curses.A_DIM),
+                 (2, f'{NOW}: current value | {SINCE_MOUNT}: total since the client mounted | '
+                     f'{LAST_UPDATE}: of the last mgr/stats update (every {period} s), "-" if '
+                     'nothing happened in it | N/A: the client does not report it', curses.A_DIM)]
+        lines += [(4 + i, f'{name:<8}{kind:<13}{desc}',
+                   curses.A_REVERSE if self.menu_off + i == self.sort_row else curses.A_NORMAL)
+                  for i, (_, name, kind, desc, _) in enumerate(shown)]
+        _, name, _, _, formula = SORT_MENU[self.sort_row]
+        lines += [(5 + len(shown), f'{name} = {formula}', curses.A_BOLD),
+                  (6 + len(shown), 'x[0], x[1]: the pair mgr/stats reports for counter x; '
+                   f'd(x): its change over the last update; T: {period} s', curses.A_DIM)]
         for y, text, attr in lines:
             try:
                 self.stdscr.addnstr(y, 0, text, self.width - 1, attr)
@@ -840,7 +891,7 @@ class FSTop:
         on Enter, sorting by the selected column, or on 'q'."""
         if self.sort_row is None:
             if key == ord('s'):
-                self.sort_row = [col for col, _ in SORT_MENU].index(self.sort_column)
+                self.sort_row = [row[0] for row in SORT_MENU].index(self.sort_column)
         elif key in (curses.KEY_ENTER, ord('\n'), ord('\r')):
             self.sort_column = SORT_MENU[self.sort_row][0]
             self.sort_row = None
@@ -904,10 +955,8 @@ if __name__ == '__main__':
         description='Ceph Filesystem top utility',
         epilog='Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; '
                'Home/End jump to its first/last column. Press s to choose the metric clients '
-               'are sorted by (highest first). Select text with Shift+drag. rtio and wtio are '
-               'totals since the client mounted; ofiles, caps, oinodes and tinodes are '
-               'current; every other column is of the last mgr/stats update, "-" meaning '
-               'nothing to compute it from (no lookups or ops) in that update.')
+               'are sorted by (highest first); that menu says what each column is and how it '
+               'is computed. Select text with Shift+drag.')
     parser.add_argument('--cluster', nargs='?', const='ceph', default='ceph',
                         help='Ceph cluster to connect (default: ceph)')
     parser.add_argument('--id', nargs='?', const='admin', default='admin',
