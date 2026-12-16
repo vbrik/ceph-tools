@@ -1,4 +1,4 @@
-"""Unit tests for cephfs-top-v17.2.5-fixed."""
+"""Unit tests for cephfs-hog-watch."""
 
 import argparse
 import importlib.machinery
@@ -11,9 +11,9 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCRIPT = os.path.join(REPO_ROOT, "cephfs", "cephfs-top-v17.2.5-fixed")
+SCRIPT = os.path.join(REPO_ROOT, "cephfs", "cephfs-hog-watch")
 
-_loader = importlib.machinery.SourceFileLoader("cephfs_top_v17_fixed", SCRIPT)
+_loader = importlib.machinery.SourceFileLoader("cephfs_hog_watch", SCRIPT)
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 ct = importlib.util.module_from_spec(_spec)
 _loader.exec_module(ct)

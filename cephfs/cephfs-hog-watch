@@ -1,27 +1,11 @@
 #!/usr/bin/python3
-#
-# Modified 2026-12-16 from src/tools/cephfs/top/cephfs-top in Ceph v17.2.5
-# (LGPL-2.1 or LGPL-3). Changes: scroll the client table with the arrow keys,
-# PgUp/PgDn and Home/End, as v18 does, and with the mouse wheel (not upstream);
-# sort clients by a metric chosen from the 's' menu, as v18 does, but by
-# the current sample and with N/A last, the menu (scrolling) saying what each column is
-# and how it is computed; redraw the last sample instead of
-# querying the mgr on every key; wait between refreshes after a curses error;
-# compute IO speed per mgr/stats update (mgr_stats_period), for every client; show
-# chit, dlease, average IO sizes and latencies as of that update, not since the session
-# started, and drop the latency stdevs (their counter wraps at 2^64); add read, write and
-# metadata ops/s and the client's inode cache size (not upstream); rename columns whose
-# upstream names mislead, and show sizes in MiB/KiB, which they are; read client
-# metadata from MDS 'session ls' in a background thread because mgr/stats fails
-# on metric feature_bits "0x"; default --id is admin; -d requires a value.
 """
-This is fixed and much improved version of `cephfs-top` shipped with Ceph v17.2.5.
-It is only meant to work with Ceph v17.2.5 clusters. It might work with older
-cluster versions. It will not work with later versions (metadata schema changed).
+Live per-client view of CephFS load, to find the clients hogging the cluster:
+read/write throughput and average IO sizes, read, write and metadata ops/s,
+latencies, inode cache size, and recent cap and dentry lease hit rates.
 
-For clusters newer than v17.2.5, try using `cephfs-top` that is shipped with the
-latest version of Ceph, rather than matching `cephfs-top` version to the version
-of Ceph you are running, so you get new features and bug fixes.
+Works only with Ceph v17.2.5 clusters; it might work with older ones. Later
+versions changed the metadata schema.
 """
 
 import argparse
@@ -60,7 +44,7 @@ class MetricType(Enum):
     METRIC_TYPE_STDEV = 4
 
 
-FS_TOP_PROG_STR = 'cephfs-top'
+FS_TOP_PROG_STR = 'cephfs-hog-watch'
 
 # version match b/w fstop and stats emitted by mgr/stats
 FS_TOP_SUPPORTED_VER = 1
@@ -1011,7 +995,7 @@ if __name__ == '__main__':
         return value
 
     parser = argparse.ArgumentParser(
-        description='Ceph Filesystem top utility',
+        description='Live per-client view of CephFS load, to find the clients hogging the cluster.',
         epilog='Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; '
                'Home/End jump to its first/last column. Press s to choose the metric clients '
                'are sorted by (highest first); that menu says what each column is and how it '
