@@ -432,12 +432,13 @@ class SortMenuKeysTest(unittest.TestCase):
         self.assertIsNone(self.top.sort_row)
         self.assertEqual(self.top.voff, 0)
 
-    def test_q_closes_without_changing_the_sort(self):
-        self.top.voff = 40
-        self.press(ord("s"), ct.curses.KEY_DOWN, ord("q"))
-        self.assertEqual(self.top.sort_column, "CAP_HIT")
-        self.assertIsNone(self.top.sort_row)
-        self.assertEqual(self.top.voff, 40)
+    def test_q_and_esc_close_without_changing_the_sort(self):
+        for key in ct.QUIT_KEYS:
+            self.top.voff = 40
+            self.press(ord("s"), ct.curses.KEY_DOWN, key)
+            self.assertEqual(self.top.sort_column, "CAP_HIT")
+            self.assertIsNone(self.top.sort_row)
+            self.assertEqual(self.top.voff, 40)
 
     def test_selection_stays_in_the_menu(self):
         c = ct.curses
@@ -450,6 +451,30 @@ class SortMenuKeysTest(unittest.TestCase):
         self.top.sort_column = "OPENED_FILES"
         self.press(ord("s"), ct.curses.KEY_NPAGE, ct.curses.KEY_ENTER)
         self.assertEqual(self.top.sort_column, "CAP_HIT")
+
+    def run_keys(self, *keys):
+        """Run run_display() on keys; return how many keys were left unread."""
+        keys = list(keys)
+        top = self.top
+        top.stdscr = mock.Mock()
+        top.stdscr.getch.side_effect = lambda: (
+            keys.pop(0) if keys else top.exit_ev.set()
+        )
+        stats = {"version": ct.FS_TOP_SUPPORTED_VER}
+        with (
+            mock.patch.object(top, "perf_stats_query", return_value=stats),
+            mock.patch.object(top, "add_mds_client_metadata"),
+            mock.patch.object(top, "update_rates", return_value={}),
+            mock.patch.object(top, "draw"),
+        ):
+            top.run_display()
+        return len(keys)
+
+    def test_quit_keys_quit_from_the_table_but_close_the_menu_first(self):
+        for key in ct.QUIT_KEYS:
+            self.assertEqual(self.run_keys(key, ord("s")), 1)
+            self.assertEqual(self.run_keys(ord("s"), key, key, ord("s")), 1)
+            self.assertIsNone(self.top.sort_row)
 
     def test_run_display_feeds_keys_to_the_menu_and_draws_it(self):
         keys = [ord("s"), ct.curses.KEY_DOWN]

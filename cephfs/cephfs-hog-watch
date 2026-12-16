@@ -560,6 +560,8 @@ WHEEL_UP, WHEEL_DOWN = -2, -3
 WHEEL_ROWS = 3
 # Python < 3.10 lacks the constant; this is its value in ncurses 6 (5 bits per button)
 BUTTON5_PRESSED = getattr(curses, "BUTTON5_PRESSED", curses.BUTTON4_PRESSED << 5)
+# close the open menu, or quit if none is open; 27 is Esc
+QUIT_KEYS = (ord("q"), 27)
 
 
 def mouse_key():
@@ -1075,7 +1077,7 @@ class FSTop:
         self.header.addnstr(
             2,
             0,
-            f"Sort - {sort_column_name(self.sort_column)} | s - sort menu",
+            f"Sort - {sort_column_name(self.sort_column)} | s - sort menu | q - quit",
             hlen,
             curses.A_DIM,
         )
@@ -1129,7 +1131,11 @@ class FSTop:
         shown = SORT_MENU[self.menu_off : self.menu_off + view]
         lines = [
             (0, "Sort clients by (highest first)", curses.A_STANDOUT | curses.A_BOLD),
-            (1, 'Up/Down to select, Enter to sort by it, "q" to go back', curses.A_DIM),
+            (
+                1,
+                'Up/Down to select, Enter to sort by it, "q" or Esc to go back',
+                curses.A_DIM,
+            ),
             (
                 2,
                 (
@@ -1171,7 +1177,7 @@ class FSTop:
 
     def handle_sort_key(self, key):
         """Open the 's' menu on 's'; while it is open, move its selection with key, and close it
-        on Enter, sorting by the selected column, or on 'q'."""
+        on Enter, sorting by the selected column, or on a QUIT_KEYS key."""
         if self.sort_row is None:
             if key == ord("s"):
                 self.sort_row = [row[0] for row in SORT_MENU].index(self.sort_column)
@@ -1179,7 +1185,7 @@ class FSTop:
             self.sort_column = SORT_MENU[self.sort_row][0]
             self.sort_row = None
             self.voff = 0  # show the top clients by the new order
-        elif key == ord("q"):
+        elif key in QUIT_KEYS:
             self.sort_row = None
         else:
             drow = scroll_steps(key, len(SORT_MENU))[0]
@@ -1223,6 +1229,8 @@ class FSTop:
             key = self.stdscr.getch()
             if key == curses.KEY_MOUSE:
                 key = mouse_key()
+            if key in QUIT_KEYS and self.sort_row is None:
+                return
             self.handle_sort_key(key)
 
 
@@ -1241,7 +1249,7 @@ if __name__ == "__main__":
         epilog="Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; "
         "Home/End jump to its first/last column. Press s to choose the metric clients "
         "are sorted by (highest first); that menu says what each column is and how it "
-        "is computed. Select text with Shift+drag.",
+        "is computed. q or Esc closes the menu, or quits. Select text with Shift+drag.",
     )
     parser.add_argument(
         "--cluster",
@@ -1269,6 +1277,9 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+    # Esc waits this long (ms) to tell itself from an arrow key's escape sequence; the
+    # 1 s default makes Esc feel dead. Set before initscr; ESCDELAY in the env wins.
+    os.environ.setdefault("ESCDELAY", "100")
     err = False
     ft = FSTop(args)
     try:
