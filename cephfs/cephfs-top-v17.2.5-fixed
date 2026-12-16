@@ -77,6 +77,8 @@ DEFAULT_MGR_STATS_PERIOD = 5
 MDS_META_FETCH_INTERVAL = 10
 # seconds to wait for a fetch before drawing without its result
 MDS_META_FETCH_WAIT = 1
+# seconds to wait at startup for 'session ls' to check its structure
+MDS_CHECK_WAIT = 5
 
 # metadata provided by mgr/stats
 FS_TOP_MAIN_WINDOW_COL_CLIENT_ID = "client_id"
@@ -347,6 +349,56 @@ def sort_column_name(column):
     return next(row[1] for row in SORT_MENU if row[0] == column)
 
 
+def is_pair(value):
+    """Return whether value is an [int, int] mgr/stats counter pair."""
+    return isinstance(value, list) and len(value) == 2 and all(isinstance(v, int) for v in value)
+
+
+def check_perf_stats(stats):
+    """Raise FSTopException unless an 'fs perf stats' answer has the structure this tool
+    reads. Only structure: some clients send odd values (see calc_rates)."""
+    def bad(what):
+        return FSTopException(f'incompatible \'fs perf stats\' output: {what}')
+    if not isinstance(stats, dict):
+        raise bad('not a JSON object')
+    if stats.get('version') != FS_TOP_SUPPORTED_VER:
+        raise bad(f'version {stats.get("version")!r}, expected {FS_TOP_SUPPORTED_VER}')
+    for key, typ in ((GLOBAL_COUNTERS_KEY, list), (GLOBAL_METRICS_KEY, dict),
+                     (CLIENT_METADATA_KEY, dict)):
+        if not isinstance(stats.get(key), typ):
+            raise bad(f'{key} is not a JSON {"array" if typ is list else "object"}')
+    # order too: client_meta_from_session() reads feature bit i as MGR_STATS_COUNTERS[i]
+    counters = [str(c).upper() for c in stats[GLOBAL_COUNTERS_KEY]]
+    if counters != MGR_STATS_COUNTERS:
+        raise bad(f'{GLOBAL_COUNTERS_KEY} {counters}, expected {MGR_STATS_COUNTERS}')
+    for client_id, metrics in stats[GLOBAL_METRICS_KEY].items():
+        if not (isinstance(metrics, list) and len(metrics) == len(counters)
+                and all(is_pair(m) for m in metrics)):
+            raise bad(f'{client_id} metrics are not {len(counters)} [int, int] pairs')
+    for client_id, meta in stats[CLIENT_METADATA_KEY].items():
+        if not isinstance(meta, dict):
+            raise bad(f'{client_id} metadata is not a JSON object')
+
+
+def check_session_ls(sessions):
+    """Raise FSTopException unless an MDS 'session ls' answer has the structure
+    fetch_mds_client_metadata() and client_meta_from_session() read."""
+    def bad(what):
+        return FSTopException(f'incompatible MDS \'session ls\' output: {what}')
+    if not isinstance(sessions, list):
+        raise bad('not a JSON array')
+    for session in sessions:
+        if not (isinstance(session, dict) and isinstance(session.get('id'), int)
+                and isinstance(session.get('client_metadata'), dict)):
+            raise bad('a session without an integer id and a client_metadata object')
+        # absent from clients that predate metrics; their columns are N/A
+        spec = session['client_metadata'].get('metric_spec', {})
+        if not (isinstance(spec, dict) and isinstance(spec.get('metric_flags', {}), dict)
+                and isinstance(spec.get('metric_flags', {}).get('feature_bits', ''), str)):
+            raise bad(f'client.{session["id"]} metric_spec is not '
+                      '{"metric_flags": {"feature_bits": "0x..."}}')
+
+
 def client_meta_from_session(meta):
     """Return mgr/stats-style client metadata built from a 'session ls' client_metadata."""
     entry = {k: meta.get(k, 'N/A') for k in (CLIENT_METADATA_HOSTNAME_KEY,
@@ -494,6 +546,7 @@ class FSTop:
         except cephfs.Error as e:
             raise FSTopException(f'error initializing libcephfs: {e}')
         self.verify_perf_stats_support()
+        self.check_compatibility()
         self.mgr_stats_period = self.read_mgr_stats_period()
         signal.signal(signal.SIGTERM, self.handle_signal)
         signal.signal(signal.SIGINT, self.handle_signal)
@@ -508,15 +561,6 @@ class FSTop:
         if self.rados:
             self.rados.shutdown()
             self.rados = None
-
-    def selftest(self):
-        stats_json = self.perf_stats_query()
-        if not stats_json['version'] == FS_TOP_SUPPORTED_VER:
-            raise FSTopException('perf stats version mismatch!')
-        missing = [m for m in stats_json["global_counters"] if m.upper() not in MGR_STATS_COUNTERS]
-        if missing:
-            raise FSTopException('Cannot handle unknown metrics from \'ceph fs perf stats\': '
-                                 f'{missing}')
 
     def setup_curses(self, win):
         self.stdscr = win
@@ -544,6 +588,17 @@ class FSTop:
         if 'stats' not in json.loads(buf.decode('utf-8'))['enabled_modules']:
             raise FSTopException('\'stats\' module not enabled. Use \'ceph mgr module '
                                  'enable stats\' to enable')
+
+    def check_compatibility(self):
+        """Raise FSTopException unless mgr/stats and MDS answers have the structure this
+        tool reads. 'session ls' is checked only if every MDS answers in MDS_CHECK_WAIT
+        seconds: MDS commands have no timeout, and a slow MDS is not an incompatible one."""
+        check_perf_stats(self.perf_stats_query())
+        future = run_in_daemon_thread(self.fetch_mds_sessions)
+        wait([future], timeout=MDS_CHECK_WAIT)
+        if future.done():
+            for answer in future.result()[0]:
+                check_session_ls(answer)
 
     def read_mgr_stats_period(self):
         """Return the mgr_stats_period config in seconds, or DEFAULT_MGR_STATS_PERIOD if
@@ -602,16 +657,22 @@ class FSTop:
                 self.mds_client_meta.get(client_id, {}))
 
     def fetch_mds_client_metadata(self):
-        """Return ({client_id: metadata}, error message or None) from 'session ls' on
-        every active MDS. Raise FSTopException if this user may not run it."""
+        """Return ({client_id: metadata}, error message or None) from fetch_mds_sessions()."""
+        answers, error = self.fetch_mds_sessions()
+        return {f'client.{session["id"]}': client_meta_from_session(session['client_metadata'])
+                for answer in answers for session in answer}, error
+
+    def fetch_mds_sessions(self):
+        """Return ([the 'session ls' answer of each active MDS], error message or None).
+        Raise FSTopException if this user may not run it."""
         mon_cmd = {'prefix': 'fs dump', 'format': 'json'}
         ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b'')
         if ret != 0:
-            return {}, f'\'fs dump\' failed: {out or os.strerror(-ret)}'
+            return [], f'\'fs dump\' failed: {out or os.strerror(-ret)}'
         gids = [info['gid'] for fs in json.loads(buf)['filesystems']
                 for info in fs['mdsmap']['info'].values() if info['state'] == 'up:active']
         cmd = json.dumps({'prefix': 'session ls', 'format': 'json'})
-        entries, errors = {}, []
+        answers, errors = [], []
         for gid in gids:
             ret, buf, out = self.cephfs.mds_command(str(gid), cmd, '')
             if ret == -errno.EACCES:
@@ -621,11 +682,9 @@ class FSTop:
                 # e.g. the MDS failed over since 'fs dump'
                 errors.append(f'gid {gid}: {out or os.strerror(-ret)}')
                 continue
-            for session in json.loads(buf):
-                entries[f'client.{session["id"]}'] = client_meta_from_session(
-                    session['client_metadata'])
+            answers.append(json.loads(buf))
         error = f'MDS session ls failed ({"; ".join(errors)})' if errors else None
-        return entries, error
+        return answers, error
 
     def update_rates(self, stats_json):
         """Return calc_rates() for the latest mgr/stats update.
@@ -963,8 +1022,6 @@ if __name__ == '__main__':
                         help='Ceph user to use to connection (default: admin)')
     parser.add_argument('--conffile', nargs='?', default=None,
                         help='Path to cluster configuration file')
-    parser.add_argument('--selftest', dest='selftest', action='store_true',
-                        help='Run in selftest mode')
     parser.add_argument('-d', '--delay', default=DEFAULT_REFRESH_INTERVAL,
                         type=float_greater_than, help='Interval to refresh data '
                         f'(default: {DEFAULT_REFRESH_INTERVAL})')
@@ -974,11 +1031,7 @@ if __name__ == '__main__':
     ft = FSTop(args)
     try:
         ft.init()
-        if args.selftest:
-            ft.selftest()
-            sys.stdout.write("selftest ok\n")
-        else:
-            curses.wrapper(ft.setup_curses)
+        curses.wrapper(ft.setup_curses)
     except FSTopException as fst:
         err = True
         sys.stderr.write(f'{fst.get_error_msg()}\n')
