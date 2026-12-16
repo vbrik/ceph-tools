@@ -265,11 +265,37 @@ class RunDisplayTest(unittest.TestCase):
             [call.args[2] for call in draw.call_args_list],
             [-1, c.KEY_DOWN, c.KEY_NPAGE, ct.WHEEL_DOWN, -1, c.KEY_RESIZE],
         )
+        self.assertEqual(
+            [call.args[3] for call in draw.call_args_list],
+            [True, False, False, False, True, False],
+        )
         # getch waits only until the next query is due
         self.assertEqual(
             [call.args[0] for call in top.stdscr.timeout.call_args_list],
             [10000, 9000, 7000, 6000, 10000, 9000],
         )
+
+
+class DrawTest(unittest.TestCase):
+    def draw(self, key, fresh):
+        top = ct.FSTop(
+            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
+        )
+        top.table_size = (10, 10)
+        with (
+            mock.patch.object(top, "draw_screen") as screen,
+            mock.patch.object(top, "show_table") as show,
+            mock.patch.object(ct.curses, "doupdate"),
+        ):
+            top.draw({}, {}, key, fresh)
+        show.assert_called_once_with(key)
+        return screen.called
+
+    def test_scroll_key_only_moves_the_view(self):
+        self.assertFalse(self.draw(ct.curses.KEY_DOWN, fresh=False))
+
+    def test_scroll_key_with_a_fresh_sample_redraws_the_table(self):
+        self.assertTrue(self.draw(ct.curses.KEY_DOWN, fresh=True))
 
 
 class SortMenuKeysTest(unittest.TestCase):

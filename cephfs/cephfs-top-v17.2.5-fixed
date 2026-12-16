@@ -772,18 +772,19 @@ class FSTop:
                             's - sort menu', hlen, curses.A_DIM)
         return True
 
-    def draw(self, stats_json, io_speeds, key):
+    def draw(self, stats_json, io_speeds, key, fresh=False):
         """Draw the screen from stats_json, scrolling the client table by key.
 
-        A scroll key only moves the view over the table drawn before: redrawing every client
-        takes longer than key repeat on a large cluster, so the view would lag the key.
-        While the 's' menu is open, it is drawn instead.
+        Unless stats_json is a fresh sample, a scroll key only moves the view over the
+        table drawn before: redrawing every client takes longer than key repeat on a large
+        cluster, so the view would lag the key. While the 's' menu is open, it is drawn
+        instead.
         """
         if self.sort_row is not None:
             self.draw_sort_menu(key)
             curses.doupdate()
             return
-        if self.table_size is None or scroll_steps(key, 1) == (0, 0):
+        if fresh or self.table_size is None or scroll_steps(key, 1) == (0, 0):
             self.draw_screen(stats_json, io_speeds, key)
         if self.table_size is not None:
             try:
@@ -857,7 +858,8 @@ class FSTop:
         key = -1  # getch() for "no key"
         next_query = 0
         while not self.exit_ev.is_set():
-            if time.monotonic() >= next_query:
+            fresh = time.monotonic() >= next_query
+            if fresh:
                 stats_json = self.perf_stats_query()
                 io_speeds = {}
                 if stats_json['version'] == FS_TOP_SUPPORTED_VER:
@@ -865,7 +867,7 @@ class FSTop:
                     io_speeds = self.update_io_speeds(stats_json)
                 # timed from the end of the query, so a slow mgr is not queried back to back
                 next_query = time.monotonic() + self.refresh_interval_secs
-            self.draw(stats_json, io_speeds, key)
+            self.draw(stats_json, io_speeds, key, fresh)
             # querying on a key would hammer the mgr while one is held
             self.stdscr.timeout(max(0, round((next_query - time.monotonic()) * 1000)))
             key = self.stdscr.getch()
