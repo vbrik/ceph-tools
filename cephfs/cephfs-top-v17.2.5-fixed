@@ -6,7 +6,7 @@
 # sort clients by a metric chosen from the 's' menu, as v18 does, but by
 # the current sample and with N/A last; redraw the last sample instead of
 # querying the mgr on every key; wait between refreshes after a curses error;
-# compute IO speed over the whole refresh interval, for every client; read client
+# compute IO speed per mgr/stats update (mgr_stats_period), for every client; read client
 # metadata from MDS 'session ls' in a background thread because mgr/stats fails
 # on metric feature_bits "0x"; default --id is admin; -d requires a value.
 """
@@ -66,6 +66,8 @@ ITEMS_PAD = " " * ITEMS_PAD_LEN
 DEFAULT_REFRESH_INTERVAL = 1
 # min refresh interval allowed
 MIN_REFRESH_INTERVAL = 0.5
+# seconds between mgr/stats updates if the mgr_stats_period config cannot be read
+DEFAULT_MGR_STATS_PERIOD = 5
 # min seconds between MDS 'session ls' fetches, so client churn or a failing MDS
 # does not cost every MDS a full session dump per refresh
 MDS_META_FETCH_INTERVAL = 10
@@ -342,8 +344,11 @@ class FSTop:
         self.refresh_interval_secs = args.delay
         self.exit_ev = Event()
         self.cephfs = None
-        self.last_time = time.monotonic()
+        self.mgr_stats_period = DEFAULT_MGR_STATS_PERIOD
+        self.last_global_metrics = None  # mgr/stats sample the IO speeds were last computed on
+        self.io_change_time = None  # when that sample first appeared
         self.last_io_sizes = {}
+        self.io_speeds = {}
         self.mds_client_meta = {}
         self.mds_meta_seen = set()
         self.mds_meta_fetch = None  # (Future, clients it was started for, start time)
@@ -382,6 +387,7 @@ class FSTop:
         except cephfs.Error as e:
             raise FSTopException(f'error initializing libcephfs: {e}')
         self.verify_perf_stats_support()
+        self.mgr_stats_period = self.read_mgr_stats_period()
         signal.signal(signal.SIGTERM, self.handle_signal)
         signal.signal(signal.SIGINT, self.handle_signal)
 
@@ -431,6 +437,18 @@ class FSTop:
         if 'stats' not in json.loads(buf.decode('utf-8'))['enabled_modules']:
             raise FSTopException('\'stats\' module not enabled. Use \'ceph mgr module '
                                  'enable stats\' to enable')
+
+    def read_mgr_stats_period(self):
+        """Return the mgr_stats_period config in seconds, or DEFAULT_MGR_STATS_PERIOD if
+        it cannot be read; only IO speeds depend on it, so do not fail over it."""
+        mon_cmd = {'prefix': 'config get', 'who': 'mgr', 'key': 'mgr_stats_period',
+                   'format': 'json'}
+        try:
+            ret, buf, _ = self.rados.mon_command(json.dumps(mon_cmd), b'')
+            period = float(json.loads(buf)) if ret == 0 else 0
+        except (rados.Error, ValueError):
+            period = 0
+        return period if period > 0 else DEFAULT_MGR_STATS_PERIOD
 
     def perf_stats_query(self):
         mgr_cmd = {'prefix': 'fs perf stats', 'format': 'json'}
@@ -503,13 +521,27 @@ class FSTop:
         return entries, error
 
     def update_io_speeds(self, stats_json):
-        """Return calc_io_speeds() for this refresh and keep its sizes for the next."""
+        """Return calc_io_speeds() for the latest mgr/stats update.
+
+        mgr/stats updates once per mgr_stats_period, so a shorter refresh mostly gets
+        the same sample again: keep the last speeds until the sample changes, then
+        divide the bytes moved by the period. The period, not the time since the last
+        change: an unchanged sample means no IO, so after an idle stretch the bytes
+        were still moved within one period. Without a change for two periods every
+        client is idle: 0. A report the mgr misses makes one speed up to 2x too high.
+        """
         now = time.monotonic()
+        metrics = stats_json[GLOBAL_METRICS_KEY]
+        if metrics == self.last_global_metrics:
+            if now - self.io_change_time > 2 * self.mgr_stats_period:
+                return {client_id: (0.0, 0.0) for client_id in metrics}
+            return self.io_speeds
         counters = [m.upper() for m in stats_json[GLOBAL_COUNTERS_KEY]]
-        speeds, self.last_io_sizes = calc_io_speeds(stats_json[GLOBAL_METRICS_KEY], counters,
-                                                    self.last_io_sizes, now - self.last_time)
-        self.last_time = now
-        return speeds
+        self.io_speeds, self.last_io_sizes = calc_io_speeds(
+            metrics, counters, self.last_io_sizes, self.mgr_stats_period)
+        self.io_change_time = now
+        self.last_global_metrics = metrics
+        return self.io_speeds
 
     def items(self, item):
         if item == "CAP_HIT":
@@ -834,8 +866,7 @@ class FSTop:
                 # timed from the end of the query, so a slow mgr is not queried back to back
                 next_query = time.monotonic() + self.refresh_interval_secs
             self.draw(stats_json, io_speeds, key)
-            # querying on a key would hammer the mgr while one is held, and shrink the
-            # interval IO speeds are computed over
+            # querying on a key would hammer the mgr while one is held
             self.stdscr.timeout(max(0, round((next_query - time.monotonic()) * 1000)))
             key = self.stdscr.getch()
             if key == curses.KEY_MOUSE:

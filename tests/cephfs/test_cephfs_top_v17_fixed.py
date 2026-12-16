@@ -91,6 +91,70 @@ class CalcIoSpeedsTest(unittest.TestCase):
         self.assertEqual(speeds["client.1"], (0.0, 0.0))
 
 
+class UpdateIoSpeedsTest(unittest.TestCase):
+    def setUp(self):
+        self.top = ct.FSTop(
+            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
+        )
+
+    def speeds(self, at, write_bytes):
+        stats = {
+            ct.GLOBAL_COUNTERS_KEY: ALL_METRICS,
+            ct.GLOBAL_METRICS_KEY: {"client.1": metrics(0, write_bytes)},
+        }
+        with mock.patch.object(ct.time, "monotonic", return_value=at):
+            return self.top.update_io_speeds(stats)["client.1"][1]
+
+    def test_speed_is_held_between_mgr_updates(self):
+        # mgr/stats updates every 5s (the default period), polled every second
+        self.assertEqual(self.speeds(0, 0), 0.0)  # startup sample
+        self.assertEqual(self.speeds(1, 0), 0.0)
+        self.assertEqual(self.speeds(2, 10 * MB), 2.0)  # 10 MB in one 5s period
+        for t in range(3, 7):
+            self.assertEqual(self.speeds(t, 10 * MB), 2.0)
+        # seen 6s after the last change, still one 5s period of bytes
+        self.assertEqual(self.speeds(8, 30 * MB), 4.0)
+
+    def test_speed_drops_to_zero_when_updates_stop(self):
+        self.speeds(0, 0)
+        self.speeds(2, 5 * MB)
+        self.assertEqual(self.speeds(12, 5 * MB), 1.0)  # within two periods
+        self.assertEqual(self.speeds(13, 5 * MB), 0.0)
+        self.assertEqual(self.speeds(14, 5 * MB), 0.0)
+
+    def test_change_after_idle_counts_one_period_and_goes_stale_on_time(self):
+        self.speeds(0, 0)
+        self.speeds(2, MB)
+        self.assertEqual(self.speeds(62, 51 * MB), 10.0)  # not 50 MB over 60s
+        self.assertEqual(self.speeds(72, 51 * MB), 10.0)
+        self.assertEqual(self.speeds(73, 51 * MB), 0.0)
+
+    def test_divides_by_mgr_stats_period(self):
+        self.top.mgr_stats_period = 2
+        self.speeds(0, 0)
+        self.assertEqual(self.speeds(1, 10 * MB), 5.0)
+
+
+class ReadMgrStatsPeriodTest(unittest.TestCase):
+    def period(self, **mon_command):
+        top = ct.FSTop(
+            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
+        )
+        top.rados = mock.Mock()
+        top.rados.mon_command.configure_mock(**mon_command)
+        return top.read_mgr_stats_period()
+
+    def test_reads_config(self):
+        self.assertEqual(self.period(return_value=(0, b"2\n", "")), 2)
+
+    def test_falls_back_to_default(self):
+        default = ct.DEFAULT_MGR_STATS_PERIOD
+        self.assertEqual(self.period(return_value=(-13, b"", "denied")), default)
+        self.assertEqual(self.period(return_value=(0, b"junk", "")), default)
+        self.assertEqual(self.period(return_value=(0, b"0", "")), default)
+        self.assertEqual(self.period(side_effect=ct.rados.Error("down")), default)
+
+
 class ScrollTest(unittest.TestCase):
     def test_steps(self):
         c = ct.curses
