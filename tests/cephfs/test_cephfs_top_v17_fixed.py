@@ -1,4 +1,4 @@
-"""Unit tests for cephfs-top-v17-fixed."""
+"""Unit tests for cephfs-top-v17.2.5-fixed."""
 
 import argparse
 import importlib.machinery
@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCRIPT = os.path.join(REPO_ROOT, "cephfs", "cephfs-top-v17-fixed")
+SCRIPT = os.path.join(REPO_ROOT, "cephfs", "cephfs-top-v17.2.5-fixed")
 
 _loader = importlib.machinery.SourceFileLoader("cephfs_top_v17_fixed", SCRIPT)
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
@@ -89,6 +89,103 @@ class CalcIoSpeedsTest(unittest.TestCase):
             0,
         )
         self.assertEqual(speeds["client.1"], (0.0, 0.0))
+
+
+class ScrollTest(unittest.TestCase):
+    def test_steps(self):
+        c = ct.curses
+        expected = {
+            c.KEY_UP: (-1, 0),
+            c.KEY_DOWN: (1, 0),
+            c.KEY_PPAGE: (-20, 0),
+            c.KEY_NPAGE: (20, 0),
+            c.KEY_LEFT: (0, -1),
+            c.KEY_RIGHT: (0, 1),
+            -1: (0, 0),
+            ord("x"): (0, 0),
+            c.KEY_RESIZE: (0, 0),
+        }
+        for key, step in expected.items():
+            with self.subTest(key=key):
+                self.assertEqual(ct.scroll_steps(key, 20), step)
+
+    def test_home_end_reach_first_and_last_column(self):
+        _, home = ct.scroll_steps(ct.curses.KEY_HOME, 20)
+        _, end = ct.scroll_steps(ct.curses.KEY_END, 20)
+        self.assertEqual(ct.scroll(37, home, 300, 80), 0)
+        self.assertEqual(ct.scroll(37, end, 300, 80), 220)
+
+    def test_content_that_fits_does_not_scroll(self):
+        self.assertEqual(ct.scroll(0, 1, 5, 10), 0)
+        self.assertEqual(ct.scroll(0, 1, 10, 10), 0)
+
+    def test_stops_at_the_last_line(self):
+        self.assertEqual(ct.scroll(89, 1, 100, 10), 90)
+        self.assertEqual(ct.scroll(90, 1, 100, 10), 90)
+        self.assertEqual(ct.scroll(85, 10, 100, 10), 90)
+
+    def test_stops_at_the_first_line(self):
+        self.assertEqual(ct.scroll(0, -1, 100, 10), 0)
+        self.assertEqual(ct.scroll(5, -10, 100, 10), 0)
+
+    def test_reclamped_when_content_shrinks_or_view_grows(self):
+        self.assertEqual(ct.scroll(90, 0, 50, 10), 40)
+        self.assertEqual(ct.scroll(90, 0, 100, 60), 40)
+
+
+class RunDisplayTest(unittest.TestCase):
+    def test_keys_redraw_the_last_sample_and_queries_keep_their_interval(self):
+        top = ct.FSTop(
+            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
+        )
+        now = [1000.0]
+        c = ct.curses
+        # (getch result, seconds that pass while getch waits)
+        events = [(c.KEY_DOWN, 1), (c.KEY_NPAGE, 2), (-1, 7), (c.KEY_RESIZE, 1)]
+
+        def getch():
+            if not events:
+                top.exit_ev.set()
+                return -1
+            key, waited = events.pop(0)
+            now[0] += waited
+            return key
+
+        top.stdscr = mock.Mock()
+        top.stdscr.getch.side_effect = getch
+        stats = {"version": ct.FS_TOP_SUPPORTED_VER}
+        with (
+            mock.patch.object(ct.time, "monotonic", lambda: now[0]),
+            mock.patch.object(top, "perf_stats_query", return_value=stats) as query,
+            mock.patch.object(top, "add_mds_client_metadata"),
+            mock.patch.object(top, "update_io_speeds", return_value={}) as speeds,
+            mock.patch.object(top, "draw") as draw,
+        ):
+            top.run_display()
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(speeds.call_count, 2)
+        self.assertEqual(
+            [call.args[2] for call in draw.call_args_list],
+            [-1, c.KEY_DOWN, c.KEY_NPAGE, -1, c.KEY_RESIZE],
+        )
+        # getch waits only until the next query is due
+        self.assertEqual(
+            [call.args[0] for call in top.stdscr.timeout.call_args_list],
+            [10000, 9000, 7000, 10000, 9000],
+        )
+
+
+class MountPointHostAddrTest(unittest.TestCase):
+    def test_joins_mount_point_host_and_addr(self):
+        meta = {"mount_point": "/mnt", "hostname": "h1", "IP": "10.0.0.1"}
+        self.assertEqual(ct.mount_point_host_addr(meta), "/mnt@h1/10.0.0.1")
+
+    def test_any_missing_key_is_na(self):
+        meta = {"mount_point": "/mnt", "hostname": "h1", "IP": "10.0.0.1"}
+        for key in meta:
+            with self.subTest(missing=key):
+                partial = {k: v for k, v in meta.items() if k != key}
+                self.assertEqual(ct.mount_point_host_addr(partial), "N/A")
 
 
 class ClientMetaFromSessionTest(unittest.TestCase):

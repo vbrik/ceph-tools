@@ -211,6 +211,6 @@ MIT (see `LICENSE`), except the unmodified third-party tools in `external/`:
 [vbrik/cephfs-find-wide-dirs](https://github.com/vbrik/cephfs-find-wide-dirs),
 which states no license.
 
-`cephfs/cephfs-top-v17-fixed` is a modified copy of
+`cephfs/cephfs-top-v17.2.5-fixed` is a modified copy of
 `src/tools/cephfs/top/cephfs-top` from [Ceph](https://github.com/ceph/ceph)
 v17.2.5 (LGPL-2.1 or LGPL-3).
