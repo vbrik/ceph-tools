@@ -613,23 +613,55 @@ class RunDisplayTest(unittest.TestCase):
 
 
 class DrawTest(unittest.TestCase):
-    def draw(self, key, fresh):
+    def draw(self, key, fresh, height=24):
+        """Draw with a built table; return the table_size draw_screen() saw, or False if
+        it was not called, and whether the table was shown."""
         app = make_app()
-        app.table_size = (10, 10)
+        app.height, app.table_size = height, (10, 10)
+        seen = []
         with (
-            mock.patch.object(app, "draw_screen") as screen,
+            mock.patch.object(
+                app, "draw_screen", side_effect=lambda *_: seen.append(app.table_size)
+            ),
             mock.patch.object(app, "show_table") as show,
             mock.patch.object(ct.curses, "doupdate"),
         ):
             app.draw({}, {}, key, fresh)
-        show.assert_called_once_with(key)
-        return screen.called
+        return (seen[0] if seen else False), show.called
 
     def test_scroll_key_only_moves_the_view(self):
-        self.assertFalse(self.draw(ct.curses.KEY_DOWN, fresh=False))
+        self.assertEqual(self.draw(ct.curses.KEY_DOWN, fresh=False), (False, True))
 
-    def test_scroll_key_with_a_fresh_sample_redraws_the_table(self):
-        self.assertTrue(self.draw(ct.curses.KEY_DOWN, fresh=True))
+    def test_fresh_sample_rebuilds_the_table(self):
+        self.assertEqual(self.draw(ct.curses.KEY_DOWN, fresh=True)[0], None)
+
+    def test_other_keys_redraw_around_the_built_table(self):
+        # building every row is slow on a large cluster; resize and menu keys need not
+        for key in (ct.curses.KEY_RESIZE, ord("q"), ord("x"), -1):
+            with self.subTest(key=key):
+                self.assertEqual(self.draw(key, fresh=False), ((10, 10), True))
+
+    def test_no_table_in_a_terminal_too_short_for_it(self):
+        self.assertFalse(self.draw(ct.curses.KEY_RESIZE, fresh=False, height=3)[1])
+
+
+class DrawScreenTest(unittest.TestCase):
+    def draw_screen(self, table_size):
+        app = make_app()
+        app.stdscr = mock.Mock()
+        app.stdscr.getmaxyx.return_value = (24, 80)
+        app.table_size = table_size
+        with (
+            mock.patch.object(ct.curses, "newwin"),
+            mock.patch.object(app, "draw_header"),
+            mock.patch.object(app, "build_table") as build,
+        ):
+            app.draw_screen({}, {}, -1)
+        return build.called
+
+    def test_builds_the_table_only_if_not_built(self):
+        self.assertTrue(self.draw_screen(None))
+        self.assertFalse(self.draw_screen((10, 10)))
 
 
 class RefreshHeaderTest(unittest.TestCase):
@@ -678,6 +710,16 @@ class SortMenuKeysTest(unittest.TestCase):
         self.assertEqual(self.app.sort_column, "OPENED_FILES")
         self.assertIsNone(self.app.sort_row)
         self.assertEqual(self.app.voff, 0)
+
+    def test_enter_drops_the_table_built_in_the_old_order(self):
+        self.app.table_size = (10, 10)
+        self.press(ord("s"), ct.curses.KEY_ENTER)
+        self.assertIsNone(self.app.table_size)
+
+    def test_escape_keeps_the_built_table(self):
+        self.app.table_size = (10, 10)
+        self.press(ord("s"), ct.curses.KEY_DOWN, ord("q"))
+        self.assertEqual(self.app.table_size, (10, 10))
 
     def test_q_and_esc_close_without_changing_the_sort(self):
         for key in ct.QUIT_KEYS:
@@ -871,6 +913,16 @@ class SortClientsTest(unittest.TestCase):
     def test_column_name(self):
         self.assertEqual(ct.sort_column_name("CAP_HIT"), "chit")
         self.assertEqual(ct.sort_column_name("READ_IO_AVG"), "rsz")
+
+
+class TextCellsTest(unittest.TestCase):
+    def test_printable_ascii_takes_a_cell_per_character(self):
+        self.assertEqual(ct.text_cells("N/A@h1/v1:10.0.0.1"), 18)
+
+    def test_anything_else_may_take_four(self):
+        for text in ("/mnt/caf\u00e9", "/mnt/\u65e5", "/mnt/a\tb", "/mnt/\x01"):
+            with self.subTest(text=text):
+                self.assertEqual(ct.text_cells(text), 4 * len(text))
 
 
 class MountPointHostAddrTest(unittest.TestCase):

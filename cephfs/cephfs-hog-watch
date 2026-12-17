@@ -618,6 +618,12 @@ def table_heading(widths):
     return COLUMN_GAP.join(heading), column_spans
 
 
+def text_cells(text):
+    """Return the most terminal cells ncurses can print text in: one per printable ASCII
+    character, else up to 4 per character (wide, ^X, M-^X)."""
+    return len(text) if text.isascii() and text.isprintable() else 4 * len(text)
+
+
 def mount_point_host_addr(client_meta):
     """Return the mount_point@host/addr column text for a client, N/A for a part it lacks
     (kernel clients send no mount_point), or N/A if it lacks all of them."""
@@ -651,6 +657,7 @@ class App:
         self.mds_meta_fetch = None  # (Future, clients it was started for, start time)
         self.mds_meta_next_fetch = 0
         self.mds_meta_error = None
+        self.height = self.width = 0  # of the terminal, as of the last blank_screen()
         self.voff, self.hoff = 0, 0  # client table scroll offsets: rows, columns
         self.heading_pad = self.rows_pad = None  # client table heading and rows pads
         self.table_size = (
@@ -912,7 +919,7 @@ class App:
 
     def build_table(self, stats_json, values):
         """Draw the client table heading and rows whole into pads, for show_table(), from
-        update_values()."""
+        update_values(), and set self.table_size."""
         clients = stats_json[GLOBAL_METRICS_KEY]
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         shown = {
@@ -927,11 +934,12 @@ class App:
         title, column_spans = table_heading(self.col_width)
         mount_x = column_spans[COL_MOUNT_POINT_HOST_ADDR][0]
         longest = max(
-            (len(mount_point_host_addr(client_metadata[c])) for c in clients), default=0
+            (text_cells(mount_point_host_addr(client_metadata[c])) for c in clients),
+            default=0,
         )
-        # ncurses prints a character in up to 4 cells (wide, ^X, M-^X); the spare column
-        # keeps writes off a pad's bottom-right cell, which raises curses.error
-        pad_width = max(len(title), mount_x + 4 * longest) + 1
+        # the spare column keeps writes off a pad's bottom-right cell, which raises
+        # curses.error
+        pad_width = max(len(title), mount_x + longest) + 1
         self.heading_pad = curses.newpad(1, pad_width)
         self.heading_pad.addstr(0, 0, title, curses.A_STANDOUT | curses.A_BOLD)
         self.rows_pad = curses.newpad(max(1, len(clients)), pad_width)
@@ -981,18 +989,21 @@ class App:
     def draw(self, stats_json, values, key, fresh):
         """Draw the screen from stats_json, scrolling the client table by key.
 
-        Unless stats_json is a fresh sample, a scroll key only moves the view over the
-        table drawn before: redrawing every client takes longer than key repeat on a large
-        cluster, so the view would lag the key. While the 's' menu is open, it is drawn
-        instead.
+        The table pads are built only for a fresh sample or a new sort column (see
+        handle_sort_key()): building every client's row takes longer than key repeat
+        on a large cluster. Any other key draws the screen around the pads built
+        before, and a scroll key only moves the view over them. While the 's' menu is
+        open, it is drawn instead.
         """
+        if fresh:
+            self.table_size = None
         if self.sort_row is not None:
             self.draw_sort_menu(key)
             curses.doupdate()
             return
-        if fresh or self.table_size is None or scroll_steps(key, 1) == (0, 0):
+        if self.table_size is None or scroll_steps(key, 1) == (0, 0):
             self.draw_screen(stats_json, values, key)
-        if self.table_size is not None:
+        if self.table_size is not None and self.height >= HEADER_LINES + 2:
             try:
                 self.show_table(key)
             except curses.error:
@@ -1080,6 +1091,7 @@ class App:
             self.sort_column = COLUMN_KEYS[self.sort_row]
             self.sort_row = None
             self.voff = 0  # show the top clients by the new order
+            self.table_size = None  # rows are in the old order
         elif key in QUIT_KEYS:
             self.sort_row = None
         else:
@@ -1087,18 +1099,19 @@ class App:
             self.sort_row = scroll(self.sort_row, drow, len(COLUMNS), 1)
 
     def draw_screen(self, stats_json, values, key):
-        """Draw the header, and the client table for show_table(), from stats_json."""
+        """Draw the header from stats_json, and build the client table pads for
+        show_table() unless they are built (self.table_size)."""
         self.blank_screen(key)
         # getch() refreshes stdscr first: done now, that cannot paint over the windows below
         self.stdscr.noutrefresh()
-        self.table_size = None
         if self.height < HEADER_LINES or self.width <= 2:
             return
         try:
             self.header = curses.newwin(HEADER_LINES, self.width - 1, 0, 0)
             self.draw_header(stats_json)
             self.header.noutrefresh()
-            if self.height >= HEADER_LINES + 2:
+            # the pads do not depend on the terminal size: a resize reuses them
+            if self.table_size is None and self.height >= HEADER_LINES + 2:
                 self.build_table(stats_json, values)
         except curses.error:
             # e.g. the terminal shrank while drawing; the next draw retries
@@ -1151,7 +1164,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--id",
         default="admin",
-        help="Ceph user to use to connection (default: admin)",
+        help="Ceph user to connect as (default: admin)",
     )
     parser.add_argument(
         "-d",
