@@ -5,6 +5,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import subprocess
 import sys
@@ -55,9 +56,47 @@ def sample_values(m=None, **columns):
     return {**value_series(metrics() if m is None else m)[0], **columns}
 
 
-def make_app(id="admin", delay=1, sort="chit"):
-    """An App for --id id, --delay delay and --sort sort, not connected to a cluster."""
-    return ct.App(argparse.Namespace(id=id, delay=delay, sort=sort))
+def make_collector(id="admin"):
+    """A Collector for --id id, not connected to a cluster."""
+    return ct.Collector(id)
+
+
+def make_tui(delay=1, sort="chit"):
+    """A Tui for --delay delay and --sort sort, over a mock Collector and a Deriver."""
+    return ct.Tui(
+        argparse.Namespace(delay=delay, sort=sort),
+        mock.Mock(),
+        ct.Deriver(ct.DEFAULT_MGR_STATS_PERIOD),
+        threading.Event(),
+    )
+
+
+def make_batch(delay=1, sort="chit", json=False):
+    """A Batch for --delay delay, --sort sort and --json, over a mock Collector and a
+    Deriver."""
+    return ct.Batch(
+        argparse.Namespace(delay=delay, sort=sort, json=json),
+        mock.Mock(),
+        ct.Deriver(ct.DEFAULT_MGR_STATS_PERIOD),
+        threading.Event(),
+    )
+
+
+def raw_sample(stats, errors=()):
+    """A RawSample of stats at Unix time 1000."""
+    return ct.RawSample(1000.0, stats, errors)
+
+
+def snapshot(client_metadata, values=None, errors=(), interval=None):
+    """build_snapshot() of clients with client_metadata ({client_id: metadata}) and
+    values ({client_id: calc_values() entry}, default sample_values() each)."""
+    stats = {
+        ct.GLOBAL_METRICS_KEY: dict.fromkeys(client_metadata, metrics()),
+        ct.CLIENT_METADATA_KEY: client_metadata,
+    }
+    if values is None:
+        values = dict.fromkeys(client_metadata, sample_values())
+    return ct.build_snapshot(raw_sample(stats, errors), values, interval)
 
 
 def session_meta(bits="0x000000000080ffff", **extra):
@@ -304,7 +343,7 @@ class NormaliseMetricsTest(unittest.TestCase):
 
 class UpdateValuesTest(unittest.TestCase):
     def setUp(self):
-        self.app = make_app()
+        self.deriver = ct.Deriver(ct.DEFAULT_MGR_STATS_PERIOD)
 
     def values(self, at, write_bytes, cap_hit=(1, 1)):
         # nonzero totals: calc_values() takes all-zero totals for a lacking report
@@ -314,7 +353,7 @@ class UpdateValuesTest(unittest.TestCase):
             ct.GLOBAL_METRICS_KEY: {"client.1": m},
         }
         with mock.patch.object(ct.time, "monotonic", return_value=at):
-            return self.app.update_values(stats)["client.1"]
+            return self.deriver.update_values(stats)[0]["client.1"]
 
     def speeds(self, at, write_bytes):
         return self.values(at, write_bytes)["WRITE_IO_SPEED"]
@@ -351,7 +390,7 @@ class UpdateValuesTest(unittest.TestCase):
         self.assertEqual(self.speeds(73, 51 * MB), 0.0)
 
     def test_divides_by_mgr_stats_period(self):
-        self.app.mgr_stats_period = 2
+        self.deriver.mgr_stats_period = 2
         self.speeds(0, 0)
         self.assertEqual(self.speeds(1, 10 * MB), 5.0)
 
@@ -361,10 +400,24 @@ class UpdateValuesTest(unittest.TestCase):
         self.assertEqual(self.speeds(10, 100 * MB), 10.0)
         self.assertEqual(self.speeds(20, 200 * MB), 10.0)
 
+    def interval(self, at, write_bytes):
+        stats = {ct.GLOBAL_METRICS_KEY: {"client.1": metrics(0, MB + write_bytes)}}
+        with mock.patch.object(ct.time, "monotonic", return_value=at):
+            return self.deriver.update_values(stats)[1]
+
+    def test_interval_is_of_the_values_returned(self):
+        self.assertIsNone(self.interval(0, 0))  # nothing to change from yet
+        self.assertIsNone(self.interval(1, 0))  # the same sample: the same values
+        self.assertEqual(self.interval(2, MB), 5)  # at least one mgr period
+        self.assertEqual(self.interval(3, MB), 5)
+        self.assertEqual(self.interval(20, 2 * MB), 17)  # since the query at 3
+        # stale: no change for two periods
+        self.assertEqual(self.interval(39, 2 * MB), ct.DEFAULT_MGR_STATS_PERIOD)
+
 
 class ReadMgrStatsPeriodTest(unittest.TestCase):
     def period(self, **mon_command):
-        app = make_app()
+        app = make_collector()
         app.rados = mock.Mock()
         app.rados.mon_command.configure_mock(**mon_command)
         return app.read_mgr_stats_period()
@@ -382,9 +435,10 @@ class ReadMgrStatsPeriodTest(unittest.TestCase):
 
 class InitTest(unittest.TestCase):
     def init(self, ceph_conf, conf_error=None):
-        """App.init() with CEPH_CONF=ceph_conf (unset if None), stopped at connect();
+        """Collector.connect() with CEPH_CONF=ceph_conf (unset if None), stopped at
+        rados connect();
         returns the Rados mock and the error."""
-        app = make_app()
+        app = make_collector()
         env = {k: v for k, v in os.environ.items() if k != "CEPH_CONF"}
         if ceph_conf is not None:
             env["CEPH_CONF"] = ceph_conf
@@ -396,7 +450,7 @@ class InitTest(unittest.TestCase):
             r.conf_read_file.side_effect = conf_error
             r.connect.side_effect = ct.rados.Error("down")
             with self.assertRaises(ct.ToolError) as cm:
-                app.init()
+                app.connect()
         return r, str(cm.exception)
 
     def test_bounds_mon_and_mgr_commands(self):
@@ -482,7 +536,7 @@ class CheckPerfStatsTest(unittest.TestCase):
                 ct.check_perf_stats(stats)
 
     def test_every_query_is_checked(self):
-        app = make_app()
+        app = make_collector()
         app.rados = mock.Mock()
         app.rados.mgr_command.return_value = (
             0,
@@ -584,7 +638,7 @@ class MouseKeyTest(unittest.TestCase):
 
 class RunDisplayTest(unittest.TestCase):
     def test_keys_redraw_the_last_sample_and_queries_keep_their_interval(self):
-        app = make_app(delay=10)
+        app = make_tui(delay=10)
         now = [1000.0]
         c = ct.curses
         # (getch result, seconds that pass while getch waits)
@@ -609,9 +663,10 @@ class RunDisplayTest(unittest.TestCase):
         stats = {"version": ct.MGR_STATS_VERSION}
         with (
             mock.patch.object(ct.time, "monotonic", lambda: now[0]),
-            mock.patch.object(app, "perf_stats_query", return_value=stats) as query,
-            mock.patch.object(app, "add_mds_client_metadata"),
-            mock.patch.object(app, "update_values", return_value={}) as update_values,
+            mock.patch.object(
+                app.collector, "collect", return_value=raw_sample(stats)
+            ) as query,
+            mock.patch.object(app.deriver, "snapshot", return_value={}) as derive,
             mock.patch.object(app, "draw") as draw,
             mock.patch.object(
                 c, "getmouse", return_value=(0, 1, 2, 0, ct.BUTTON5_PRESSED)
@@ -619,13 +674,13 @@ class RunDisplayTest(unittest.TestCase):
         ):
             app.run_display()
         self.assertEqual(query.call_count, 2)
-        self.assertEqual(update_values.call_count, 2)
+        self.assertEqual(derive.call_count, 2)
         self.assertEqual(
-            [call.args[2] for call in draw.call_args_list],
+            [call.args[1] for call in draw.call_args_list],
             [-1, c.KEY_DOWN, c.KEY_NPAGE, ct.WHEEL_DOWN, -1, c.KEY_RESIZE],
         )
         self.assertEqual(
-            [call.args[3] for call in draw.call_args_list],
+            [call.args[2] for call in draw.call_args_list],
             [True, False, False, False, True, False],
         )
         # getch waits only until the next query is due
@@ -638,8 +693,9 @@ class RunDisplayTest(unittest.TestCase):
 class RunDisplayErrorTest(unittest.TestCase):
     def run_display(self, *answers):
         """run_display() over perf_stats_query() answers (an exception is raised), a
-        query per getch(); return the App and the stats each draw got."""
-        app = make_app(delay=1)
+        query per getch(), each derived as itself; return the Tui and the answer each
+        draw got."""
+        app = make_tui(delay=1)
         app.stdscr = mock.Mock()
         answers = list(answers)
 
@@ -649,7 +705,7 @@ class RunDisplayErrorTest(unittest.TestCase):
                 app.exit_ev.set()
             if isinstance(answer, Exception):
                 raise answer
-            return answer
+            return raw_sample(answer)
 
         now = [0.0]
 
@@ -660,13 +716,12 @@ class RunDisplayErrorTest(unittest.TestCase):
         app.stdscr.getch.side_effect = getch
         with (
             mock.patch.object(ct.time, "monotonic", lambda: now[0]),
-            mock.patch.object(app, "perf_stats_query", side_effect=query),
-            mock.patch.object(app, "add_mds_client_metadata"),
-            mock.patch.object(app, "update_values", return_value={}),
+            mock.patch.object(app.collector, "collect", side_effect=query),
+            mock.patch.object(app.deriver, "snapshot", side_effect=lambda r: r.stats),
             mock.patch.object(app, "draw") as draw,
         ):
             app.run_display()
-        return app, [(call.args[0], call.args[3]) for call in draw.call_args_list]
+        return app, [(call.args[0], call.args[2]) for call in draw.call_args_list]
 
     def test_failed_query_keeps_the_last_sample_and_shows_why(self):
         down = ct.CommandError("'fs perf stats' failed: Connection timed out")
@@ -696,7 +751,7 @@ class DrawTest(unittest.TestCase):
     def draw(self, key, fresh, height=24):
         """Draw with a built table; return the table_size draw_screen() saw, or False if
         it was not called, and whether the table was shown."""
-        app = make_app()
+        app = make_tui()
         app.height, app.table_size = height, (10, 10)
         seen = []
         with (
@@ -706,7 +761,7 @@ class DrawTest(unittest.TestCase):
             mock.patch.object(app, "show_table") as show,
             mock.patch.object(ct.curses, "doupdate"),
         ):
-            app.draw({}, {}, key, fresh)
+            app.draw({}, key, fresh)
         return (seen[0] if seen else False), show.called
 
     def test_scroll_key_only_moves_the_view(self):
@@ -727,7 +782,7 @@ class DrawTest(unittest.TestCase):
 
 class DrawScreenTest(unittest.TestCase):
     def draw_screen(self, table_size):
-        app = make_app()
+        app = make_tui()
         app.stdscr = mock.Mock()
         app.stdscr.getmaxyx.return_value = (24, 80)
         app.table_size = table_size
@@ -736,7 +791,7 @@ class DrawScreenTest(unittest.TestCase):
             mock.patch.object(app, "draw_header"),
             mock.patch.object(app, "build_table") as build,
         ):
-            app.draw_screen({}, {}, -1)
+            app.draw_screen({}, -1)
         return build.called
 
     def test_builds_the_table_only_if_not_built(self):
@@ -746,17 +801,17 @@ class DrawScreenTest(unittest.TestCase):
 
 class RefreshHeaderTest(unittest.TestCase):
     def test_header_fills_its_lines_starting_with_client_counts(self):
-        app = make_app()
+        app = make_tui()
         app.width, app.header = 80, mock.MagicMock()
-        stats = {
-            "version": ct.MGR_STATS_VERSION,
-            ct.CLIENT_METADATA_KEY: {
-                "client.1": {"kernel_version": "4.19"},
-                "client.2": {"mount_point": "/mnt"},
-                "client.3": {},
-            },
-        }
-        app.draw_header(stats)
+        app.draw_header(
+            snapshot(
+                {
+                    "client.1": {"kernel_version": "4.19"},
+                    "client.2": {"mount_point": "/mnt"},
+                    "client.3": {},
+                }
+            )
+        )
         lines = [c.args[:3] for c in app.header.addnstr.call_args_list]
         self.assertEqual([y for y, _, _ in lines], list(range(ct.HEADER_LINES)))
         self.assertTrue(
@@ -764,10 +819,10 @@ class RefreshHeaderTest(unittest.TestCase):
         )
 
     def test_header_shows_query_and_mds_errors(self):
-        app = make_app()
+        app = make_tui()
         app.width, app.header = 200, mock.MagicMock()
-        app.query_error, app.mds_meta_error = "mgr down", "mds slow"
-        app.draw_header({ct.CLIENT_METADATA_KEY: {}})
+        app.query_error = "mgr down"
+        app.draw_header(snapshot({}, errors=("mds slow",)))
         self.assertTrue(
             app.header.addnstr.call_args_list[0]
             .args[2]
@@ -777,7 +832,7 @@ class RefreshHeaderTest(unittest.TestCase):
 
 class SortMenuKeysTest(unittest.TestCase):
     def setUp(self):
-        self.app = make_app(delay=10)
+        self.app = make_tui(delay=10)
 
     def press(self, *keys):
         for key in keys:
@@ -788,7 +843,7 @@ class SortMenuKeysTest(unittest.TestCase):
         self.assertIsNone(self.app.sort_row)
 
     def test_sort_option_picks_the_column_by_name(self):
-        self.assertEqual(make_app(sort="rsp").sort_column, "READ_IO_SPEED")
+        self.assertEqual(make_tui(sort="rsp").sort_column, "READ_IO_SPEED")
 
     def test_only_s_opens_the_menu_at_the_current_column(self):
         c = ct.curses
@@ -840,9 +895,8 @@ class SortMenuKeysTest(unittest.TestCase):
         )
         stats = {"version": ct.MGR_STATS_VERSION}
         with (
-            mock.patch.object(app, "perf_stats_query", return_value=stats),
-            mock.patch.object(app, "add_mds_client_metadata"),
-            mock.patch.object(app, "update_values", return_value={}),
+            mock.patch.object(app.collector, "collect", return_value=raw_sample(stats)),
+            mock.patch.object(app.deriver, "snapshot", return_value={}),
             mock.patch.object(app, "draw"),
         ):
             app.run_display()
@@ -863,9 +917,8 @@ class SortMenuKeysTest(unittest.TestCase):
         )
         stats = {"version": ct.MGR_STATS_VERSION}
         with (
-            mock.patch.object(app, "perf_stats_query", return_value=stats),
-            mock.patch.object(app, "add_mds_client_metadata"),
-            mock.patch.object(app, "update_values", return_value={}),
+            mock.patch.object(app.collector, "collect", return_value=raw_sample(stats)),
+            mock.patch.object(app.deriver, "snapshot", return_value={}),
             mock.patch.object(app, "draw_sort_menu") as menu,
             mock.patch.object(app, "draw_screen") as screen,
             mock.patch.object(ct.curses, "doupdate"),
@@ -944,16 +997,19 @@ class ClientValuesTest(unittest.TestCase):
 
 class RefreshClientsTest(unittest.TestCase):
     def test_rows_follow_the_sort_column(self):
-        app = make_app(delay=10)
+        app = make_tui(delay=10)
         clients = {
             f"client.{i}": metrics(OPENED_FILES=[files, 0])
             for i, files in enumerate((3, 1, 2), 1)
         }
         meta = {"valid_metrics": ALL_METRICS}
-        values = {
-            c: ct.client_values(meta, sample_values(m, CAP_HIT=hits))
-            for (c, m), hits in zip(clients.items(), (10.0, 90.0, 50.0))
-        }
+        snap = snapshot(
+            dict.fromkeys(clients, meta),
+            {
+                c: sample_values(m, CAP_HIT=hits)
+                for (c, m), hits in zip(clients.items(), (10.0, 90.0, 50.0))
+            },
+        )
         _, column_spans = ct.table_heading({})
         x_client_id = column_spans[ct.COL_CLIENT_ID][0]
         for column, order in (
@@ -964,8 +1020,8 @@ class RefreshClientsTest(unittest.TestCase):
                 app.sort_column = column
                 app.rows_pad = mock.Mock()
                 app.rows_pad.getyx.return_value = (0, 0)
-                texts = {c: ct.row_texts(c, meta, values[c]) for c in clients}
-                app.draw_rows(column_spans, values, texts)
+                texts = ct.table_texts(snap, app.sort_column, app.col_width)
+                app.draw_rows(column_spans, texts)
                 drawn = {
                     call.args[0]: call.args[2]
                     for call in app.rows_pad.addnstr.call_args_list
@@ -974,14 +1030,13 @@ class RefreshClientsTest(unittest.TestCase):
                 self.assertEqual([drawn[y] for y in range(3)], order)
 
     def test_idle_draws_a_dash_and_unreported_na(self):
-        app = make_app(delay=10)
+        app = make_tui(delay=10)
         meta = {"valid_metrics": [m for m in ALL_METRICS if m != "dentry_lease"]}
         _, column_spans = ct.table_heading({})
         app.rows_pad = mock.Mock()
         app.rows_pad.getyx.return_value = (0, 0)
-        values = {"client.1": ct.client_values(meta, sample_values())}
-        texts = {"client.1": ct.row_texts("client.1", meta, values["client.1"])}
-        app.draw_rows(column_spans, values, texts)
+        texts = ct.table_texts(snapshot({"client.1": meta}), app.sort_column, {})
+        app.draw_rows(column_spans, texts)
         drawn = {
             call.args[1]: call.args[2] for call in app.rows_pad.addnstr.call_args_list
         }
@@ -993,15 +1048,11 @@ class BuildTableTest(unittest.TestCase):
     ROOT = "/volumes/csi/csi-vol-e28ab21a-7aa5-4c04-a50a-aa30d5386b72/30bec677"
 
     def build_table(self, client_metadata):
-        """build_table() of clients with client_metadata; return the App, the
+        """build_table() of clients with client_metadata; return the Tui, the
         {x: text} drawn into each row and the pad widths."""
-        app = make_app()
+        app = make_tui()
         meta = {"valid_metrics": ALL_METRICS}
-        stats = {
-            ct.GLOBAL_METRICS_KEY: dict.fromkeys(client_metadata, metrics()),
-            ct.CLIENT_METADATA_KEY: {c: meta | m for c, m in client_metadata.items()},
-        }
-        values = dict.fromkeys(client_metadata, sample_values())
+        snap = snapshot({c: meta | m for c, m in client_metadata.items()})
         rows = {}
         with mock.patch.object(ct.curses, "newpad") as newpad:
             pad = newpad.return_value
@@ -1009,7 +1060,7 @@ class BuildTableTest(unittest.TestCase):
             pad.addnstr.side_effect = lambda y, x, text, n: rows.setdefault(
                 y, {}
             ).update({x: text[:n]})
-            app.build_table(stats, values)
+            app.build_table(snap)
         return app, rows, [c.args[1] for c in newpad.call_args_list]
 
     def test_columns_fit_their_longest_text(self):
@@ -1036,25 +1087,19 @@ class BuildTableTest(unittest.TestCase):
 
 class BatchTableTest(unittest.TestCase):
     def test_rows_sort_by_column_and_line_up_under_the_heading(self):
-        app = make_app(sort="rsp")
+        app = make_batch(sort="rsp")
         meta = {"valid_metrics": ALL_METRICS, "hostname": "h", "root": "/r"}
-        clients = ("client.1", "client.22", "client.3")
-        stats = {
-            ct.GLOBAL_METRICS_KEY: dict.fromkeys(clients, metrics()),
+        snap = snapshot(
             # client.3 reports no valid_metrics: its values are N/A, sorted last
-            ct.CLIENT_METADATA_KEY: {
-                "client.1": meta,
-                "client.22": meta,
-                "client.3": {},
+            {"client.1": meta, "client.22": meta, "client.3": {}},
+            {
+                "client.1": sample_values(READ_IO_SPEED=1.5),
+                "client.22": sample_values(READ_IO_SPEED=30.25),
+                "client.3": sample_values(),
             },
-        }
-        values = {
-            "client.1": sample_values(READ_IO_SPEED=1.5),
-            "client.22": sample_values(READ_IO_SPEED=30.25),
-            "client.3": sample_values(),
-        }
-        app.mds_meta_error = "mds slow"
-        lines = app.batch_table(stats, values)
+            errors=("mds slow",),
+        )
+        lines = app.batch_table(snap)
         self.assertEqual(
             lines[0], "Client(s): 3 - 0 FUSE, 0 kclient, 3 libcephfs - mds slow"
         )
@@ -1068,12 +1113,89 @@ class BatchTableTest(unittest.TestCase):
         self.assertEqual(heading, heading.rstrip())
 
 
+class BuildSnapshotTest(unittest.TestCase):
+    def test_rows_are_of_clients_with_metrics_counts_of_all(self):
+        stats = {
+            ct.GLOBAL_METRICS_KEY: {"client.4305": metrics()},
+            ct.CLIENT_METADATA_KEY: {
+                "client.4305": {"valid_metrics": ["cap_hit"], "mount_point": "/m"},
+                "client.9": {"kernel_version": "5.14"},
+            },
+        }
+        values = {"client.4305": sample_values()}
+        snap = ct.build_snapshot(raw_sample(stats, ("mds slow",)), values, 5.0)
+        self.assertEqual((snap.time, snap.interval), (1000.0, 5.0))
+        self.assertEqual(snap.counts, ct.ClientCounts(2, 1, 1, 0))
+        self.assertEqual(snap.errors, ("mds slow",))
+        (row,) = snap.clients
+        self.assertEqual((row.client_id, row.host, row.mount_root), (4305, None, None))
+        # IDLE: no cap lookups yet; None: not reported
+        self.assertIs(row.values["CAP_HIT"], ct.IDLE)
+        self.assertIsNone(row.values["READ_IO_SPEED"])
+
+
+class JsonLineTest(unittest.TestCase):
+    def line(self, sort="READ_IO_SPEED"):
+        meta = {"valid_metrics": ALL_METRICS, "hostname": "h\x1b.x", "root": "/r"}
+        snap = snapshot(
+            {
+                "client.1": meta,
+                "client.2": {"valid_metrics": ["read_io_sizes"]},
+                "client.3": meta,
+            },
+            {
+                "client.1": sample_values(READ_IO_SPEED=1.5),
+                "client.2": sample_values(READ_IO_SPEED=30.25),
+                "client.3": sample_values(READ_IO_SPEED=ct.IDLE),
+            },
+            errors=("mds slow",),
+        )
+        return ct.json_line(snap, sort)
+
+    def test_one_line_of_the_sample_rows_by_the_sort_column(self):
+        line = self.line()
+        self.assertNotIn("\n", line)
+        doc = json.loads(line)
+        self.assertEqual(
+            {k: v for k, v in doc.items() if k != "rows"},
+            {
+                "time": 1000.0,
+                "interval": None,
+                "sort": "rsp",
+                "clients": {"total": 3, "fuse": 0, "kclient": 0, "libcephfs": 3},
+                "errors": ["mds slow"],
+            },
+        )
+        self.assertEqual([r["client_id"] for r in doc["rows"]], [2, 1, 3])
+
+    def test_unreported_and_unknown_are_absent_idle_is_null(self):
+        rows = {r["client_id"]: r for r in json.loads(self.line())["rows"]}
+        self.assertEqual(
+            rows[2],
+            {"client_id": 2, "rtio": 0.0, "rsz": None, "rsp": 30.25, "rops": 0.0},
+        )
+        self.assertIsNone(rows[3]["rsp"])
+        self.assertEqual(
+            set(rows[1]), {"client_id", "host", "mount_root", *ct.SORT_KEYS}
+        )
+
+    def test_text_is_raw_and_json_escaped(self):
+        line = self.line()
+        self.assertTrue(line.isprintable())
+        rows = json.loads(line)["rows"]
+        self.assertEqual(rows[1]["host"], "h\x1b")
+
+    def test_column_names_do_not_clash_with_identity_fields(self):
+        self.assertFalse({"client_id", "host", "mount_root"} & set(ct.SORT_KEYS))
+
+
 class RunBatchTest(unittest.TestCase):
-    def run_batch(self, *answers, iterations=None):
+    def run_batch(self, *answers, iterations=None, json=False):
         """run_batch() over perf_stats_query() answers, ending when they run out: n is a
-        sample with a client, printed as table tn; NONE a sample with no clients; an
-        exception is raised. Return (stdout, stderr, [seconds of each exit_ev.wait()])."""
-        app = make_app(delay=7)
+        sample with a client, printed as table tn (JSON line {"n": n} with json); NONE a
+        sample with no clients; an exception is raised. Return (stdout, stderr,
+        [seconds of each exit_ev.wait()])."""
+        app = make_batch(delay=7, json=json)
         answers = list(answers)
         now = [1000.0]  # advanced by each exit_ev.wait()
 
@@ -1084,15 +1206,17 @@ class RunBatchTest(unittest.TestCase):
             if isinstance(answer, Exception):
                 raise answer
             clients = {} if answer == self.NONE else {"client.1": []}
-            return {"n": answer, ct.GLOBAL_METRICS_KEY: clients}
+            return raw_sample({"n": answer, ct.GLOBAL_METRICS_KEY: clients})
 
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.object(app, "perf_stats_query", side_effect=query),
-            mock.patch.object(app, "add_mds_client_metadata"),
-            mock.patch.object(app, "update_values", return_value={}),
+            mock.patch.object(app.collector, "collect", side_effect=query),
+            mock.patch.object(app.deriver, "snapshot", side_effect=lambda r: r.stats),
             mock.patch.object(
-                app, "batch_table", side_effect=lambda s, v: [f"t{s['n']}", "row"]
+                app, "batch_table", side_effect=lambda s: [f"t{s['n']}", "row"]
+            ),
+            mock.patch.object(
+                ct, "json_line", side_effect=lambda s, _: f'{{"n": {s["n"]}}}'
             ),
             mock.patch.object(ct.time, "monotonic", lambda: now[0]),
             mock.patch.object(
@@ -1103,7 +1227,7 @@ class RunBatchTest(unittest.TestCase):
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            app.run_batch(iterations)
+            app.run(iterations)
         return out.getvalue(), err.getvalue(), [c.args[0] for c in wait.call_args_list]
 
     NONE = "none"
@@ -1142,34 +1266,38 @@ class RunBatchTest(unittest.TestCase):
         self.assertEqual(err, "'fs perf stats' failed: down\n")
 
     def test_waits_longer_for_the_first_mds_metadata(self):
-        app = make_app()
+        app = make_batch()
         app.exit_ev.set()
-        app.run_batch(None)
-        self.assertEqual(app.mds_meta_fetch_wait, ct.BATCH_MDS_META_FETCH_WAIT)
+        app.run(None)
+        self.assertEqual(
+            app.collector.mds_meta_fetch_wait, ct.BATCH_MDS_META_FETCH_WAIT
+        )
         self.assertGreater(ct.BATCH_MDS_META_FETCH_WAIT, ct.MDS_META_FETCH_WAIT)
 
     def test_first_query_error_ends_the_tool(self):
         with self.assertRaises(ct.CommandError):
             self.run_batch(ct.CommandError("no mgr"), 2)
 
+    def test_json_prints_a_line_per_sample_and_errors_to_stderr(self):
+        out, err, _ = self.run_batch(
+            1, ct.CommandError("'fs perf stats' failed: down"), 3, json=True
+        )
+        self.assertEqual(out, '{"n": 1}\n{"n": 3}\n')
+        self.assertEqual(err, "'fs perf stats' failed: down\n")
 
-class SortClientsTest(unittest.TestCase):
+
+class SortRowsTest(unittest.TestCase):
     def test_highest_first_none_last_ties_in_order(self):
-        values = {
-            "client.1": {"CAP_HIT": 10.0},
-            "client.2": {"CAP_HIT": None},
-            "client.3": {"CAP_HIT": 90.0},
-            "client.4": {"CAP_HIT": 0.0},
-            "client.5": {"CAP_HIT": 10.0},
-            "client.6": {"CAP_HIT": ct.IDLE},
-        }
+        hits = (10.0, None, 90.0, 0.0, 10.0, ct.IDLE)
+        rows = [
+            ct.ClientRow(i, None, None, {"CAP_HIT": v}) for i, v in enumerate(hits, 1)
+        ]
         self.assertEqual(
-            ct.sort_clients(values, "CAP_HIT"),
-            ["client.3", "client.1", "client.5", "client.4", "client.6", "client.2"],
+            [r.client_id for r in ct.sort_rows(rows, "CAP_HIT")], [3, 1, 5, 4, 6, 2]
         )
 
     def test_no_clients(self):
-        self.assertEqual(ct.sort_clients({}, "CAP_HIT"), [])
+        self.assertEqual(ct.sort_rows((), "CAP_HIT"), [])
 
     def test_column_name(self):
         self.assertEqual(ct.sort_column_name("CAP_HIT"), "chit")
@@ -1203,16 +1331,16 @@ class HostNameTest(unittest.TestCase):
     def test_ip_hostname_is_kept_whole(self):
         self.assertEqual(ct.host_name({"hostname": "10.0.0.2"}), "10.0.0.2")
 
-    def test_nothing_known_is_na(self):
-        self.assertEqual(ct.host_name({"hostname": "localhost"}), "N/A")
-        self.assertEqual(ct.host_name({"valid_metrics": []}), "N/A")
+    def test_nothing_known_is_none(self):
+        self.assertIsNone(ct.host_name({"hostname": "localhost"}))
+        self.assertIsNone(ct.host_name({"valid_metrics": []}))
 
 
 class EscapeUnprintableTest(unittest.TestCase):
     def test_client_metadata_cannot_drive_the_terminal(self):
         # an OSC title change and a screen clear, as a malicious client could send
         meta = {"hostname": "h\x1b]0;pwned\x07", "root": "/r\x1b[2J\n\u200b"}
-        texts = ct.row_texts("client.1", meta, {})
+        texts = ct.row_texts(snapshot({"client.1": meta}).clients[0])
         self.assertEqual(texts[ct.COL_HOST], "h\\x1b]0;pwned\\x07")
         self.assertEqual(texts[ct.COL_MOUNT_ROOT], "/r\\x1b[2J\\n\\u200b")
         self.assertTrue(all(t.isprintable() for t in texts.values()))
@@ -1223,7 +1351,9 @@ class EscapeUnprintableTest(unittest.TestCase):
                 self.assertEqual(ct.escape_unprintable(text), text)
 
     def test_clients_line_escapes_errors(self):
-        line = ct.clients_line({}, ("MDS said\x1b[31m\nno", None))
+        line = ct.clients_line(
+            ct.ClientCounts(0, 0, 0, 0), ("MDS said\x1b[31m\nno", None)
+        )
         self.assertEqual(
             line,
             "Client(s): 0 - 0 FUSE, 0 kclient, 0 libcephfs - MDS said\\x1b[31m\\nno",
@@ -1271,7 +1401,7 @@ class SessionIpTest(unittest.TestCase):
 
 class AddMdsClientMetadataTest(unittest.TestCase):
     def setUp(self):
-        self.app = make_app()
+        self.app = make_collector()
         self.now = 1000.0
         patcher = mock.patch.object(ct.time, "monotonic", lambda: self.now)
         patcher.start()
@@ -1439,9 +1569,41 @@ class AddMdsClientMetadataTest(unittest.TestCase):
         self.assertEqual(self.app.mds_meta_seen, {"client.1"})
 
 
+class CollectTest(unittest.TestCase):
+    def test_query_with_mds_metadata_and_its_error(self):
+        collector = make_collector()
+        stats = {
+            ct.GLOBAL_METRICS_KEY: {"client.1": metrics()},
+            ct.CLIENT_METADATA_KEY: {"client.1": {}},
+        }
+
+        def add_mds_client_metadata(stats_json):
+            stats_json[ct.CLIENT_METADATA_KEY]["client.1"]["hostname"] = "h1"
+            collector.mds_meta_error = "mds slow"
+
+        with (
+            mock.patch.object(collector, "perf_stats_query", return_value=stats),
+            mock.patch.object(
+                collector, "add_mds_client_metadata", add_mds_client_metadata
+            ),
+            mock.patch.object(ct.time, "time", return_value=5.0),
+        ):
+            raw = collector.collect()
+        self.assertEqual(raw, ct.RawSample(5.0, stats, ("mds slow",)))
+        self.assertEqual(
+            raw.stats[ct.CLIENT_METADATA_KEY]["client.1"]["hostname"], "h1"
+        )
+
+    def test_no_error_is_no_errors(self):
+        collector = make_collector()
+        stats = {ct.GLOBAL_METRICS_KEY: {}, ct.CLIENT_METADATA_KEY: {}}
+        with mock.patch.object(collector, "perf_stats_query", return_value=stats):
+            self.assertEqual(collector.collect().errors, ())
+
+
 class FetchMdsClientMetadataTest(unittest.TestCase):
     def setUp(self):
-        self.app = make_app(id="watcher")
+        self.app = make_collector(id="watcher")
         fs_dump = {
             "filesystems": [
                 {
@@ -1539,6 +1701,7 @@ class CliTest(unittest.TestCase):
     def test_iterations_need_batch_and_a_positive_count(self):
         for args, message in (
             (("-n", "2"), "-n/--iterations requires -b/--batch"),
+            (("--json",), "--json requires -b/--batch"),
             (("-b", "-n", "0"), "argument -n/--iterations: 0 is not a positive"),
         ):
             with self.subTest(args=args):

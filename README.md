@@ -152,7 +152,8 @@ always matches the installed version. `--print-completion` also takes `zsh`,
 - **`cephfs/cephfs-hog-watch`**: Live per-client view of CephFS load, to
   find the clients hogging the cluster: throughput, read, write and metadata
   ops/s, latencies, inode cache size, and recent cap and dentry lease hit
-  rates. `-b` prints the table to stdout every refresh, like `top -b`.
+  rates. `-b` prints the table to stdout every refresh, like `top -b`;
+  `-b --json` prints each sample as a JSON line (JSONL) instead.
   Ceph v17.2.5 only. Has its roots in trying to fix that release's broken
   `cephfs-top`.
 - **`cephfs/mds-ops-pretty.py`**: Readable MDS ops (`dump_ops_in_flight`,

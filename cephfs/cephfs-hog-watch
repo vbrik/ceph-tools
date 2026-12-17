@@ -21,6 +21,7 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, wait
+from dataclasses import asdict, dataclass
 from threading import Event, Thread
 from typing import NamedTuple
 
@@ -62,7 +63,7 @@ MDS_META_FETCH_INTERVAL = 10
 MDS_META_FETCH_WAIT = 1
 # the same for --batch: no keys to keep responsive, and -b -n 1 prints only one table
 BATCH_MDS_META_FETCH_WAIT = COMMAND_TIMEOUT
-# seconds between --batch queries while the first sample has no clients (run_batch)
+# seconds between --batch queries while the first sample has no clients (Batch.run)
 EMPTY_FIRST_SAMPLE_RETRY = 1
 
 # metadata provided by mgr/stats
@@ -414,20 +415,130 @@ def client_values(client_meta, values):
     }
 
 
+# Data flows in three stages, a class each: Collector gathers a RawSample ('fs perf
+# stats' with MDS metadata merged in), Deriver derives a Snapshot from it, and Tui or
+# Batch renders that (curses, the --batch table or --json). Each stage keeps its own
+# state, and renderers read only Snapshots.
+
+
+@dataclass(frozen=True)
+class RawSample:
+    """What one collection gathered, as the cluster sent it."""
+
+    time: float  # Unix time of the query
+    stats: dict  # 'fs perf stats' answer, MDS metadata merged into its client_metadata
+    errors: tuple[str, ...]  # what went wrong gathering MDS metadata, short of failing
+
+
+@dataclass(frozen=True)
+class ClientCounts:
+    """Clients by kind, as the header counts them."""
+
+    total: int
+    fuse: int
+    kclient: int
+    libcephfs: int
+
+
+@dataclass(frozen=True)
+class ClientRow:
+    """A client's derived data; None marks an unknown host or mount root."""
+
+    client_id: int  # e.g. 4305 of client.4305
+    host: str | None  # host_name()
+    mount_root: str | None
+    values: dict  # client_values(): {column key: value, IDLE, or None (N/A)}
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Everything a renderer shows of one sample. Text is raw: renderers escape it."""
+
+    time: float  # Unix time of the sample
+    interval: float | None  # T of the LAST_UPDATE values; None until two samples
+    counts: ClientCounts
+    errors: tuple[str, ...]  # what went wrong collecting it, short of failing
+    clients: tuple[ClientRow, ...]  # in 'fs perf stats' order
+
+
+def client_counts(client_metadata):
+    """Return the ClientCounts of {client_id: metadata}: FUSE clients send a mount_point,
+    kernel ones a kernel_version, libcephfs ones neither."""
+    total = len(client_metadata)
+    fuse = sum(CLIENT_METADATA_MOUNT_POINT_KEY in m for m in client_metadata.values())
+    kclient = sum("kernel_version" in m for m in client_metadata.values())
+    return ClientCounts(total, fuse, kclient, total - fuse - kclient)
+
+
+def build_snapshot(raw, values, interval):
+    """Return the Snapshot of RawSample raw, values and interval from
+    Deriver.update_values().
+
+    Counts are of every client with metadata, rows of every client with metrics:
+    mgr/stats can hold metadata of a client it has no metrics of.
+    """
+    client_metadata = raw.stats[CLIENT_METADATA_KEY]
+    return Snapshot(
+        time=raw.time,
+        interval=interval,
+        counts=client_counts(client_metadata),
+        errors=raw.errors,
+        clients=tuple(
+            ClientRow(
+                client_id=int(client_id.split(".")[1]),
+                host=host_name(meta),
+                mount_root=meta.get(CLIENT_METADATA_MOUNT_ROOT_KEY),
+                values=client_values(meta, values[client_id]),
+            )
+            for client_id in raw.stats[GLOBAL_METRICS_KEY]
+            for meta in (client_metadata[client_id],)
+        ),
+    )
+
+
+def json_line(snapshot, sort_column):
+    """Return the --json line of snapshot, rows sorted by sort_column (sort_rows()).
+
+    A row has client_id, host, mount_root and a field per column named as the table
+    heading names it. A field the client does not report or that is unknown is absent;
+    an IDLE one is null. json.dumps escapes control characters, so text is not escaped.
+    """
+
+    def row_json(row):
+        fields = {
+            "client_id": row.client_id,
+            "host": row.host,
+            "mount_root": row.mount_root,
+            **{col.name: row.values[col.key] for col in COLUMNS},
+        }
+        return {k: None if v is IDLE else v for k, v in fields.items() if v is not None}
+
+    return json.dumps(
+        {
+            "time": snapshot.time,
+            "interval": snapshot.interval,
+            "sort": sort_column_name(sort_column),
+            "clients": asdict(snapshot.counts),
+            "errors": list(snapshot.errors),
+            "rows": [row_json(r) for r in sort_rows(snapshot.clients, sort_column)],
+        }
+    )
+
+
 def cell_text(value):
     """Return the table text of a client_values() value."""
     return "N/A" if value is None else f"{value}"
 
 
-def sort_clients(values_by_client, column):
-    """Return the client ids of {client_id: client_values()} by column, highest first,
-    then IDLE, then N/A; ties keep their order."""
+def sort_rows(rows, column):
+    """Return ClientRows by their column value, highest first, then IDLE, then N/A; ties
+    keep their order."""
 
-    def key(client_id):
-        value = values_by_client[client_id][column]
+    def key(row):
+        value = row.values[column]
         return (value is None, value is IDLE, 0 if value in (None, IDLE) else -value)
 
-    return sorted(values_by_client, key=key)
+    return sorted(rows, key=key)
 
 
 def sort_column_name(column):
@@ -657,8 +768,8 @@ def text_cells(text):
 
 
 def host_name(client_meta):
-    """Return the host column text for a client: its hostname without the domain, else
-    (no hostname, or a localhost one) its IP, else N/A."""
+    """Return the host of a client: its hostname without the domain, else (no hostname,
+    or a localhost one) its IP, else None."""
     hostname = client_meta.get(CLIENT_METADATA_HOSTNAME_KEY, "")
     try:
         ipaddress.ip_address(hostname)
@@ -667,7 +778,7 @@ def host_name(client_meta):
         short = hostname.split(".")[0]
     if short and short.lower() not in LOCALHOST_NAMES:
         return short
-    return client_meta.get(CLIENT_METADATA_IP_KEY, "N/A")
+    return client_meta.get(CLIENT_METADATA_IP_KEY)
 
 
 def format_row(texts, column_spans):
@@ -678,22 +789,16 @@ def format_row(texts, column_spans):
     ).rstrip()
 
 
-def clients_line(client_metadata, errors):
-    """Return the header line of client counts by kind, followed by the errors that are
+def clients_line(counts, errors):
+    """Return the header line of ClientCounts counts, followed by the errors that are
     not None."""
-    num_clients = len(client_metadata)
-    num_mounts = sum(
-        CLIENT_METADATA_MOUNT_POINT_KEY in m for m in client_metadata.values()
-    )
-    num_kclients = sum("kernel_version" in m for m in client_metadata.values())
-    num_libs = num_clients - (num_mounts + num_kclients)
     # errors carry daemon text, e.g. an MDS's 'session ls' error
     return escape_unprintable(
         " - ".join(
             [
                 (
-                    f"Client(s): {num_clients} - {num_mounts} FUSE, "
-                    f"{num_kclients} kclient, {num_libs} libcephfs"
+                    f"Client(s): {counts.total} - {counts.fuse} FUSE, "
+                    f"{counts.kclient} kclient, {counts.libcephfs} libcephfs"
                 ),
                 *(e for e in errors if e),
             ]
@@ -701,59 +806,95 @@ def clients_line(client_metadata, errors):
     )
 
 
-def row_texts(client_id, client_meta, values):
-    """Return {column: text} of a client's table row, values its client_values()."""
+def row_texts(row):
+    """Return {column: text} of a ClientRow's table row."""
     return {
-        COL_CLIENT_ID: client_id.split(".")[1],
-        **{col: cell_text(value) for col, value in values.items()},
-        COL_HOST: escape_unprintable(host_name(client_meta)),
-        COL_MOUNT_ROOT: escape_unprintable(
-            client_meta.get(CLIENT_METADATA_MOUNT_ROOT_KEY, "N/A")
-        ),
+        COL_CLIENT_ID: str(row.client_id),
+        **{col: cell_text(value) for col, value in row.values.items()},
+        COL_HOST: escape_unprintable(cell_text(row.host)),
+        COL_MOUNT_ROOT: escape_unprintable(cell_text(row.mount_root)),
     }
 
 
-class App:
-    def __init__(self, args):
-        self.rados = None
-        self.stdscr = None  # curses instance
-        self.client_name = args.id
-        self.refresh_interval_secs = args.delay
-        self.exit_ev = Event()
-        self.cephfs = None
-        self.mgr_stats_period = DEFAULT_MGR_STATS_PERIOD
-        self.last_global_metrics = (
-            None  # mgr/stats sample the values were last computed on
-        )
+def table_texts(snapshot, sort_column, col_width):
+    """Return the row_texts() of snapshot's clients by sort_column, and widen
+    col_width ({column: cells}) to fit."""
+    texts = [row_texts(r) for r in sort_rows(snapshot.clients, sort_column)]
+    for row in texts:
+        for col, text in row.items():
+            col_width[col] = max(col_width.get(col, 0), text_cells(text))
+    return texts
+
+
+class Deriver:
+    """The derive stage: turns query answers into Snapshots, holding the counter state
+    LAST_UPDATE values are changes of."""
+
+    def __init__(self, mgr_stats_period):
+        self.mgr_stats_period = mgr_stats_period
+        self.last_global_metrics = None  # mgr/stats sample values were last computed on
         self.values_change_time = None  # when that sample first appeared
         self.last_query_time = None  # of the last update_values() call
         self.value_state = {}
         self.values = {}
+        self.values_interval = None  # update_values() interval of self.values
+
+    def update_values(self, stats_json):
+        """Return (calc_values(), interval) for the latest mgr/stats update, interval the
+        seconds its LAST_UPDATE values are over: None for the first sample, which has no
+        previous one to change from.
+
+        mgr/stats updates once per mgr_stats_period, so a shorter refresh mostly gets
+        the same sample again: keep the last values until the sample changes. A changed
+        sample holds the mgr updates since the previous query, so its change is over the
+        time since that query, at least one period: one update can be up to a period
+        old. Not the time since the last change: an unchanged sample means no activity,
+        so after an idle stretch the change still happened within one period. Without a
+        change for two periods every client is idle: LAST_UPDATE values of no change.
+        A report the mgr misses makes one rate up to 2x too high. A refresh that is not
+        a multiple of the period catches a varying number of updates, so its rates
+        swing around the true one (-d 7 over 5 s updates: about 0.7x, then 1.4x).
+        """
+        now = time.monotonic()
+        since_query = 0 if self.last_query_time is None else now - self.last_query_time
+        self.last_query_time = now
+        metrics = stats_json[GLOBAL_METRICS_KEY]
+        if metrics == self.last_global_metrics:
+            if now - self.values_change_time > 2 * self.mgr_stats_period:
+                period = self.mgr_stats_period
+                return calc_values(metrics, {}, period)[0], period
+            return self.values, self.values_interval
+        duration = max(self.mgr_stats_period, since_query)
+        self.values, self.value_state = calc_values(metrics, self.value_state, duration)
+        self.values_interval = None if self.last_global_metrics is None else duration
+        self.values_change_time = now
+        self.last_global_metrics = metrics
+        return self.values, self.values_interval
+
+    def snapshot(self, raw):
+        """Return the Snapshot of RawSample raw; see update_values()."""
+        values, interval = self.update_values(raw.stats)
+        return build_snapshot(raw, values, interval)
+
+
+class Collector:
+    """The collect stage: the cluster connection, and the cache of MDS client metadata
+    that fills in what mgr/stats loses."""
+
+    def __init__(self, client_name):
+        self.rados = None
+        self.cephfs = None
+        self.client_name = client_name
+        self.mgr_stats_period = DEFAULT_MGR_STATS_PERIOD
         self.mds_client_meta = {}
         self.mds_meta_seen = set()
         self.mds_meta_fetch = None  # (Future, clients it was started for, start time)
         self.mds_meta_next_fetch = 0
         self.mds_meta_fetch_wait = MDS_META_FETCH_WAIT
         self.mds_meta_error = None
-        self.query_error = None  # why the last 'fs perf stats' query failed
-        self.height = self.width = 0  # of the terminal, as of the last blank_screen()
-        self.voff, self.hoff = 0, 0  # client table scroll offsets: rows, columns
-        self.heading_pad = self.rows_pad = None  # client table heading and rows pads
-        self.table_size = (
-            None  # (rows, columns) of the drawn client table; None if not drawn
-        )
-        # widest text seen per row_texts() column, in cells, so columns never shrink
-        self.col_width = {}
-        self.sort_column = SORT_KEYS[args.sort]
-        self.sort_row = (
-            None  # selected COLUMNS row while the 's' menu is shown, else None
-        )
-        self.menu_off = 0  # first COLUMNS row shown
 
-    def handle_signal(self, signum, _):
-        self.exit_ev.set()
-
-    def init(self):
+    def connect(self):
+        """Connect to the cluster, check it runs mgr/stats and read mgr_stats_period."""
         try:
             r_rados = rados.Rados(rados_id=self.client_name)
             r_rados.conf_read_file()  # $CEPH_CONF, else /etc/ceph/ceph.conf, ...
@@ -773,8 +914,6 @@ class App:
             raise ToolError(f"error initializing libcephfs: {e}")
         self.verify_perf_stats_support()
         self.mgr_stats_period = self.read_mgr_stats_period()
-        signal.signal(signal.SIGTERM, self.handle_signal)
-        signal.signal(signal.SIGINT, self.handle_signal)
 
     def fini(self):
         if self.mds_meta_fetch and not self.mds_meta_fetch[0].done():
@@ -786,21 +925,6 @@ class App:
         if self.rados:
             self.rados.shutdown()
             self.rados = None
-
-    def setup_curses(self, win):
-        self.stdscr = win
-        curses.use_default_colors()
-        curses.start_color()
-        try:
-            curses.curs_set(0)
-        except curses.error:
-            # If the terminal do not support the visibility
-            # requested it will raise an exception
-            pass
-        curses.mousemask(curses.BUTTON4_PRESSED | BUTTON5_PRESSED)
-        # no wait after each wheel event to see if it is part of a click
-        curses.mouseinterval(0)
-        self.run_display()
 
     def verify_perf_stats_support(self):
         modules = json_command(self.rados.mon_command, prefix="mgr module ls")
@@ -834,6 +958,14 @@ class App:
         stats = json_command(self.rados.mgr_command, prefix="fs perf stats")
         check_perf_stats(stats)
         return stats
+
+    def collect(self):
+        """Return a RawSample: perf_stats_query() with add_mds_client_metadata(). Raise
+        as perf_stats_query() does."""
+        stats_json = self.perf_stats_query()
+        self.add_mds_client_metadata(stats_json)
+        errors = tuple(e for e in (self.mds_meta_error,) if e)
+        return RawSample(time.time(), stats_json, errors)
 
     def add_mds_client_metadata(self, stats_json):
         """Merge client metadata from MDS 'session ls' into stats_json.
@@ -950,34 +1082,47 @@ class App:
         error = f"MDS session ls failed ({'; '.join(errors)})" if errors else None
         return answers, error
 
-    def update_values(self, stats_json):
-        """Return calc_values() for the latest mgr/stats update.
 
-        mgr/stats updates once per mgr_stats_period, so a shorter refresh mostly gets
-        the same sample again: keep the last values until the sample changes. A changed
-        sample holds the mgr updates since the previous query, so its change is over the
-        time since that query, at least one period: one update can be up to a period
-        old. Not the time since the last change: an unchanged sample means no activity,
-        so after an idle stretch the change still happened within one period. Without a
-        change for two periods every client is idle: LAST_UPDATE values of no change.
-        A report the mgr misses makes one rate up to 2x too high. A refresh that is not
-        a multiple of the period catches a varying number of updates, so its rates
-        swing around the true one (-d 7 over 5 s updates: about 0.7x, then 1.4x).
-        """
-        now = time.monotonic()
-        since_query = 0 if self.last_query_time is None else now - self.last_query_time
-        self.last_query_time = now
-        metrics = stats_json[GLOBAL_METRICS_KEY]
-        if metrics == self.last_global_metrics:
-            if now - self.values_change_time > 2 * self.mgr_stats_period:
-                return calc_values(metrics, {}, self.mgr_stats_period)[0]
-            return self.values
-        self.values, self.value_state = calc_values(
-            metrics, self.value_state, max(self.mgr_stats_period, since_query)
+class Tui:
+    """The render stage as the interactive curses view: queries every refresh interval
+    and draws each Snapshot, scrolled and sorted by keys."""
+
+    def __init__(self, args, collector, deriver, exit_ev):
+        self.collector = collector
+        self.deriver = deriver
+        self.exit_ev = exit_ev
+        self.refresh_interval_secs = args.delay
+        self.stdscr = None  # curses instance
+        self.query_error = None  # why the last 'fs perf stats' query failed
+        self.height = self.width = 0  # of the terminal, as of the last blank_screen()
+        self.voff, self.hoff = 0, 0  # client table scroll offsets: rows, columns
+        self.heading_pad = self.rows_pad = None  # client table heading and rows pads
+        self.table_size = (
+            None  # (rows, columns) of the drawn client table; None if not drawn
         )
-        self.values_change_time = now
-        self.last_global_metrics = metrics
-        return self.values
+        # widest text seen per row_texts() column, in cells, so columns never shrink
+        self.col_width = {}
+        self.sort_column = SORT_KEYS[args.sort]
+        self.sort_row = (
+            None  # selected COLUMNS row while the 's' menu is shown, else None
+        )
+        self.menu_off = 0  # first COLUMNS row shown
+
+    def run(self, win):
+        """Set up curses on win, as curses.wrapper() calls it, and run_display()."""
+        self.stdscr = win
+        curses.use_default_colors()
+        curses.start_color()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            # If the terminal do not support the visibility
+            # requested it will raise an exception
+            pass
+        curses.mousemask(curses.BUTTON4_PRESSED | BUTTON5_PRESSED)
+        # no wait after each wheel event to see if it is part of a click
+        curses.mouseinterval(0)
+        self.run_display()
 
     def draw_row(self, texts, column_spans, y):
         """Draw row y of self.rows_pad: a client's row_texts()."""
@@ -985,52 +1130,33 @@ class App:
             x, width = column_spans[col]
             self.rows_pad.addnstr(y, x, text, width - len(COLUMN_GAP))
 
-    def draw_rows(self, column_spans, values, texts):
-        """Draw a row per client of {client_id: row_texts()} into self.rows_pad, sorted
-        by self.sort_column over {client_id: client_values()}; return the column each
-        row ends at."""
+    def draw_rows(self, column_spans, texts):
+        """Draw a row per row_texts() of texts into self.rows_pad, in order; return the
+        column each row ends at."""
         ends = []
-        for y, client_id in enumerate(sort_clients(values, self.sort_column)):
+        for y, row in enumerate(texts):
             try:
-                self.draw_row(texts[client_id], column_spans, y)
+                self.draw_row(row, column_spans, y)
             except curses.error:
                 # a row wider than build_table() allows for must not hide the rest
                 pass
             ends.append(self.rows_pad.getyx()[1])
         return ends
 
-    def table_texts(self, stats_json, values):
-        """Return ({client_id: client_values()}, {client_id: row_texts()}) of the clients
-        in stats_json, values from update_values(), and widen self.col_width to fit."""
-        client_metadata = stats_json[CLIENT_METADATA_KEY]
-        shown = {
-            client_id: client_values(client_metadata[client_id], values[client_id])
-            for client_id in stats_json[GLOBAL_METRICS_KEY]
-        }
-        texts = {
-            client_id: row_texts(client_id, client_metadata[client_id], row)
-            for client_id, row in shown.items()
-        }
-        for row in texts.values():
-            for col, text in row.items():
-                self.col_width[col] = max(self.col_width.get(col, 0), text_cells(text))
-        return shown, texts
-
-    def build_table(self, stats_json, values):
-        """Draw the client table heading and rows whole into pads, for show_table(), from
-        update_values(), and set self.table_size. Every column is as wide as its widest
+    def build_table(self, snapshot):
+        """Draw the client table heading and rows of snapshot whole into pads, for
+        show_table(), and set self.table_size. Every column is as wide as its widest
         text so far, the heading too, so it sizes the pads."""
-        clients = stats_json[GLOBAL_METRICS_KEY]
-        shown, texts = self.table_texts(stats_json, values)
+        texts = table_texts(snapshot, self.sort_column, self.col_width)
         title, column_spans = table_heading(self.col_width)
         # the spare column keeps writes off a pad's bottom-right cell, which raises
         # curses.error
         pad_width = len(title) + 1
         self.heading_pad = curses.newpad(1, pad_width)
         self.heading_pad.addstr(0, 0, title, curses.A_STANDOUT | curses.A_BOLD)
-        self.rows_pad = curses.newpad(max(1, len(clients)), pad_width)
-        row_ends = self.draw_rows(column_spans, shown, texts)
-        self.table_size = (len(clients), max([len(title)] + row_ends))
+        self.rows_pad = curses.newpad(max(1, len(texts)), pad_width)
+        row_ends = self.draw_rows(column_spans, texts)
+        self.table_size = (len(texts), max([len(title)] + row_ends))
 
     def show_table(self, key):
         """Show below the header the part of the table pads that the scroll offsets, moved by
@@ -1048,11 +1174,9 @@ class App:
             self.voff, self.hoff, HEADER_LINES + 1, 0, self.height - 1, view_cols - 1
         )
 
-    def draw_header(self, stats_json):
+    def draw_header(self, snapshot):
         hlen = self.width - 2
-        line = clients_line(
-            stats_json[CLIENT_METADATA_KEY], (self.query_error, self.mds_meta_error)
-        )
+        line = clients_line(snapshot.counts, (self.query_error, *snapshot.errors))
         self.header.addnstr(0, 0, line, hlen)
         self.header.addnstr(
             1,
@@ -1062,8 +1186,8 @@ class App:
             curses.A_DIM,
         )
 
-    def draw(self, stats_json, values, key, fresh):
-        """Draw the screen from stats_json, scrolling the client table by key.
+    def draw(self, snapshot, key, fresh):
+        """Draw the screen from snapshot, scrolling the client table by key.
 
         The table pads are built only for a fresh sample or a new sort column (see
         handle_sort_key()): building every client's row takes longer than key repeat
@@ -1078,7 +1202,7 @@ class App:
             curses.doupdate()
             return
         if self.table_size is None or scroll_steps(key, 1) == (0, 0):
-            self.draw_screen(stats_json, values, key)
+            self.draw_screen(snapshot, key)
         if self.table_size is not None and self.height >= HEADER_LINES + 2:
             try:
                 self.show_table(key)
@@ -1101,7 +1225,7 @@ class App:
         """Draw the 's' menu: the columns, scrolled to keep the selected row (reversed) in
         view, and how the selected one is computed."""
         self.blank_screen(key)
-        period = f"{self.mgr_stats_period:g}"
+        period = f"{self.deriver.mgr_stats_period:g}"
         view = max(1, self.height - 7)  # 4 lines above the list, 3 below
         # move the list only as far as the selected row needs
         self.menu_off = scroll(
@@ -1176,8 +1300,8 @@ class App:
             drow = scroll_steps(key, len(COLUMNS))[0]
             self.sort_row = scroll(self.sort_row, drow, len(COLUMNS), 1)
 
-    def draw_screen(self, stats_json, values, key):
-        """Draw the header from stats_json, and build the client table pads for
+    def draw_screen(self, snapshot, key):
+        """Draw the header from snapshot, and build the client table pads for
         show_table() unless they are built (self.table_size)."""
         self.blank_screen(key)
         # getch() refreshes stdscr first: done now, that cannot paint over the windows below
@@ -1186,11 +1310,11 @@ class App:
             return
         try:
             self.header = curses.newwin(HEADER_LINES, self.width - 1, 0, 0)
-            self.draw_header(stats_json)
+            self.draw_header(snapshot)
             self.header.noutrefresh()
             # the pads do not depend on the terminal size: a resize reuses them
             if self.table_size is None and self.height >= HEADER_LINES + 2:
-                self.build_table(stats_json, values)
+                self.build_table(snapshot)
         except curses.error:
             # e.g. the terminal shrank while drawing; the next draw retries
             pass
@@ -1204,23 +1328,22 @@ class App:
         """
         key = -1  # getch() for "no key"
         next_query = 0
-        stats_json = values = None
+        snapshot = None
         while not self.exit_ev.is_set():
             fresh = time.monotonic() >= next_query
             if fresh:
                 try:
-                    stats_json = self.perf_stats_query()
+                    raw = self.collector.collect()
                 except CommandError as e:
-                    if stats_json is None:
+                    if snapshot is None:
                         raise
                     self.query_error, fresh = f"{e} (showing the last sample)", False
                 else:
                     self.query_error = None
-                    self.add_mds_client_metadata(stats_json)
-                    values = self.update_values(stats_json)
+                    snapshot = self.deriver.snapshot(raw)
                 # timed from the end of the query, so a slow mgr is not queried back to back
                 next_query = time.monotonic() + self.refresh_interval_secs
-            self.draw(stats_json, values, key, fresh)
+            self.draw(snapshot, key, fresh)
             # querying on a key would hammer the mgr while one is held
             # ceil: waking early would redraw the old sample, then query right after
             self.stdscr.timeout(
@@ -1233,23 +1356,34 @@ class App:
                 return
             self.handle_sort_key(key)
 
-    def batch_table(self, stats_json, values):
-        """Return the lines --batch prints for a sample, values from update_values(): the
-        clients line, the table heading and a row per client by self.sort_column."""
-        shown, texts = self.table_texts(stats_json, values)
+
+class Batch:
+    """The render stage as --batch: prints each Snapshot as a table or a JSON line."""
+
+    def __init__(self, args, collector, deriver, exit_ev):
+        self.collector = collector
+        self.deriver = deriver
+        self.exit_ev = exit_ev
+        self.refresh_interval_secs = args.delay
+        self.sort_column = SORT_KEYS[args.sort]
+        self.json = args.json  # print json_line()s
+        # widest text seen per row_texts() column, so columns never shrink
+        self.col_width = {}
+
+    def batch_table(self, snapshot):
+        """Return the lines --batch prints for snapshot: the clients line, the table
+        heading and a row per client by self.sort_column."""
+        texts = table_texts(snapshot, self.sort_column, self.col_width)
         heading, column_spans = table_heading(self.col_width)
         return [
-            clients_line(stats_json[CLIENT_METADATA_KEY], (self.mds_meta_error,)),
+            clients_line(snapshot.counts, snapshot.errors),
             heading.rstrip(),
-            *(
-                format_row(texts[c], column_spans)
-                for c in sort_clients(shown, self.sort_column)
-            ),
+            *(format_row(row, column_spans) for row in texts),
         ]
 
-    def run_batch(self, iterations):
-        """Print a table every refresh interval, blank-line separated, until a signal or,
-        if iterations is not None, after that many tables.
+    def run(self, iterations):
+        """Print a table every refresh interval, blank-line separated, or with --json a
+        json_line(), until a signal or, if iterations is not None, after that many.
 
         A failed query ends the tool only before the first table: later, it goes to
         stderr and that interval prints no table, so stdout holds only fresh samples.
@@ -1262,28 +1396,31 @@ class App:
         """
         printed = 0
         retry_until = None
-        self.mds_meta_fetch_wait = BATCH_MDS_META_FETCH_WAIT
+        self.collector.mds_meta_fetch_wait = BATCH_MDS_META_FETCH_WAIT
         while not self.exit_ev.is_set():
             try:
-                stats_json = self.perf_stats_query()
+                raw = self.collector.collect()
             except CommandError as e:
                 if not printed:
                     raise
                 print(e, file=sys.stderr, flush=True)
             else:
-                if not (printed or stats_json[GLOBAL_METRICS_KEY]):
+                if not (printed or raw.stats[GLOBAL_METRICS_KEY]):
                     now = time.monotonic()
-                    retry_until = retry_until or now + 2 * self.mgr_stats_period
+                    retry_until = retry_until or now + 2 * self.deriver.mgr_stats_period
                     if now < retry_until:
                         self.exit_ev.wait(EMPTY_FIRST_SAMPLE_RETRY)
                         continue
-                self.add_mds_client_metadata(stats_json)
-                lines = self.batch_table(stats_json, self.update_values(stats_json))
-                print(*([""] if printed else []), *lines, sep="\n", flush=True)
+                snapshot = self.deriver.snapshot(raw)
+                if self.json:
+                    print(json_line(snapshot, self.sort_column), flush=True)
+                else:
+                    lines = self.batch_table(snapshot)
+                    print(*([""] if printed else []), *lines, sep="\n", flush=True)
                 printed += 1
                 if printed == iterations:
                     return
-            # timed from the end of the query, as in run_display()
+            # timed from the end of the query, as in Tui.run_display()
             self.exit_ev.wait(self.refresh_interval_secs)
 
 
@@ -1311,7 +1448,14 @@ if __name__ == "__main__":
         "is computed. q or Esc closes the menu, or quits. Select text with Shift+drag. "
         "With -b, print the table to stdout every refresh instead, like top -b; its "
         "first table has no rates (they need two samples), so -b -n 2 is the shortest "
-        "run with them if -d is at least the mgr_stats_period (5 s by default). The Ceph config is read from /etc/ceph/ceph.conf, or from the file named by CEPH_CONF.",
+        "run with them if -d is at least the mgr_stats_period (5 s by default). "
+        "With -b --json, print each sample as a JSON line (JSONL) instead: time (Unix "
+        "s), interval (s the rates are over, null on the first sample), sort, clients "
+        "(counts by kind), errors, and rows by the sort column, each with client_id, "
+        "host, mount_root and a field per column named as in the table heading; a field "
+        "the client does not report or that is unknown is absent, an idle one ('-' in "
+        "the table) null. The Ceph config is read from /etc/ceph/ceph.conf, or from the "
+        "file named by CEPH_CONF.",
     )
     parser.add_argument(
         "--id",
@@ -1337,29 +1481,40 @@ if __name__ == "__main__":
         "-b",
         "--batch",
         action="store_true",
-        help="Print the table to stdout every refresh instead of the interactive view",
+        help="Print each sample to stdout every refresh instead of the interactive view",
     )
     parser.add_argument(
         "-n",
         "--iterations",
         type=positive_int,
         metavar="N",
-        help="With -b, exit after N tables (default: run until interrupted)",
+        help="With -b, exit after N samples (default: run until interrupted)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="With -b, print each sample as a JSON line instead of a table",
     )
 
     args = parser.parse_args()
     if args.iterations is not None and not args.batch:
         parser.error("-n/--iterations requires -b/--batch")
+    if args.json and not args.batch:
+        parser.error("--json requires -b/--batch")
     # Esc waits this long (ms) to tell itself from an arrow key's escape sequence; the
     # 1 s default makes Esc feel dead. Set before initscr; ESCDELAY in the env wins.
     os.environ.setdefault("ESCDELAY", "100")
-    app = App(args)
+    exit_ev = Event()
+    collector = Collector(args.id)
     try:
-        app.init()
+        collector.connect()
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, lambda *_: exit_ev.set())
+        deriver = Deriver(collector.mgr_stats_period)
         if args.batch:
-            app.run_batch(args.iterations)
+            Batch(args, collector, deriver, exit_ev).run(args.iterations)
         else:
-            curses.wrapper(app.setup_curses)
+            curses.wrapper(Tui(args, collector, deriver, exit_ev).run)
     except BrokenPipeError:
         # e.g. -b | head: exit quietly; devnull keeps the exit-time stdout flush quiet
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
@@ -1369,4 +1524,4 @@ if __name__ == "__main__":
     except Exception as e:  # noqa: BLE001 - report anything else and exit non-zero
         sys.exit(f"exception: {e}")
     finally:
-        app.fini()
+        collector.fini()
