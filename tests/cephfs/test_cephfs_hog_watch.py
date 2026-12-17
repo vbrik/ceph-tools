@@ -1022,9 +1022,7 @@ class BuildTableTest(unittest.TestCase):
         )
         self.assertEqual(app.col_width[ct.COL_CLIENT_ID], 10)
         drawn = {text for row in rows.values() for text in row.values()}
-        self.assertLessEqual(
-            {"1000307152", self.ROOT, "N/A@n-gpu-55.icecube/N/A"}, drawn
-        )
+        self.assertLessEqual({"1000307152", self.ROOT, "n-gpu-55"}, drawn)
 
     def test_mount_root_is_the_last_column_and_sizes_the_pads(self):
         app, rows, widths = self.build_table({"client.1": {"root": self.ROOT}})
@@ -1061,7 +1059,8 @@ class BatchTableTest(unittest.TestCase):
             lines[0], "Client(s): 3 - 0 FUSE, 0 kclient, 3 libcephfs - mds slow"
         )
         heading, rows = lines[1], lines[2:]
-        self.assertEqual([r.split()[0] for r in rows], ["22", "1", "3"])
+        x = heading.index(ct.COL_CLIENT_ID)
+        self.assertEqual([r[x:].split()[0] for r in rows], ["22", "1", "3"])
         x = heading.index("rsp(MiB/s)")
         self.assertEqual([r[x:].split()[0] for r in rows], ["30.25", "1.5", "N/A"])
         x = heading.index(ct.COL_MOUNT_ROOT)
@@ -1187,25 +1186,26 @@ class TextCellsTest(unittest.TestCase):
                 self.assertEqual(ct.text_cells(text), 4 * len(text))
 
 
-class MountPointHostAddrTest(unittest.TestCase):
-    def test_joins_mount_point_host_and_addr(self):
-        meta = {"mount_point": "/mnt", "hostname": "h1", "IP": "10.0.0.1"}
-        self.assertEqual(ct.mount_point_host_addr(meta), "/mnt@h1/10.0.0.1")
+class HostNameTest(unittest.TestCase):
+    def test_hostname_loses_its_domain(self):
+        for hostname, shown in (("h1.icecube.wisc.edu", "h1"), ("h1", "h1")):
+            with self.subTest(hostname=hostname):
+                meta = {"hostname": hostname, "IP": "10.0.0.1", "mount_point": "/m"}
+                self.assertEqual(ct.host_name(meta), shown)
 
-    def test_a_missing_part_is_na(self):
-        # kernel clients send no mount_point: their host and addr must still show
-        meta = {"mount_point": "/mnt", "hostname": "h1", "IP": "10.0.0.1"}
-        for key, shown in (
-            ("mount_point", "N/A@h1/10.0.0.1"),
-            ("hostname", "/mnt@N/A/10.0.0.1"),
-            ("IP", "/mnt@h1/N/A"),
-        ):
-            with self.subTest(missing=key):
-                partial = {k: v for k, v in meta.items() if k != key}
-                self.assertEqual(ct.mount_point_host_addr(partial), shown)
+    def test_ip_stands_in_for_no_or_a_localhost_hostname(self):
+        for hostname in ("", "localhost", "localhost.localdomain", "LOCALHOST6.x"):
+            with self.subTest(hostname=hostname):
+                meta = {"hostname": hostname, "IP": "10.0.0.1"}
+                self.assertEqual(ct.host_name(meta), "10.0.0.1")
+        self.assertEqual(ct.host_name({"IP": "10.0.0.1"}), "10.0.0.1")
+
+    def test_ip_hostname_is_kept_whole(self):
+        self.assertEqual(ct.host_name({"hostname": "10.0.0.2"}), "10.0.0.2")
 
     def test_nothing_known_is_na(self):
-        self.assertEqual(ct.mount_point_host_addr({"valid_metrics": []}), "N/A")
+        self.assertEqual(ct.host_name({"hostname": "localhost"}), "N/A")
+        self.assertEqual(ct.host_name({"valid_metrics": []}), "N/A")
 
 
 class EscapeUnprintableTest(unittest.TestCase):
@@ -1213,9 +1213,7 @@ class EscapeUnprintableTest(unittest.TestCase):
         # an OSC title change and a screen clear, as a malicious client could send
         meta = {"hostname": "h\x1b]0;pwned\x07", "root": "/r\x1b[2J\n\u200b"}
         texts = ct.row_texts("client.1", meta, {})
-        self.assertEqual(
-            texts[ct.COL_MOUNT_POINT_HOST_ADDR], "N/A@h\\x1b]0;pwned\\x07/N/A"
-        )
+        self.assertEqual(texts[ct.COL_HOST], "h\\x1b]0;pwned\\x07")
         self.assertEqual(texts[ct.COL_MOUNT_ROOT], "/r\\x1b[2J\\n\\u200b")
         self.assertTrue(all(t.isprintable() for t in texts.values()))
 
@@ -1258,6 +1256,17 @@ class ClientMetaFromSessionTest(unittest.TestCase):
     def test_missing_keys_are_absent(self):
         entry = ct.client_meta_from_session({})
         self.assertEqual(set(entry), {"valid_metrics"})
+
+
+class SessionIpTest(unittest.TestCase):
+    def test_address_without_port(self):
+        for addr, ip in (("10.0.0.1:0", "10.0.0.1"), ("[::1]:0", "[::1]")):
+            with self.subTest(addr=addr):
+                session = {"entity": {"addr": {"type": "v1", "addr": addr}}}
+                self.assertEqual(ct.session_ip(session), {"IP": ip})
+
+    def test_no_address_is_empty(self):
+        self.assertEqual(ct.session_ip({"id": 1}), {})
 
 
 class AddMdsClientMetadataTest(unittest.TestCase):
@@ -1455,12 +1464,18 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
         self.app.cephfs = mock.Mock()
 
     def test_merges_active_mdses_and_reports_failures(self):
-        sessions = ct.json.dumps([{"id": 5, "client_metadata": session_meta("0x")}])
+        session = {
+            "id": 5,
+            "entity": {"addr": {"addr": "10.0.0.5:0"}},
+            "client_metadata": session_meta("0x"),
+        }
+        sessions = ct.json.dumps([session])
         answers = {"1": (0, sessions.encode(), ""), "2": (-2, b"", "")}
         self.app.cephfs.mds_command.side_effect = lambda gid, *_: answers[gid]
         entries, error = self.app.fetch_mds_client_metadata()
         self.assertEqual(list(entries), ["client.5"])
         self.assertEqual(entries["client.5"]["valid_metrics"], [])
+        self.assertEqual(entries["client.5"]["IP"], "10.0.0.5")
         self.assertEqual(error, f"MDS session ls failed (gid 2: {os.strerror(2)})")
         self.assertEqual(
             sorted(c.args[0] for c in self.app.cephfs.mds_command.call_args_list),

@@ -12,6 +12,7 @@ import argparse
 import curses
 import errno
 import functools
+import ipaddress
 import json
 import math
 import os
@@ -67,12 +68,12 @@ EMPTY_FIRST_SAMPLE_RETRY = 1
 # metadata provided by mgr/stats
 COL_CLIENT_ID = "client_id"
 COL_MOUNT_ROOT = "mount_root"
-COL_MOUNT_POINT_HOST_ADDR = "mount_point@host/addr"
+COL_HOST = "host"
 
 # table columns before and after the metric columns; mount_root last, as roots can be
 # ~100 characters (CSI volume paths)
-LEADING_COLUMNS = [COLUMN_GAP, COL_CLIENT_ID]
-TRAILING_COLUMNS = [COL_MOUNT_POINT_HOST_ADDR, COL_MOUNT_ROOT]
+LEADING_COLUMNS = [COLUMN_GAP]
+TRAILING_COLUMNS = [COL_HOST, COL_CLIENT_ID, COL_MOUNT_ROOT]
 
 
 CLIENT_METADATA_KEY = "client_metadata"
@@ -80,6 +81,8 @@ CLIENT_METADATA_MOUNT_POINT_KEY = "mount_point"
 CLIENT_METADATA_MOUNT_ROOT_KEY = "root"
 CLIENT_METADATA_IP_KEY = "IP"
 CLIENT_METADATA_HOSTNAME_KEY = "hostname"
+# short names a client may send as its hostname that do not identify it
+LOCALHOST_NAMES = {"localhost", "localhost4", "localhost6"}
 CLIENT_METADATA_VALID_METRICS_KEY = "valid_metrics"
 # what mgr/stats writes for a missing optional metadata field (mount_point)
 MGR_STATS_MISSING = "N/A"
@@ -504,6 +507,13 @@ def check_session_ls(sessions):
             )
 
 
+def session_ip(session):
+    """Return {"IP": address} of a 'session ls' session, {} if it has no address."""
+    addr = session.get("entity", {}).get("addr", {}).get("addr", "")
+    # e.g. "10.0.0.1:0": drop the port
+    return {CLIENT_METADATA_IP_KEY: addr.rsplit(":", 1)[0]} if addr else {}
+
+
 def client_meta_from_session(meta):
     """Return mgr/stats-style client metadata built from a 'session ls' client_metadata;
     a field the client does not send is absent."""
@@ -646,17 +656,18 @@ def text_cells(text):
     return len(text) if text.isascii() and text.isprintable() else 4 * len(text)
 
 
-def mount_point_host_addr(client_meta):
-    """Return the mount_point@host/addr column text for a client, N/A for a part it lacks
-    (kernel clients send no mount_point), or N/A if it lacks all of them."""
-    keys = (
-        CLIENT_METADATA_MOUNT_POINT_KEY,
-        CLIENT_METADATA_HOSTNAME_KEY,
-        CLIENT_METADATA_IP_KEY,
-    )
-    if not any(k in client_meta for k in keys):
-        return "N/A"
-    return "{}@{}/{}".format(*(client_meta.get(k, "N/A") for k in keys))
+def host_name(client_meta):
+    """Return the host column text for a client: its hostname without the domain, else
+    (no hostname, or a localhost one) its IP, else N/A."""
+    hostname = client_meta.get(CLIENT_METADATA_HOSTNAME_KEY, "")
+    try:
+        ipaddress.ip_address(hostname)
+        return hostname  # its dots do not separate a domain
+    except ValueError:
+        short = hostname.split(".")[0]
+    if short and short.lower() not in LOCALHOST_NAMES:
+        return short
+    return client_meta.get(CLIENT_METADATA_IP_KEY, "N/A")
 
 
 def format_row(texts, column_spans):
@@ -695,9 +706,7 @@ def row_texts(client_id, client_meta, values):
     return {
         COL_CLIENT_ID: client_id.split(".")[1],
         **{col: cell_text(value) for col, value in values.items()},
-        COL_MOUNT_POINT_HOST_ADDR: escape_unprintable(
-            mount_point_host_addr(client_meta)
-        ),
+        COL_HOST: escape_unprintable(host_name(client_meta)),
         COL_MOUNT_ROOT: escape_unprintable(
             client_meta.get(CLIENT_METADATA_MOUNT_ROOT_KEY, "N/A")
         ),
@@ -892,6 +901,7 @@ class App:
             f"client.{session['id']}": client_meta_from_session(
                 session["client_metadata"]
             )
+            | session_ip(session)
             for answer in answers
             for session in answer
         }, error
