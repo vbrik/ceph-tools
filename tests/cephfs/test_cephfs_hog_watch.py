@@ -841,6 +841,28 @@ class AddMdsClientMetadataTest(unittest.TestCase):
         self.assertEqual(stats["client_metadata"]["client.1"]["hostname"], "h1")
         self.assertIsNone(self.app.mds_meta_error)
 
+    def test_later_fetch_is_not_waited_for(self):
+        self.app.mds_client_meta = {"client.1": {"hostname": "h1"}}
+        self.app.mds_meta_seen = {"client.1"}
+        release = threading.Event()
+
+        def slow_fetch():
+            release.wait()
+            return {"client.2": {"hostname": "h2"}}, None
+
+        with (
+            mock.patch.object(self.app, "fetch_mds_client_metadata", slow_fetch),
+            mock.patch.object(ct, "MDS_META_FETCH_WAIT", 30),
+            mock.patch.object(ct, "wait") as wait,
+        ):
+            self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
+            wait.assert_not_called()
+            release.set()
+            self.app.mds_meta_fetch[0].result(timeout=5)
+            stats = self.stats("client.1", "client.2")
+            self.app.add_mds_client_metadata(stats)
+        self.assertEqual(stats["client_metadata"]["client.2"]["hostname"], "h2")
+
     def test_permission_error_propagates(self):
         def denied():
             raise ct.ToolError("denied")
@@ -878,17 +900,29 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
 
     def test_merges_active_mdses_and_reports_failures(self):
         sessions = ct.json.dumps([{"id": 5, "client_metadata": session_meta("0x")}])
-        self.app.cephfs.mds_command.side_effect = [
-            (0, sessions.encode(), ""),
-            (-2, b"", ""),
-        ]
+        answers = {"1": (0, sessions.encode(), ""), "2": (-2, b"", "")}
+        self.app.cephfs.mds_command.side_effect = lambda gid, *_: answers[gid]
         entries, error = self.app.fetch_mds_client_metadata()
         self.assertEqual(list(entries), ["client.5"])
         self.assertEqual(entries["client.5"]["valid_metrics"], [])
         self.assertEqual(error, f"MDS session ls failed (gid 2: {os.strerror(2)})")
         self.assertEqual(
-            [c.args[0] for c in self.app.cephfs.mds_command.call_args_list], ["1", "2"]
+            sorted(c.args[0] for c in self.app.cephfs.mds_command.call_args_list),
+            ["1", "2"],
         )
+
+    def test_mdses_are_asked_in_parallel(self):
+        # each answer waits until both MDSes were asked: sequential asks break it
+        both_asked = threading.Barrier(2, timeout=5)
+
+        def mds_command(gid, *_):
+            both_asked.wait()
+            return 0, ct.json.dumps([{"id": int(gid), "client_metadata": {}}]), ""
+
+        self.app.cephfs.mds_command.side_effect = mds_command
+        entries, error = self.app.fetch_mds_client_metadata()
+        self.assertEqual(set(entries), {"client.1", "client.2"})
+        self.assertIsNone(error)
 
     def test_denied_raises(self):
         self.app.cephfs.mds_command.return_value = (-ct.errno.EACCES, b"", "")

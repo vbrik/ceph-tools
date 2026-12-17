@@ -11,6 +11,7 @@ versions changed the metadata schema.
 import argparse
 import curses
 import errno
+import functools
 import json
 import math
 import os
@@ -53,7 +54,8 @@ DEFAULT_MGR_STATS_PERIOD = 5
 # min seconds between MDS 'session ls' fetches, so client churn or a failing MDS
 # does not cost every MDS a full session dump per refresh
 MDS_META_FETCH_INTERVAL = 10
-# seconds to wait for a fetch before drawing without its result
+# seconds to wait for a fetch before drawing without its result, while no metadata has
+# arrived yet; later fetches are not waited for, their result shows on a later refresh
 MDS_META_FETCH_WAIT = 1
 # seconds to wait at startup for 'session ls' to check its structure
 MDS_CHECK_WAIT = 5
@@ -773,7 +775,9 @@ class App:
         that send metric feature_bits "0x". A fetch starts when a client without
         fetched metadata appears, at most every MDS_META_FETCH_INTERVAL seconds. It
         runs in a daemon thread because MDS commands have no timeout, so a slow MDS
-        only delays metadata. Fields mgr/stats marks missing are dropped, so a missing
+        only delays metadata. Only a fetch started with no metadata yet is waited for
+        (MDS_META_FETCH_WAIT): a full table on the first screen is worth a second, but
+        later a new client's host is not worth freezing the keys every fetch. Fields mgr/stats marks missing are dropped, so a missing
         field is always an absent one.
         """
         clients = set(stats_json[GLOBAL_METRICS_KEY])
@@ -786,7 +790,8 @@ class App:
             future = run_in_daemon_thread(self.fetch_mds_client_metadata)
             self.mds_meta_fetch = (future, clients, now)
             self.mds_meta_next_fetch = now + MDS_META_FETCH_INTERVAL
-            wait([future], timeout=MDS_META_FETCH_WAIT)
+            if not self.mds_client_meta:
+                wait([future], timeout=MDS_META_FETCH_WAIT)
         if self.mds_meta_fetch:
             future, fetched_clients, started = self.mds_meta_fetch
             if future.done():
@@ -821,7 +826,12 @@ class App:
 
     def fetch_mds_sessions(self):
         """Return ([the 'session ls' answer of each active MDS], error message or None).
-        Raise ToolError if this user may not run it."""
+        Raise ToolError if this user may not run it.
+
+        The MDSes are asked in parallel, so the fetch takes as long as the slowest one
+        rather than the sum: each dumps every session it holds. Not "*" as mds_spec: in
+        17.2.5 libcephfs keeps only the last MDS's answer (each reply overwrites outbl).
+        """
         mon_cmd = {"prefix": "fs dump", "format": "json"}
         ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b"")
         if ret != 0:
@@ -833,9 +843,15 @@ class App:
             if info["state"] == "up:active"
         ]
         cmd = json.dumps({"prefix": "session ls", "format": "json"})
+        futures = [
+            run_in_daemon_thread(
+                functools.partial(self.cephfs.mds_command, str(gid), cmd, "")
+            )
+            for gid in gids
+        ]
         answers, errors = [], []
-        for gid in gids:
-            ret, buf, out = self.cephfs.mds_command(str(gid), cmd, "")
+        for gid, future in zip(gids, futures):
+            ret, buf, out = future.result()
             if ret == -errno.EACCES:
                 raise ToolError(
                     f"'session ls' denied for client.{self.client_name}: "
