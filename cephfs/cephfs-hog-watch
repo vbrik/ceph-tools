@@ -1155,14 +1155,15 @@ def resolve_save_dir(path):
 
 
 class Anonymizer:
-    """Pseudonyms for what identifies hosts and paths in a capture, so it is safe to
-    share: the same value always gets the same pseudonym, in every sample.
+    """Pseudonyms for what identifies hosts, paths and client kernels in a capture, so
+    it is safe to share: the same value always gets the same pseudonym, in every sample.
 
     An IP, and a hostname that is one, becomes 10.x.y.z, so host_name() still takes
     it for an address. Other hostnames are renamed label by label (hN) and paths
     component by component (dN), keeping the short name host_name() shows, the depth
     of paths and their shared prefixes; localhost labels are kept, as host_name()
-    reads them.
+    reads them. A kernel version becomes kN: only its presence is read (client_counts()),
+    and the versions would tell the fleet's patch levels.
     """
 
     def __init__(self):
@@ -1206,6 +1207,7 @@ class Anonymizer:
             CLIENT_METADATA_HOSTNAME_KEY: self.hostname,
             CLIENT_METADATA_MOUNT_ROOT_KEY: self.path,
             CLIENT_METADATA_MOUNT_POINT_KEY: self.path,
+            "kernel_version": lambda v: self.name("k", v),
         }
         out = {}
         for key in KEPT_CLIENT_METADATA_KEYS:
@@ -1749,8 +1751,9 @@ if __name__ == "__main__":
         "host, mount_root and a field per column named as in the table heading; a field "
         "the client does not report or that is unknown is absent, an idle one ('-' in "
         "the table) null. --save-state DIR saves the samples of a -b -n N run, "
-        "anonymized (hostnames, addresses, paths; error reasons dropped), and --load-state DIR replays them in "
-        "place of a cluster, -b or not, paced as captured or, with --no-delay, at once; "
+        "anonymized (hostnames, addresses, paths, kernel versions; error reasons "
+        "dropped), and --load-state DIR replays them in place of a cluster, -b or not, "
+        "paced as captured or, with --no-delay, at once; "
         "rates are of the captured times either way. The Ceph config is read from "
         "/etc/ceph/ceph.conf, or from the file named by CEPH_CONF.",
     )

@@ -18,6 +18,7 @@ from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(REPO_ROOT, "cephfs", "cephfs-hog-watch")
+TEST_DATA = Path(REPO_ROOT, "tests", "cephfs", "test-data")  # captures
 
 _loader = importlib.machinery.SourceFileLoader("cephfs_hog_watch", SCRIPT)
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
@@ -1714,7 +1715,7 @@ class AnonymizerTest(unittest.TestCase):
                 "hostname": "h1.h2.h3",
                 "root": "/d1/d2/d3",
                 "mount_point": "/",
-                "kernel_version": "4.19",
+                "kernel_version": "k1",
                 "valid_metrics": ["cap_hit"],
             },
         )
@@ -1939,7 +1940,7 @@ class CaptureTest(unittest.TestCase):
         self.assertNotIn("metrics", lines[3]["stats"])
         self.assertEqual(
             lines[3]["stats"][ct.CLIENT_METADATA_KEY]["client.2"]["kernel_version"],
-            "4.19",
+            "k1",
         )
 
     def test_sample_errors_keep_only_the_tools_prefix(self):
@@ -2018,6 +2019,22 @@ class CaptureTest(unittest.TestCase):
         )
         self.assertEqual(app.query_error, "end of the capture")
         self.assertEqual(app.stdscr.timeout.call_args_list[-1].args, (-1,))
+
+
+class RealCaptureTest(unittest.TestCase):
+    """A live-cluster capture of 257 kernel clients (see its README.txt)."""
+
+    CAPTURE = TEST_DATA / "hog-watch-ceph1-257-kclients"
+
+    def test_replay_prints_what_the_live_run_did(self):
+        collector = ct.ReplayCollector(self.CAPTURE, realtime=False)
+        collector.connect()
+        app = make_batch(json=True)
+        app.collector, app.deriver = collector, ct.Deriver(collector.mgr_stats_period)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            app.run(None)
+        self.assertEqual(out.getvalue(), (self.CAPTURE / "expected.jsonl").read_text())
 
 
 class CliTest(unittest.TestCase):
