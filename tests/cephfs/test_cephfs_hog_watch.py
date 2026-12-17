@@ -1260,6 +1260,27 @@ class AddMdsClientMetadataTest(unittest.TestCase):
             self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
         self.assertEqual(self.fetches, 1)
 
+    def test_clients_that_left_are_forgotten(self):
+        self.result = ({"client.1": {}, "client.2": {}}, None)
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
+            self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
+            self.result = ({"client.2": {}, "client.3": {}}, None)
+            self.now += ct.MDS_META_FETCH_INTERVAL
+            self.app.add_mds_client_metadata(self.stats("client.2", "client.3"))
+        self.assertEqual(set(self.app.mds_client_meta), {"client.2", "client.3"})
+        self.assertEqual(self.app.mds_meta_seen, {"client.2", "client.3"})
+
+    def test_failed_mds_keeps_its_clients(self):
+        self.result = ({"client.1": {"hostname": "h1"}}, None)
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
+            self.app.add_mds_client_metadata(self.stats("client.1"))
+            # client.1's MDS fails while client.2 connects to another
+            self.result = ({"client.2": {}}, "MDS session ls failed (gid 1: busy)")
+            self.now += ct.MDS_META_FETCH_INTERVAL
+            self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
+        self.assertEqual(self.app.mds_client_meta["client.1"], {"hostname": "h1"})
+        self.assertEqual(self.app.mds_meta_seen, {"client.1"})
+
 
 class FetchMdsClientMetadataTest(unittest.TestCase):
     def setUp(self):

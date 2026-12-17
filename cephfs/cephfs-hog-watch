@@ -813,9 +813,16 @@ class App:
                     self.mds_meta_error = f"no more MDS metadata: {e}"
                     self.mds_meta_next_fetch = math.inf
                 else:
-                    self.mds_client_meta.update(entries)
+                    # keep only clients still connected, so client churn does not grow
+                    # these; a client on an MDS that failed is still in fetched_clients
+                    live = entries.keys() | fetched_clients
+                    self.mds_client_meta = {
+                        c: m
+                        for c, m in (self.mds_client_meta | entries).items()
+                        if c in live
+                    }
                     if not self.mds_meta_error:
-                        self.mds_meta_seen |= fetched_clients
+                        self.mds_meta_seen = fetched_clients
             else:
                 self.mds_meta_error = (
                     f"MDS session ls: no answer for {time.monotonic() - started:.0f}s"
