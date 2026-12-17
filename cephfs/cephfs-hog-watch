@@ -1058,7 +1058,7 @@ class Collector:
                         if c in live
                     }
                     if not self.mds_meta_error:
-                        self.mds_meta_seen = fetched_clients
+                        self.mds_meta_seen = live
             else:
                 self.mds_meta_error = (
                     f"MDS session ls: no answer for {time.monotonic() - started:.0f}s"
