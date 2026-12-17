@@ -647,8 +647,6 @@ class App:
         self.rados = None
         self.stdscr = None  # curses instance
         self.client_name = args.id
-        self.cluster_name = args.cluster
-        self.conffile = args.conffile
         self.refresh_interval_secs = args.delay
         self.exit_ev = Event()
         self.cephfs = None
@@ -681,19 +679,16 @@ class App:
 
     def init(self):
         try:
-            r_rados = rados.Rados(
-                rados_id=self.client_name,
-                clustername=self.cluster_name,
-                conffile=self.conffile,
-            )
-            r_rados.conf_read_file()
+            r_rados = rados.Rados(rados_id=self.client_name)
+            r_rados.conf_read_file()  # $CEPH_CONF, else /etc/ceph/ceph.conf, ...
+        except rados.Error as e:
+            where = os.environ.get("CEPH_CONF") or "/etc/ceph/ceph.conf"
+            raise ToolError(f"error reading config file {where}: {e}")
+        try:
             r_rados.connect()
             self.rados = r_rados
         except rados.Error as e:
-            if e.errno == errno.ENOENT:
-                raise ToolError(f"cluster {self.cluster_name} does not exist")
-            else:
-                raise ToolError(f"error connecting to cluster: {e}")
+            raise ToolError(f"error connecting to cluster: {e}")
         try:
             self.cephfs = cephfs.LibCephFS(rados_inst=self.rados)
             self.cephfs.init()
@@ -1162,19 +1157,14 @@ if __name__ == "__main__":
         epilog="Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; "
         "Home/End jump to its first/last column. Press s to choose the metric clients "
         "are sorted by (highest first); that menu says what each column is and how it "
-        "is computed. q or Esc closes the menu, or quits. Select text with Shift+drag.",
-    )
-    parser.add_argument(
-        "--cluster",
-        default="ceph",
-        help="Ceph cluster to connect (default: ceph)",
+        "is computed. q or Esc closes the menu, or quits. Select text with Shift+drag. "
+        "The Ceph config is read from /etc/ceph/ceph.conf, or from the file named by CEPH_CONF.",
     )
     parser.add_argument(
         "--id",
         default="admin",
         help="Ceph user to use to connection (default: admin)",
     )
-    parser.add_argument("--conffile", help="Path to cluster configuration file")
     parser.add_argument(
         "-d",
         "--delay",

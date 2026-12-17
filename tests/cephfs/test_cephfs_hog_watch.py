@@ -54,7 +54,7 @@ def idle_rates(**columns):
 
 def make_app(id="admin", delay=1):
     """An App for --id id and --delay delay, not connected to a cluster."""
-    return ct.App(argparse.Namespace(id=id, cluster="ceph", conffile=None, delay=delay))
+    return ct.App(argparse.Namespace(id=id, delay=delay))
 
 
 def session_meta(bits="0x000000000080ffff", **extra):
@@ -260,6 +260,37 @@ class ReadMgrStatsPeriodTest(unittest.TestCase):
         self.assertEqual(self.period(return_value=(0, b"junk", "")), default)
         self.assertEqual(self.period(return_value=(0, b"0", "")), default)
         self.assertEqual(self.period(side_effect=ct.rados.Error("down")), default)
+
+
+class InitTest(unittest.TestCase):
+    def init(self, ceph_conf, conf_error=None):
+        """App.init() with CEPH_CONF=ceph_conf (unset if None), stopped at connect();
+        returns the Rados mock and the error."""
+        app = make_app()
+        env = {k: v for k, v in os.environ.items() if k != "CEPH_CONF"}
+        if ceph_conf is not None:
+            env["CEPH_CONF"] = ceph_conf
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(ct.rados, "Rados") as rados_cls,
+        ):
+            r = rados_cls.return_value
+            r.conf_read_file.side_effect = conf_error
+            r.connect.side_effect = ct.rados.Error("down")
+            with self.assertRaises(ct.ToolError) as cm:
+                app.init()
+        return r, str(cm.exception)
+
+    def test_reads_the_config_once_by_default_search(self):
+        r, err = self.init("/etc/ceph/ceph2.conf")
+        r.conf_read_file.assert_called_once_with()
+        self.assertEqual(err, "error connecting to cluster: down")
+
+    def test_config_error_names_the_file(self):
+        _, err = self.init("/x.conf", conf_error=ct.rados.Error("nope"))
+        self.assertEqual(err, "error reading config file /x.conf: nope")
+        _, err = self.init(None, conf_error=ct.rados.Error("nope"))
+        self.assertEqual(err, "error reading config file /etc/ceph/ceph.conf: nope")
 
 
 class JsonCommandTest(unittest.TestCase):
@@ -1033,9 +1064,10 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
-    def run_script(self, *args):
+    def run_script(self, *args, env=None):
         return subprocess.run(
             [sys.executable, SCRIPT, *args],
+            env=env,
             check=False,
             capture_output=True,
             text=True,
@@ -1043,16 +1075,19 @@ class CliTest(unittest.TestCase):
         )
 
     def test_options_require_a_value(self):
-        for option in ("-d", "--cluster", "--id", "--conffile"):
+        for option in ("-d", "--id"):
             with self.subTest(option=option):
                 r = self.run_script(option)
                 self.assertEqual(r.returncode, 2)
                 self.assertIn("expected one argument", r.stderr)
 
     def test_error_exits_1_with_message(self):
-        r = self.run_script("--conffile", "/nonexistent/ceph.conf")
+        r = self.run_script(env={**os.environ, "CEPH_CONF": "/nonexistent/ceph.conf"})
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stderr, "cluster ceph does not exist\n")
+        self.assertTrue(
+            r.stderr.startswith("error reading config file /nonexistent/ceph.conf: "),
+            r.stderr,
+        )
 
 
 if __name__ == "__main__":
