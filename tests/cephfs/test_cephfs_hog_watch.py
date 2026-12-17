@@ -1562,6 +1562,30 @@ class AddMdsClientMetadataTest(unittest.TestCase):
         self.assertEqual(stats["client_metadata"]["client.1"]["hostname"], "h1")
         self.assertIsNone(self.app.mds_meta_error)
 
+    def test_next_collect_is_soon_while_the_first_fetch_runs(self):
+        future = Future()
+        self.assertEqual(self.app.next_wait(99), 99)
+        with (
+            mock.patch.object(ct, "run_in_daemon_thread", return_value=future),
+            mock.patch.object(self.app, "mds_meta_fetch_wait", 0),
+        ):
+            self.app.add_mds_client_metadata(self.stats("client.1"))
+            self.assertEqual(self.app.next_wait(99), ct.MIN_REFRESH_INTERVAL)
+            # as long as --batch waits for it: an MDS may never answer
+            self.now += ct.BATCH_MDS_META_FETCH_WAIT
+            self.assertEqual(self.app.next_wait(99), 99)
+            self.now -= 1
+            self.assertEqual(self.app.next_wait(99), ct.MIN_REFRESH_INTERVAL)
+            future.set_result(({"client.1": {"hostname": "h1"}}, None))
+            self.app.add_mds_client_metadata(self.stats("client.1"))
+        self.assertEqual(self.app.next_wait(99), 99)
+
+    def test_later_fetch_does_not_hurry_the_next_collect(self):
+        self.app.mds_client_meta = {"client.1": {"hostname": "h1"}}
+        with mock.patch.object(ct, "run_in_daemon_thread", return_value=Future()):
+            self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
+        self.assertEqual(self.app.next_wait(99), 99)
+
     def test_later_fetch_is_not_waited_for(self):
         self.app.mds_client_meta = {"client.1": {"hostname": "h1"}}
         self.app.mds_meta_seen = {"client.1"}

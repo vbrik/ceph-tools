@@ -68,7 +68,8 @@ DEFAULT_MGR_STATS_PERIOD = 5
 # does not cost every MDS a full session dump per refresh
 MDS_META_FETCH_INTERVAL = 10
 # seconds to wait for a fetch before drawing without its result, while no metadata has
-# arrived yet; later fetches are not waited for, their result shows on a later refresh
+# arrived yet (Collector.next_wait() then refreshes soon); later fetches are not waited
+# for, their result shows on a later refresh
 MDS_META_FETCH_WAIT = 1
 # the same for --batch: no keys to keep responsive, and -b -n 1 prints only one table
 BATCH_MDS_META_FETCH_WAIT = COMMAND_TIMEOUT
@@ -1030,7 +1031,17 @@ class Collector:
 
     def next_wait(self, default):
         """Return the seconds to wait before the next collect(): default, the refresh
-        interval or retry delay the caller asks for (ReplayCollector paces otherwise)."""
+        interval or retry delay the caller asks for (ReplayCollector paces otherwise).
+
+        But only MIN_REFRESH_INTERVAL while the first MDS metadata is being fetched, so
+        that a table drawn without it (3.6 s for 257 clients) is soon completed. For no
+        longer than --batch waits for the fetch: --batch keeps its interval, and an MDS
+        that never answers does not keep the mgr queried this often.
+        """
+        if self.mds_meta_fetch and not self.mds_client_meta:
+            started = self.mds_meta_fetch[2]
+            if time.monotonic() - started < BATCH_MDS_META_FETCH_WAIT:
+                return MIN_REFRESH_INTERVAL
         return default
 
     def add_mds_client_metadata(self, stats_json):
