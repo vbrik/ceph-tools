@@ -1159,21 +1159,15 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--cluster",
-        nargs="?",
-        const="ceph",
         default="ceph",
         help="Ceph cluster to connect (default: ceph)",
     )
     parser.add_argument(
         "--id",
-        nargs="?",
-        const="admin",
         default="admin",
         help="Ceph user to use to connection (default: admin)",
     )
-    parser.add_argument(
-        "--conffile", nargs="?", default=None, help="Path to cluster configuration file"
-    )
+    parser.add_argument("--conffile", help="Path to cluster configuration file")
     parser.add_argument(
         "-d",
         "--delay",
@@ -1186,17 +1180,13 @@ if __name__ == "__main__":
     # Esc waits this long (ms) to tell itself from an arrow key's escape sequence; the
     # 1 s default makes Esc feel dead. Set before initscr; ESCDELAY in the env wins.
     os.environ.setdefault("ESCDELAY", "100")
-    err = False
     app = App(args)
     try:
         app.init()
         curses.wrapper(app.setup_curses)
     except ToolError as e:
-        err = True
-        sys.stderr.write(f"{e}\n")
+        sys.exit(str(e))  # prints to stderr, exits 1; finally runs first
     except Exception as e:  # noqa: BLE001 - report anything else and exit non-zero
-        err = True
-        sys.stderr.write(f"exception: {e}\n")
+        sys.exit(f"exception: {e}")
     finally:
         app.fini()
-    sys.exit(0 if not err else -1)

@@ -897,16 +897,26 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
-    def test_delay_requires_a_value(self):
-        r = subprocess.run(
-            [sys.executable, SCRIPT, "-d"],
+    def run_script(self, *args):
+        return subprocess.run(
+            [sys.executable, SCRIPT, *args],
             check=False,
             capture_output=True,
             text=True,
             timeout=30,
         )
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("expected one argument", r.stderr)
+
+    def test_options_require_a_value(self):
+        for option in ("-d", "--cluster", "--id", "--conffile"):
+            with self.subTest(option=option):
+                r = self.run_script(option)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("expected one argument", r.stderr)
+
+    def test_error_exits_1_with_message(self):
+        r = self.run_script("--conffile", "/nonexistent/ceph.conf")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "cluster ceph does not exist\n")
 
 
 if __name__ == "__main__":
