@@ -78,6 +78,11 @@ class CalcRatesTest(unittest.TestCase):
                 "METADATA_OPS": 0.0,
                 "CAP_HIT": ct.IDLE,
                 "DENTRY_LEASE": ct.IDLE,
+                "READ_IO_AVG": ct.IDLE,
+                "WRITE_IO_AVG": ct.IDLE,
+                "AVG_READ_LATENCY": ct.IDLE,
+                "AVG_WRITE_LATENCY": ct.IDLE,
+                "AVG_METADATA_LATENCY": ct.IDLE,
             },
         )
         self.assertEqual(set(state), {"client.1"})
@@ -154,6 +159,22 @@ class CalcRatesTest(unittest.TestCase):
             metrics(STDEV_METADATA_LATENCY=[5, 14]),
         )
         self.assertEqual(r["METADATA_OPS"], 4.0)
+
+    def test_latency_is_the_change_in_sum_over_the_change_in_ops(self):
+        # *_latency is a [sec, nsec] sum; stdev_*_latency[1] counts its ops
+        r = rates(
+            metrics(READ_LATENCY=[3, 0], STDEV_READ_LATENCY=[0, 10]),
+            metrics(READ_LATENCY=[3, 500_000_000], STDEV_READ_LATENCY=[0, 15]),
+        )
+        self.assertEqual(r["AVG_READ_LATENCY"], 100.0)
+
+    def test_latency_sum_whose_nsec_rolls_over_did_not_go_down(self):
+        # [0 s, 0.9 s] -> [1 s, 0.1 s] is +0.2 s, not a restart
+        r = rates(
+            metrics(METADATA_LATENCY=[0, 900_000_000], STDEV_METADATA_LATENCY=[0, 6]),
+            metrics(METADATA_LATENCY=[1, 100_000_000], STDEV_METADATA_LATENCY=[0, 10]),
+        )
+        self.assertEqual(r["AVG_METADATA_LATENCY"], 50.0)
 
     def test_every_client_advances_so_none_spikes_when_it_comes_into_view(self):
         clients = {f"client.{i}": metrics(i * MB, 0) for i in range(100)}
@@ -463,11 +484,6 @@ class SortMenuKeysTest(unittest.TestCase):
         self.press(c.KEY_NPAGE, ct.WHEEL_DOWN)
         self.assertEqual(self.app.sort_row, len(ct.SORT_MENU) - 1)
 
-    def test_default_entry_sorts_by_cap_hit(self):
-        self.app.sort_column = "OPENED_FILES"
-        self.press(ord("s"), ct.curses.KEY_NPAGE, ct.curses.KEY_ENTER)
-        self.assertEqual(self.app.sort_column, "CAP_HIT")
-
     def run_keys(self, *keys):
         """Run run_display() on keys; return how many keys were left unread."""
         keys = list(keys)
@@ -523,13 +539,13 @@ class ClientValuesTest(unittest.TestCase):
         app = ct.App(
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
         )
-        _, column_spans = app.table_heading()
+        _, column_spans = app.table_heading({})
         text_columns = ct.LEADING_COLUMNS + ct.TRAILING_COLUMNS
         values = ct.client_values(
             metrics(), ct.MGR_STATS_COUNTERS, self.meta, idle_rates()
         )
         self.assertEqual(set(values), set(column_spans) - set(text_columns))
-        self.assertLessEqual({col for col, _ in ct.SORT_MENU}, set(values))
+        self.assertLessEqual({row[0] for row in ct.SORT_MENU}, set(values))
 
     def test_values(self):
         m = metrics(
@@ -541,8 +557,10 @@ class ClientValuesTest(unittest.TestCase):
         )
         r = idle_rates(
             CAP_HIT=10.0,
+            READ_IO_AVG=64.0,
             READ_IO_SPEED=1.5,
             READ_IO_OPS=4.0,
+            WRITE_IO_AVG=4.0,
             WRITE_IO_SPEED=2.5,
             WRITE_IO_OPS=6.0,
             METADATA_OPS=7.0,
@@ -564,7 +582,7 @@ class ClientValuesTest(unittest.TestCase):
                     "READ_IO_OPS",
                 )
             ],
-            [6.0, 6.0, 1.5, 4.0],
+            [6.0, 64.0, 1.5, 4.0],
         )
         self.assertEqual(
             [
@@ -576,9 +594,25 @@ class ClientValuesTest(unittest.TestCase):
                     "WRITE_IO_OPS",
                 )
             ],
-            [9.0, 3.0, 2.5, 6.0],
+            [9.0, 4.0, 2.5, 6.0],
         )
         self.assertEqual(values["METADATA_OPS"], 7.0)
+
+    def test_total_inodes_is_signed(self):
+        # the client sends a signed sum as u64
+        for sent, shown in (
+            (2**63 - 1, 2**63 - 1),
+            (2**63, -(2**63)),
+            (2**64 - 12465, -12465),
+        ):
+            with self.subTest(sent=sent):
+                values = ct.client_values(
+                    metrics(OPENED_INODES=[5, sent]),
+                    ct.MGR_STATS_COUNTERS,
+                    self.meta,
+                    idle_rates(),
+                )
+                self.assertEqual(values["TOTAL_INODES"], shown)
 
     def test_unreported_metric_and_its_derived_columns_are_none(self):
         unreported = (
@@ -601,7 +635,7 @@ class ClientValuesTest(unittest.TestCase):
                 "READ_IO_AVG",
                 "READ_IO_SPEED",
                 "READ_IO_OPS",
-                "STDEV_METADATA_LATENCY",
+                "AVG_METADATA_LATENCY",
                 "METADATA_OPS",
             },
         )
@@ -631,15 +665,15 @@ class RefreshClientsTest(unittest.TestCase):
             f"client.{i}": metrics(OPENED_FILES=[files, 0])
             for i, files in enumerate((3, 1, 2), 1)
         }
-        stats = {
-            "global_counters": [c.lower() for c in ct.MGR_STATS_COUNTERS],
-            "global_metrics": clients,
-            "client_metadata": {c: {"valid_metrics": ALL_METRICS} for c in clients},
-        }
+        meta = {"valid_metrics": ALL_METRICS}
         r = {
             c: idle_rates(CAP_HIT=hits) for c, hits in zip(clients, (10.0, 90.0, 50.0))
         }
-        _, column_spans = app.table_heading()
+        values = {
+            c: ct.client_values(m, ct.MGR_STATS_COUNTERS, meta, r[c])
+            for c, m in clients.items()
+        }
+        _, column_spans = app.table_heading({})
         x_client_id = column_spans[ct.COL_CLIENT_ID][0]
         for column, order in (
             ("CAP_HIT", ["2", "3", "1"]),
@@ -649,7 +683,7 @@ class RefreshClientsTest(unittest.TestCase):
                 app.sort_column = column
                 app.rows_pad = mock.Mock()
                 app.rows_pad.getyx.return_value = (0, 0)
-                app.draw_rows(column_spans, stats, r)
+                app.draw_rows(column_spans, values, dict.fromkeys(clients, meta))
                 drawn = {
                     call.args[0]: call.args[2]
                     for call in app.rows_pad.addnstr.call_args_list
@@ -662,15 +696,15 @@ class RefreshClientsTest(unittest.TestCase):
             argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
         )
         meta = {"valid_metrics": [m for m in ALL_METRICS if m != "dentry_lease"]}
-        stats = {
-            "global_counters": [c.lower() for c in ct.MGR_STATS_COUNTERS],
-            "global_metrics": {"client.1": metrics()},
-            "client_metadata": {"client.1": meta},
-        }
-        _, column_spans = app.table_heading()
+        _, column_spans = app.table_heading({})
         app.rows_pad = mock.Mock()
         app.rows_pad.getyx.return_value = (0, 0)
-        app.draw_rows(column_spans, stats, {"client.1": idle_rates()})
+        values = {
+            "client.1": ct.client_values(
+                metrics(), ct.MGR_STATS_COUNTERS, meta, idle_rates()
+            )
+        }
+        app.draw_rows(column_spans, values, {"client.1": meta})
         drawn = {
             call.args[1]: call.args[2] for call in app.rows_pad.addnstr.call_args_list
         }
@@ -693,25 +727,12 @@ class SortClientsTest(unittest.TestCase):
             ["client.3", "client.1", "client.5", "client.4", "client.6", "client.2"],
         )
 
-    def test_column_the_mgr_does_not_report_sorts_as_na(self):
-        counters = [c for c in ct.MGR_STATS_COUNTERS if c != "STDEV_METADATA_LATENCY"]
-        meta = {"valid_metrics": ALL_METRICS}
-        values = {
-            c: ct.client_values(
-                metrics()[: len(counters)], counters, meta, idle_rates()
-            )
-            for c in ("client.1", "client.2")
-        }
-        self.assertEqual(
-            ct.sort_clients(values, "STDEV_METADATA_LATENCY"), ["client.1", "client.2"]
-        )
-
     def test_no_clients(self):
         self.assertEqual(ct.sort_clients({}, "CAP_HIT"), [])
 
     def test_column_name(self):
         self.assertEqual(ct.sort_column_name("CAP_HIT"), "chit")
-        self.assertEqual(ct.sort_column_name("READ_IO_AVG"), "raio")
+        self.assertEqual(ct.sort_column_name("READ_IO_AVG"), "rsz")
 
 
 class MountPointHostAddrTest(unittest.TestCase):

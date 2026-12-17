@@ -411,7 +411,7 @@ def cell_text(value):
 
 def sort_clients(values_by_client, column):
     """Return the client ids of {client_id: client_values()} by column, highest first,
-    then IDLE, then N/A (or not reported by the mgr); ties keep their order."""
+    then IDLE, then N/A; ties keep their order."""
 
     def key(client_id):
         value = values_by_client[client_id].get(column)
