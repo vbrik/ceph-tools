@@ -380,7 +380,10 @@ def client_values(metrics, client_meta, rates):
     EXTRA_COLUMNS. A column is N/A when the client does not report every counter it
     is computed from: its RATE_COLUMNS counters, else the counter it is shown after.
     """
-    valid = client_meta.get(CLIENT_METADATA_VALID_METRICS_KEY, [])
+    # once per client, as counter names: every column tests it
+    valid = frozenset(
+        m.upper() for m in client_meta.get(CLIENT_METADATA_VALID_METRICS_KEY, ())
+    )
     values = {}
     for item, m in zip(MGR_STATS_COUNTERS, metrics):
         if MGR_STATS_COUNTER_KINDS[item] is None:
@@ -396,7 +399,7 @@ def client_values(metrics, client_meta, rates):
         ]
         for col, value in columns:
             needs = RATE_COLUMNS[col][0] if col in RATE_COLUMNS else (item,)
-            values[col] = value if all(c.lower() in valid for c in needs) else None
+            values[col] = value if valid.issuperset(needs) else None
     return values
 
 
