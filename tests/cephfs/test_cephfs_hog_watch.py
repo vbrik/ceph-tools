@@ -33,23 +33,24 @@ def metrics(read_bytes=0, write_bytes=0, **pairs):
     return m
 
 
-def rate_series(*samples, duration=1.0):
-    """calc_rates() of one client through the metrics samples, an entry per sample."""
+def value_series(*samples, duration=1.0):
+    """calc_values() of one client through the metrics samples, an entry per sample."""
     state, out = {}, []
     for m in samples:
-        r, state = ct.calc_rates({"c": m}, state, duration)
+        r, state = ct.calc_values({"c": m}, state, duration)
         out.append(r["c"])
     return out
 
 
-def rates(prev, cur, duration=1.0):
-    """calc_rates() of one client going from metrics prev to cur."""
-    return rate_series(prev, cur, duration=duration)[-1]
+def values_after(prev, cur, duration=1.0):
+    """calc_values() of one client going from metrics prev to cur."""
+    return value_series(prev, cur, duration=duration)[-1]
 
 
-def idle_rates(**columns):
-    """A client's calc_rates() entry for no change, with columns overridden."""
-    return {**rates(metrics(), metrics()), **columns}
+def sample_values(m=None, **columns):
+    """A client's calc_values() entry for its first sample m (default metrics()), so no
+    change yet, with columns overridden."""
+    return {**value_series(metrics() if m is None else m)[0], **columns}
 
 
 def make_app(id="admin", delay=1):
@@ -65,9 +66,9 @@ def session_meta(bits="0x000000000080ffff", **extra):
     return meta
 
 
-class CalcRatesTest(unittest.TestCase):
+class CalcValuesTest(unittest.TestCase):
     def test_first_sample_is_no_change(self):
-        r, state = ct.calc_rates(
+        r, state = ct.calc_values(
             {"client.1": metrics(5 * MB, 7 * MB, CAP_HIT=[9, 1])},
             {},
             1.0,
@@ -87,9 +88,61 @@ class CalcRatesTest(unittest.TestCase):
                 "AVG_READ_LATENCY": ct.IDLE,
                 "AVG_WRITE_LATENCY": ct.IDLE,
                 "AVG_METADATA_LATENCY": ct.IDLE,
+                "OPENED_FILES": 0,
+                "PINNED_ICAPS": 0,
+                "OPENED_INODES": 0,
+                "TOTAL_INODES": 0,
+                "READ_IO_SIZES": 5.0,
+                "WRITE_IO_SIZES": 7.0,
             },
         )
         self.assertEqual(set(state), {"client.1"})
+
+    def test_current_values_are_of_the_sample(self):
+        values = sample_values(
+            metrics(
+                6 * MB,
+                9 * MB,
+                CAP_HIT=[3, 1],  # since session start: not shown
+                OPENED_FILES=[12, 40],
+                PINNED_ICAPS=[7, 0],
+                OPENED_INODES=[5, 40],
+            )
+        )
+        self.assertEqual(
+            [
+                values[c]
+                for c in (
+                    "OPENED_FILES",
+                    "PINNED_ICAPS",
+                    "OPENED_INODES",
+                    "TOTAL_INODES",
+                    "READ_IO_SIZES",
+                    "WRITE_IO_SIZES",
+                )
+            ],
+            [12, 7, 5, 40, 6.0, 9.0],
+        )
+        self.assertIs(values["CAP_HIT"], ct.IDLE)
+
+    def test_total_inodes_is_signed(self):
+        # the client sends a signed sum as u64
+        for sent, shown in (
+            (2**63 - 1, 2**63 - 1),
+            (2**63, -(2**63)),
+            (2**64 - 12465, -12465),
+        ):
+            with self.subTest(sent=sent):
+                values = sample_values(metrics(OPENED_INODES=[5, sent]))
+                self.assertEqual(values["TOTAL_INODES"], shown)
+
+    def test_data_since_mount_is_held_over_a_lacking_report(self):
+        series = value_series(
+            metrics(READ_IO_SIZES=[4, 2 * MB]),
+            metrics(READ_IO_SIZES=[0, 0]),
+            metrics(READ_IO_SIZES=[5, 3 * MB]),
+        )
+        self.assertEqual([r["READ_IO_SIZES"] for r in series], [2.0, 2.0, 3.0])
 
     def test_rates_are_change_over_duration(self):
         prev = metrics(
@@ -102,7 +155,7 @@ class CalcRatesTest(unittest.TestCase):
             WRITE_IO_SIZES=[24, 8 * MB],
             STDEV_METADATA_LATENCY=[9, 107],
         )
-        r = rates(prev, cur, 2.0)
+        r = values_after(prev, cur, 2.0)
         self.assertEqual(
             [
                 r[c]
@@ -120,18 +173,18 @@ class CalcRatesTest(unittest.TestCase):
     def test_hit_perc_is_of_the_change_not_since_session_start(self):
         prev = metrics(CAP_HIT=[900, 100], DENTRY_LEASE=[50, 1])
         cur = metrics(CAP_HIT=[910, 130], DENTRY_LEASE=[51, 1])
-        r = rates(prev, cur)
+        r = values_after(prev, cur)
         self.assertEqual((r["CAP_HIT"], r["DENTRY_LEASE"]), (25.0, 100.0))
 
     def test_no_lookups_is_idle_and_all_misses_is_zero(self):
         prev = metrics(CAP_HIT=[900, 100], DENTRY_LEASE=[50, 1])
         cur = metrics(CAP_HIT=[900, 100], DENTRY_LEASE=[50, 5])
-        r = rates(prev, cur)
+        r = values_after(prev, cur)
         self.assertEqual((r["CAP_HIT"], r["DENTRY_LEASE"]), (ct.IDLE, 0.0))
 
     def test_zero_totals_keep_the_previous_totals_and_value(self):
         # mgr/stats alternates cap_hit between a client's totals and [0, 0]
-        series = rate_series(
+        series = value_series(
             *(
                 metrics(CAP_HIT=pair)
                 for pair in ([900, 100], [920, 100], [0, 0], [930, 130])
@@ -141,7 +194,7 @@ class CalcRatesTest(unittest.TestCase):
 
     def test_a_held_zero_stays_zero(self):
         # all misses is 0.0, not IDLE, and a lacking report must not turn it into IDLE
-        series = rate_series(
+        series = value_series(
             *(
                 metrics(CAP_HIT=pair)
                 for pair in ([900, 100], [900, 120], [0, 0], [900, 125])
@@ -150,7 +203,7 @@ class CalcRatesTest(unittest.TestCase):
         self.assertEqual([r["CAP_HIT"] for r in series], [ct.IDLE, 0.0, 0.0, 0.0])
 
     def test_a_column_keeps_its_value_while_one_of_its_counters_lacks_a_report(self):
-        series = rate_series(
+        series = value_series(
             metrics(READ_LATENCY=[1, 0], STDEV_READ_LATENCY=[0, 10]),
             metrics(READ_LATENCY=[2, 0], STDEV_READ_LATENCY=[0, 20]),
             metrics(READ_LATENCY=[0, 0], STDEV_READ_LATENCY=[0, 30]),
@@ -163,17 +216,19 @@ class CalcRatesTest(unittest.TestCase):
 
     def test_a_pair_starts_over_as_a_whole(self):
         # read ops going down restarts the [ops, bytes] pair, bytes too
-        r = rates(metrics(READ_IO_SIZES=[5, MB]), metrics(READ_IO_SIZES=[2, 3 * MB]))
+        r = values_after(
+            metrics(READ_IO_SIZES=[5, MB]), metrics(READ_IO_SIZES=[2, 3 * MB])
+        )
         self.assertEqual((r["READ_IO_SPEED"], r["READ_IO_OPS"]), (0.0, 0.0))
 
     def test_first_nonzero_totals_are_a_start_not_a_change(self):
-        series = rate_series(
+        series = value_series(
             *(metrics(CAP_HIT=pair) for pair in ([0, 0], [900, 100], [910, 130]))
         )
         self.assertEqual([r["CAP_HIT"] for r in series], [ct.IDLE, ct.IDLE, 25.0])
 
     def test_totals_that_go_down_start_over(self):
-        series = rate_series(
+        series = value_series(
             metrics(MB, MB, CAP_HIT=[900, 100]),
             metrics(MB // 2, 2 * MB, CAP_HIT=[5, 1]),
             metrics(MB, 3 * MB, CAP_HIT=[8, 1]),
@@ -185,7 +240,7 @@ class CalcRatesTest(unittest.TestCase):
 
     def test_stdev_sum_of_squares_is_ignored(self):
         # the sum of squares in stdev_metadata_latency can wrap; only its count is used
-        r = rates(
+        r = values_after(
             metrics(STDEV_METADATA_LATENCY=[2**63, 10]),
             metrics(STDEV_METADATA_LATENCY=[5, 14]),
         )
@@ -193,7 +248,7 @@ class CalcRatesTest(unittest.TestCase):
 
     def test_latency_is_the_change_in_sum_over_the_change_in_ops(self):
         # *_latency is a [sec, nsec] sum; stdev_*_latency[1] counts its ops
-        r = rates(
+        r = values_after(
             metrics(READ_LATENCY=[3, 0], STDEV_READ_LATENCY=[0, 10]),
             metrics(READ_LATENCY=[3, 500_000_000], STDEV_READ_LATENCY=[0, 15]),
         )
@@ -201,7 +256,7 @@ class CalcRatesTest(unittest.TestCase):
 
     def test_latency_sum_whose_nsec_rolls_over_did_not_go_down(self):
         # [0 s, 0.9 s] -> [1 s, 0.1 s] is +0.2 s, not a restart
-        r = rates(
+        r = values_after(
             metrics(METADATA_LATENCY=[0, 900_000_000], STDEV_METADATA_LATENCY=[0, 6]),
             metrics(METADATA_LATENCY=[1, 100_000_000], STDEV_METADATA_LATENCY=[0, 10]),
         )
@@ -209,12 +264,12 @@ class CalcRatesTest(unittest.TestCase):
 
     def test_every_client_advances_so_none_spikes_when_it_comes_into_view(self):
         clients = {f"client.{i}": metrics(i * MB, 0) for i in range(100)}
-        _, state = ct.calc_rates(clients, {}, 1.0)
+        _, state = ct.calc_values(clients, {}, 1.0)
         self.assertEqual(set(state), set(clients))
 
     def test_departed_clients_are_dropped(self):
-        _, state = ct.calc_rates({"client.1": metrics()}, {}, 1.0)
-        _, state = ct.calc_rates({"client.2": metrics()}, state, 1.0)
+        _, state = ct.calc_values({"client.1": metrics()}, {}, 1.0)
+        _, state = ct.calc_values({"client.2": metrics()}, state, 1.0)
         self.assertEqual(set(state), {"client.2"})
 
 
@@ -245,22 +300,22 @@ class NormaliseMetricsTest(unittest.TestCase):
         self.assertEqual(list(ct.NORMALISED), ct.MGR_STATS_COUNTERS)
 
 
-class UpdateRatesTest(unittest.TestCase):
+class UpdateValuesTest(unittest.TestCase):
     def setUp(self):
         self.app = make_app()
 
-    def rates(self, at, write_bytes, cap_hit=(1, 1)):
-        # nonzero totals: calc_rates() takes all-zero totals for a lacking report
+    def values(self, at, write_bytes, cap_hit=(1, 1)):
+        # nonzero totals: calc_values() takes all-zero totals for a lacking report
         m = metrics(0, MB + write_bytes, CAP_HIT=list(cap_hit))
         stats = {
             ct.GLOBAL_COUNTERS_KEY: ALL_METRICS,
             ct.GLOBAL_METRICS_KEY: {"client.1": m},
         }
         with mock.patch.object(ct.time, "monotonic", return_value=at):
-            return self.app.update_rates(stats)["client.1"]
+            return self.app.update_values(stats)["client.1"]
 
     def speeds(self, at, write_bytes):
-        return self.rates(at, write_bytes)["WRITE_IO_SPEED"]
+        return self.values(at, write_bytes)["WRITE_IO_SPEED"]
 
     def test_speed_is_held_between_mgr_updates(self):
         # mgr/stats updates every 5s (the default period), polled every second
@@ -280,10 +335,10 @@ class UpdateRatesTest(unittest.TestCase):
         self.assertEqual(self.speeds(14, 5 * MB), 0.0)
 
     def test_hit_perc_goes_idle_when_updates_stop(self):
-        self.rates(0, 0)
-        self.assertEqual(self.rates(2, 0, (4, 2))["CAP_HIT"], 75.0)
-        self.assertEqual(self.rates(12, 0, (4, 2))["CAP_HIT"], 75.0)
-        self.assertIs(self.rates(13, 0, (4, 2))["CAP_HIT"], ct.IDLE)
+        self.values(0, 0)
+        self.assertEqual(self.values(2, 0, (4, 2))["CAP_HIT"], 75.0)
+        self.assertEqual(self.values(12, 0, (4, 2))["CAP_HIT"], 75.0)
+        self.assertIs(self.values(13, 0, (4, 2))["CAP_HIT"], ct.IDLE)
 
     def test_change_after_idle_counts_one_period_and_goes_stale_on_time(self):
         self.speeds(0, 0)
@@ -533,7 +588,7 @@ class RunDisplayTest(unittest.TestCase):
             mock.patch.object(ct.time, "monotonic", lambda: now[0]),
             mock.patch.object(app, "perf_stats_query", return_value=stats) as query,
             mock.patch.object(app, "add_mds_client_metadata"),
-            mock.patch.object(app, "update_rates", return_value={}) as update_rates,
+            mock.patch.object(app, "update_values", return_value={}) as update_values,
             mock.patch.object(app, "draw") as draw,
             mock.patch.object(
                 c, "getmouse", return_value=(0, 1, 2, 0, ct.BUTTON5_PRESSED)
@@ -541,7 +596,7 @@ class RunDisplayTest(unittest.TestCase):
         ):
             app.run_display()
         self.assertEqual(query.call_count, 2)
-        self.assertEqual(update_rates.call_count, 2)
+        self.assertEqual(update_values.call_count, 2)
         self.assertEqual(
             [call.args[2] for call in draw.call_args_list],
             [-1, c.KEY_DOWN, c.KEY_NPAGE, ct.WHEEL_DOWN, -1, c.KEY_RESIZE],
@@ -615,7 +670,7 @@ class SortMenuKeysTest(unittest.TestCase):
         self.assertIsNone(self.app.sort_row)
         self.app.sort_column = "WRITE_IO_SPEED"
         self.press(ord("s"))
-        self.assertEqual(ct.SORT_MENU[self.app.sort_row][0], "WRITE_IO_SPEED")
+        self.assertEqual(ct.COLUMN_KEYS[self.app.sort_row], "WRITE_IO_SPEED")
 
     def test_enter_sorts_by_the_selected_column_and_scrolls_to_the_top(self):
         self.app.voff = 40
@@ -637,7 +692,7 @@ class SortMenuKeysTest(unittest.TestCase):
         self.press(ord("s"), c.KEY_UP)
         self.assertEqual(self.app.sort_row, 0)
         self.press(c.KEY_NPAGE, ct.WHEEL_DOWN)
-        self.assertEqual(self.app.sort_row, len(ct.SORT_MENU) - 1)
+        self.assertEqual(self.app.sort_row, len(ct.COLUMNS) - 1)
 
     def run_keys(self, *keys):
         """Run run_display() on keys; return how many keys were left unread."""
@@ -651,7 +706,7 @@ class SortMenuKeysTest(unittest.TestCase):
         with (
             mock.patch.object(app, "perf_stats_query", return_value=stats),
             mock.patch.object(app, "add_mds_client_metadata"),
-            mock.patch.object(app, "update_rates", return_value={}),
+            mock.patch.object(app, "update_values", return_value={}),
             mock.patch.object(app, "draw"),
         ):
             app.run_display()
@@ -674,7 +729,7 @@ class SortMenuKeysTest(unittest.TestCase):
         with (
             mock.patch.object(app, "perf_stats_query", return_value=stats),
             mock.patch.object(app, "add_mds_client_metadata"),
-            mock.patch.object(app, "update_rates", return_value={}),
+            mock.patch.object(app, "update_values", return_value={}),
             mock.patch.object(app, "draw_sort_menu") as menu,
             mock.patch.object(app, "draw_screen") as screen,
             mock.patch.object(ct.curses, "doupdate"),
@@ -686,6 +741,24 @@ class SortMenuKeysTest(unittest.TestCase):
         self.assertEqual(menu.call_count, 2)
 
 
+class ColumnsTest(unittest.TestCase):
+    def test_keys_are_unique_and_needs_are_counters(self):
+        self.assertEqual(len(set(ct.COLUMN_KEYS)), len(ct.COLUMNS))
+        self.assertIn(ct.DEFAULT_SORT_COLUMN, ct.COLUMN_KEYS)
+        for col in ct.COLUMNS:
+            with self.subTest(col.key):
+                self.assertTrue(col.needs)
+                self.assertLessEqual(set(col.needs), set(ct.MGR_STATS_COUNTERS))
+                self.assertIn(col.when, (ct.NOW, ct.SINCE_MOUNT, ct.LAST_UPDATE))
+
+    def test_changes_are_only_of_cumulative_counters(self):
+        # calc_values() keeps and restarts only CUMULATIVE counters
+        for col in ct.COLUMNS:
+            if col.when != ct.NOW:
+                with self.subTest(col.key):
+                    self.assertLessEqual(set(col.needs), set(ct.CUMULATIVE))
+
+
 class ClientValuesTest(unittest.TestCase):
     def setUp(self):
         self.meta = {"valid_metrics": ALL_METRICS}
@@ -693,75 +766,15 @@ class ClientValuesTest(unittest.TestCase):
     def test_columns_are_the_shown_metric_columns(self):
         _, column_spans = ct.table_heading({})
         text_columns = ct.LEADING_COLUMNS + ct.TRAILING_COLUMNS
-        values = ct.client_values(metrics(), self.meta, idle_rates())
-        self.assertEqual(set(values), set(column_spans) - set(text_columns))
-        self.assertEqual([row[0] for row in ct.SORT_MENU], list(values))
+        values = ct.client_values(self.meta, sample_values())
+        self.assertEqual(
+            list(values), [c for c in column_spans if c not in text_columns]
+        )
+        self.assertEqual(ct.COLUMN_KEYS, list(values))
 
-    def test_values(self):
-        m = metrics(
-            6 * MB,
-            CAP_HIT=[3, 1],  # since session start: not shown
-            OPENED_FILES=[12, 40],
-            OPENED_INODES=[5, 40],
-            WRITE_IO_SIZES=[3, 9 * MB],
-        )
-        r = idle_rates(
-            CAP_HIT=10.0,
-            READ_IO_AVG=64.0,
-            READ_IO_SPEED=1.5,
-            READ_IO_OPS=4.0,
-            WRITE_IO_AVG=4.0,
-            WRITE_IO_SPEED=2.5,
-            WRITE_IO_OPS=6.0,
-            METADATA_OPS=7.0,
-        )
-        values = ct.client_values(m, self.meta, r)
-        self.assertEqual(values["CAP_HIT"], 10.0)
-        self.assertIs(values["DENTRY_LEASE"], ct.IDLE)
-        self.assertEqual(
-            [values[c] for c in ("OPENED_FILES", "OPENED_INODES", "TOTAL_INODES")],
-            [12, 5, 40],
-        )
-        self.assertEqual(
-            [
-                values[c]
-                for c in (
-                    "READ_IO_SIZES",
-                    "READ_IO_AVG",
-                    "READ_IO_SPEED",
-                    "READ_IO_OPS",
-                )
-            ],
-            [6.0, 64.0, 1.5, 4.0],
-        )
-        self.assertEqual(
-            [
-                values[c]
-                for c in (
-                    "WRITE_IO_SIZES",
-                    "WRITE_IO_AVG",
-                    "WRITE_IO_SPEED",
-                    "WRITE_IO_OPS",
-                )
-            ],
-            [9.0, 4.0, 2.5, 6.0],
-        )
-        self.assertEqual(values["METADATA_OPS"], 7.0)
-
-    def test_total_inodes_is_signed(self):
-        # the client sends a signed sum as u64
-        for sent, shown in (
-            (2**63 - 1, 2**63 - 1),
-            (2**63, -(2**63)),
-            (2**64 - 12465, -12465),
-        ):
-            with self.subTest(sent=sent):
-                values = ct.client_values(
-                    metrics(OPENED_INODES=[5, sent]),
-                    self.meta,
-                    idle_rates(),
-                )
-                self.assertEqual(values["TOTAL_INODES"], shown)
+    def test_reported_values_pass_through(self):
+        values = sample_values(CAP_HIT=10.0, READ_IO_SPEED=1.5)
+        self.assertEqual(ct.client_values(self.meta, values), values)
 
     def test_unreported_metric_and_its_derived_columns_are_none(self):
         unreported = (
@@ -771,8 +784,7 @@ class ClientValuesTest(unittest.TestCase):
             "stdev_metadata_latency",
         )
         meta = {"valid_metrics": [m for m in ALL_METRICS if m not in unreported]}
-        r = idle_rates(CAP_HIT=50.0, READ_IO_SPEED=1.0, READ_IO_OPS=1.0)
-        values = ct.client_values(metrics(MB, MB), meta, r)
+        values = ct.client_values(meta, sample_values(CAP_HIT=50.0, READ_IO_OPS=1.0))
         none = {col for col, value in values.items() if value is None}
         self.assertEqual(
             none,
@@ -789,10 +801,7 @@ class ClientValuesTest(unittest.TestCase):
             },
         )
         self.assertTrue(
-            all(
-                v is None
-                for v in ct.client_values(metrics(), {}, idle_rates()).values()
-            )
+            all(v is None for v in ct.client_values({}, sample_values()).values())
         )
 
 
@@ -804,10 +813,10 @@ class RefreshClientsTest(unittest.TestCase):
             for i, files in enumerate((3, 1, 2), 1)
         }
         meta = {"valid_metrics": ALL_METRICS}
-        r = {
-            c: idle_rates(CAP_HIT=hits) for c, hits in zip(clients, (10.0, 90.0, 50.0))
+        values = {
+            c: ct.client_values(meta, sample_values(m, CAP_HIT=hits))
+            for (c, m), hits in zip(clients.items(), (10.0, 90.0, 50.0))
         }
-        values = {c: ct.client_values(m, meta, r[c]) for c, m in clients.items()}
         _, column_spans = ct.table_heading({})
         x_client_id = column_spans[ct.COL_CLIENT_ID][0]
         for column, order in (
@@ -832,7 +841,7 @@ class RefreshClientsTest(unittest.TestCase):
         _, column_spans = ct.table_heading({})
         app.rows_pad = mock.Mock()
         app.rows_pad.getyx.return_value = (0, 0)
-        values = {"client.1": ct.client_values(metrics(), meta, idle_rates())}
+        values = {"client.1": ct.client_values(meta, sample_values())}
         app.draw_rows(column_spans, values, {"client.1": meta})
         drawn = {
             call.args[1]: call.args[2] for call in app.rows_pad.addnstr.call_args_list
