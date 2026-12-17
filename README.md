@@ -154,6 +154,9 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   ops/s, latencies, inode cache size, and recent cap and dentry lease hit
   rates. `-b` prints the table to stdout every refresh, like `top -b`;
   `-b --json` prints each sample as a JSON line (JSONL) instead.
+  `-b -n N --save-state DIR` also saves the samples, anonymized, and
+  `--load-state DIR` replays them without a cluster, paced as captured or,
+  with `--no-delay`, at once.
   Ceph v17.2.5 only. Has its roots in trying to fix that release's broken
   `cephfs-top`.
 - **`cephfs/mds-ops-pretty.py`**: Readable MDS ops (`dump_ops_in_flight`,

@@ -9,8 +9,11 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
+from concurrent.futures import Future
+from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -61,11 +64,18 @@ def make_collector(id="admin"):
     return ct.Collector(id)
 
 
+def mock_collector():
+    """A mock Collector whose next_wait() is the live one's."""
+    collector = mock.Mock()
+    collector.next_wait.side_effect = lambda default: default
+    return collector
+
+
 def make_tui(delay=1, sort="chit"):
     """A Tui for --delay delay and --sort sort, over a mock Collector and a Deriver."""
     return ct.Tui(
         argparse.Namespace(delay=delay, sort=sort),
-        mock.Mock(),
+        mock_collector(),
         ct.Deriver(ct.DEFAULT_MGR_STATS_PERIOD),
         threading.Event(),
     )
@@ -76,15 +86,15 @@ def make_batch(delay=1, sort="chit", json=False):
     Deriver."""
     return ct.Batch(
         argparse.Namespace(delay=delay, sort=sort, json=json),
-        mock.Mock(),
+        mock_collector(),
         ct.Deriver(ct.DEFAULT_MGR_STATS_PERIOD),
         threading.Event(),
     )
 
 
-def raw_sample(stats, errors=()):
+def raw_sample(stats, errors=(), clock=0.0):
     """A RawSample of stats at Unix time 1000."""
-    return ct.RawSample(1000.0, stats, errors)
+    return ct.RawSample(1000.0, clock, stats, errors)
 
 
 def snapshot(client_metadata, values=None, errors=(), interval=None):
@@ -352,8 +362,7 @@ class UpdateValuesTest(unittest.TestCase):
             ct.GLOBAL_COUNTERS_KEY: ALL_METRICS,
             ct.GLOBAL_METRICS_KEY: {"client.1": m},
         }
-        with mock.patch.object(ct.time, "monotonic", return_value=at):
-            return self.deriver.update_values(stats)[0]["client.1"]
+        return self.deriver.update_values(stats, at)[0]["client.1"]
 
     def speeds(self, at, write_bytes):
         return self.values(at, write_bytes)["WRITE_IO_SPEED"]
@@ -402,8 +411,7 @@ class UpdateValuesTest(unittest.TestCase):
 
     def interval(self, at, write_bytes):
         stats = {ct.GLOBAL_METRICS_KEY: {"client.1": metrics(0, MB + write_bytes)}}
-        with mock.patch.object(ct.time, "monotonic", return_value=at):
-            return self.deriver.update_values(stats)[1]
+        return self.deriver.update_values(stats, at)[1]
 
     def test_interval_is_of_the_values_returned(self):
         self.assertIsNone(self.interval(0, 0))  # nothing to change from yet
@@ -1206,7 +1214,9 @@ class RunBatchTest(unittest.TestCase):
             if isinstance(answer, Exception):
                 raise answer
             clients = {} if answer == self.NONE else {"client.1": []}
-            return raw_sample({"n": answer, ct.GLOBAL_METRICS_KEY: clients})
+            return raw_sample(
+                {"n": answer, ct.GLOBAL_METRICS_KEY: clients}, clock=now[0]
+            )
 
         out, err = io.StringIO(), io.StringIO()
         with (
@@ -1264,15 +1274,6 @@ class RunBatchTest(unittest.TestCase):
         )
         self.assertEqual(out, "t1\nrow\n\nt3\nrow\n")
         self.assertEqual(err, "'fs perf stats' failed: down\n")
-
-    def test_waits_longer_for_the_first_mds_metadata(self):
-        app = make_batch()
-        app.exit_ev.set()
-        app.run(None)
-        self.assertEqual(
-            app.collector.mds_meta_fetch_wait, ct.BATCH_MDS_META_FETCH_WAIT
-        )
-        self.assertGreater(ct.BATCH_MDS_META_FETCH_WAIT, ct.MDS_META_FETCH_WAIT)
 
     def test_first_query_error_ends_the_tool(self):
         with self.assertRaises(ct.CommandError):
@@ -1587,9 +1588,10 @@ class CollectTest(unittest.TestCase):
                 collector, "add_mds_client_metadata", add_mds_client_metadata
             ),
             mock.patch.object(ct.time, "time", return_value=5.0),
+            mock.patch.object(ct.time, "monotonic", return_value=7.0),
         ):
             raw = collector.collect()
-        self.assertEqual(raw, ct.RawSample(5.0, stats, ("mds slow",)))
+        self.assertEqual(raw, ct.RawSample(5.0, 7.0, stats, ("mds slow",)))
         self.assertEqual(
             raw.stats[ct.CLIENT_METADATA_KEY]["client.1"]["hostname"], "h1"
         )
@@ -1674,6 +1676,327 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
             self.app.fetch_mds_client_metadata()
 
 
+def whole_stats(metrics_by_client, client_metadata, **extra):
+    """A whole 'fs perf stats' answer, extra its other top-level keys."""
+    return {
+        "version": ct.MGR_STATS_VERSION,
+        ct.GLOBAL_COUNTERS_KEY: ALL_METRICS,
+        ct.GLOBAL_METRICS_KEY: metrics_by_client,
+        ct.CLIENT_METADATA_KEY: client_metadata,
+        **extra,
+    }
+
+
+def done_future(fn):
+    """run_in_daemon_thread() run at once, so MDS fetches finish when started."""
+    future = Future()
+    future.set_result(fn())
+    return future
+
+
+class AnonymizerTest(unittest.TestCase):
+    def test_pseudonyms_are_consistent_and_keep_what_host_name_reads(self):
+        a = ct.Anonymizer()
+        self.assertEqual(
+            a.client_meta(
+                {
+                    "hostname": "node1.example.com",
+                    "IP": "192.168.1.5",
+                    "root": "/volumes/csi/v1",
+                    "mount_point": "/",
+                    "kernel_version": "4.19",
+                    "valid_metrics": ["cap_hit"],
+                    "foo": "unread",
+                }
+            ),
+            {
+                "IP": "10.0.0.1",
+                "hostname": "h1.h2.h3",
+                "root": "/d1/d2/d3",
+                "mount_point": "/",
+                "kernel_version": "4.19",
+                "valid_metrics": ["cap_hit"],
+            },
+        )
+        # the short form shares its short name, a path its prefix; absent stays absent
+        self.assertEqual(
+            a.client_meta({"hostname": "node1", "root": "/volumes/csi/v2"}),
+            {"hostname": "h1", "root": "/d1/d2/d4"},
+        )
+        # an address hostname stays an address, the same one as the IP field's
+        self.assertEqual(
+            a.client_meta({"hostname": "192.168.1.5"}), {"hostname": "10.0.0.1"}
+        )
+        self.assertEqual(
+            a.client_meta({"hostname": "localhost.localdomain"}),
+            {"hostname": "localhost.h4"},
+        )
+        self.assertEqual(
+            ct.host_name({"hostname": "localhost", "IP": a.ip("1.2.3.4")}), "10.0.0.2"
+        )
+
+    def test_identifying_fields_that_are_not_text_are_dropped(self):
+        self.assertEqual(ct.Anonymizer().client_meta({"hostname": 5, "root": None}), {})
+
+    def test_stats_keep_only_what_the_tool_reads(self):
+        stats = whole_stats(
+            {"client.1": metrics()},
+            {"client.1": {"hostname": "n", "foo": 1}},
+            metrics={"mds.0": {}},
+            delayed_ranks=[],
+        )
+        kept = ct.Anonymizer().stats(stats)
+        self.assertEqual(set(kept), set(ct.KEPT_STATS_KEYS))
+        self.assertEqual(kept[ct.CLIENT_METADATA_KEY], {"client.1": {"hostname": "h1"}})
+        self.assertEqual(stats[ct.CLIENT_METADATA_KEY]["client.1"]["hostname"], "n")
+
+    def test_scrub_replaces_whole_values_seen(self):
+        a = ct.Anonymizer()
+        a.client_meta({"hostname": "node1.example.com", "IP": "192.168.1.5"})
+        self.assertEqual(
+            a.scrub("node1.example.com: 192.168.1.5 up, 192.168.1.50 down, node1 ok"),
+            "h1.h2.h3: 10.0.0.1 up, 192.168.1.50 down, node1 ok",
+        )
+        self.assertEqual(ct.Anonymizer().scrub("as is"), "as is")
+
+
+class CollectorForTest(unittest.TestCase):
+    def collector(self, batch=False, load_state=None):
+        args = argparse.Namespace(
+            id="admin", batch=batch, load_state=load_state, no_delay=True
+        )
+        return ct.collector_for(args)
+
+    def test_batch_waits_longer_for_the_first_mds_metadata(self):
+        self.assertEqual(self.collector().mds_meta_fetch_wait, ct.MDS_META_FETCH_WAIT)
+        self.assertEqual(
+            self.collector(batch=True).mds_meta_fetch_wait,
+            ct.BATCH_MDS_META_FETCH_WAIT,
+        )
+        self.assertGreater(ct.BATCH_MDS_META_FETCH_WAIT, ct.MDS_META_FETCH_WAIT)
+
+    def test_load_state_replays(self):
+        collector = self.collector(load_state="dir")
+        self.assertIsInstance(collector, ct.ReplayCollector)
+        self.assertFalse(collector.realtime)
+
+
+class CaptureTest(unittest.TestCase):
+    """A live --save-state run, replayed."""
+
+    PERIOD = 5
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def run_batch(self, collector, deriver, iterations=None, advance=True):
+        """Batch --json run by collector; return (JSON lines, stderr, waits). With
+        advance, each wait moves the fake clocks on."""
+        app = make_batch(delay=self.PERIOD, json=True)
+        app.collector, app.deriver = collector, deriver
+        out, err, waits = io.StringIO(), io.StringIO(), []
+
+        def wait(t):
+            waits.append(t)
+            if advance:
+                self.now += t
+
+        with (
+            mock.patch.object(app.exit_ev, "wait", side_effect=wait),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            app.run(iterations)
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        return lines, err.getvalue(), waits
+
+    def live(self):
+        """Capture a live run: an empty first answer (retried), a client, a failed query,
+        a second client whose metadata only the MDS has; return its run_batch()."""
+        valid = {"valid_metrics": ALL_METRICS}
+        meta1 = {
+            "hostname": "node1.example.com",
+            "IP": "192.168.1.5",
+            "root": "/volumes/csi/v1",
+            "mount_point": "/mnt/a",
+            **valid,
+        }
+        mds = {
+            "client.2": {
+                "hostname": "node2",
+                "root": "/volumes/csi/v2",
+                "kernel_version": "4.19",
+                **valid,
+            }
+        }
+        answers = [
+            whole_stats({}, {}),
+            whole_stats(
+                {"client.1": metrics(MB, 0, CAP_HIT=[1, 1])}, {"client.1": meta1}
+            ),
+            ct.CommandError("'fs perf stats' failed: mgr on 192.168.1.5 down"),
+            whole_stats(
+                {
+                    "client.1": metrics(11 * MB, 0, CAP_HIT=[4, 2]),
+                    "client.2": metrics(0, 5 * MB, CAP_HIT=[1, 1]),
+                },
+                {"client.1": meta1, "client.2": {"hostname": "N/A"}},
+                metrics={"mds.0": {}},
+            ),
+            whole_stats(
+                {
+                    "client.1": metrics(31 * MB, 0, CAP_HIT=[9, 2]),
+                    "client.2": metrics(0, 15 * MB, CAP_HIT=[1, 1]),
+                },
+                {"client.1": meta1, "client.2": {}},
+            ),
+        ]
+
+        def query():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        collector = ct.Collector("admin")
+        collector.capture = ct.CaptureWriter(self.dir, self.PERIOD)
+        self.now = 100.0
+        with (
+            mock.patch.object(collector, "perf_stats_query", side_effect=query),
+            mock.patch.object(
+                collector, "fetch_mds_client_metadata", return_value=(mds, None)
+            ),
+            mock.patch.object(ct, "run_in_daemon_thread", done_future),
+            mock.patch.object(ct.time, "monotonic", lambda: self.now),
+            mock.patch.object(ct.time, "time", lambda: 1e9 + self.now),
+        ):
+            return self.run_batch(collector, ct.Deriver(self.PERIOD), iterations=3)
+
+    def replay(self, iterations=None):
+        collector = ct.ReplayCollector(self.dir, realtime=False)
+        collector.connect()
+        return self.run_batch(
+            collector, ct.Deriver(collector.mgr_stats_period), iterations, advance=False
+        )
+
+    def test_replay_prints_what_the_live_run_did_with_pseudonyms(self):
+        live, live_err, _ = self.live()
+        replayed, err, waits = self.replay()
+        self.assertEqual(len(live), 3)
+        self.assertEqual(live_err, "'fs perf stats' failed: mgr on 192.168.1.5 down\n")
+        self.assertEqual(err, "'fs perf stats' failed: mgr on 10.0.0.1 down\n")
+        self.assertEqual(waits, [0] * len(waits))
+        pseudonyms = {
+            "node1": "h1",
+            "node2": "h4",
+            "/volumes/csi/v1": "/d1/d2/d3",
+            "/volumes/csi/v2": "/d1/d2/d6",
+        }
+        for line in live:
+            for row in line["rows"]:
+                row["host"] = pseudonyms[row["host"]]
+                row["mount_root"] = pseudonyms[row["mount_root"]]
+        self.assertEqual(replayed, live)
+        # rates come from the captured clock: 10 MiB over the 10 s since the previous
+        # sample (the failed query between does not count), then 20 MiB over 5 s
+        self.assertEqual([line["interval"] for line in replayed], [None, 10.0, 5.0])
+        self.assertEqual(
+            [
+                r["rsp"]
+                for line in replayed
+                for r in line["rows"]
+                if r["client_id"] == 1
+            ],
+            [0.0, 1.0, 4.0],
+        )
+
+    def test_capture_holds_every_query_trimmed(self):
+        self.live()
+        meta = json.loads((self.dir / ct.CAPTURE_META_FILE).read_text())
+        self.assertEqual(meta, {"mgr_stats_period": self.PERIOD})
+        lines = [
+            json.loads(x)
+            for x in (self.dir / ct.CAPTURE_SAMPLES_FILE).read_text().splitlines()
+        ]
+        self.assertEqual(
+            [("error" in x, x["clock"]) for x in lines],
+            [(False, 0), (False, 1), (True, 6), (False, 11), (False, 16)],
+        )
+        self.assertNotIn("metrics", lines[3]["stats"])
+        self.assertEqual(
+            lines[3]["stats"][ct.CLIENT_METADATA_KEY]["client.2"]["kernel_version"],
+            "4.19",
+        )
+
+    def test_iterations_stop_a_replay_early(self):
+        self.live()
+        self.assertEqual(len(self.replay(iterations=2)[0]), 2)
+
+    def write_capture(self, *clocks):
+        writer = ct.CaptureWriter(self.dir, self.PERIOD)
+        for clock in clocks:
+            writer.sample(raw_sample(whole_stats({}, {}), clock=clock))
+
+    def test_realtime_replay_waits_until_each_sample_is_due(self):
+        self.write_capture(50, 55, 62)
+        collector = ct.ReplayCollector(self.dir, realtime=True)
+        collector.connect()
+        self.now = 100.0
+        with mock.patch.object(ct.time, "monotonic", lambda: self.now):
+            self.assertEqual(collector.collect().clock, 0)
+            self.assertEqual(collector.next_wait(99), 5)
+            self.now = 105.5  # late: the next one is still due on time
+            self.assertEqual(collector.collect().clock, 5)
+            self.assertEqual(collector.next_wait(99), 6.5)
+            self.now = 120
+            collector.collect()
+            self.assertEqual(collector.next_wait(99), 0)
+            with self.assertRaises(ct.CaptureEnd):
+                collector.collect()
+
+    def test_empty_or_malformed_capture_ends_the_tool(self):
+        self.write_capture()
+        with self.assertRaisesRegex(ct.ToolError, "capture has no samples"):
+            ct.ReplayCollector(self.dir, False).connect()
+        (self.dir / ct.CAPTURE_SAMPLES_FILE).write_text(
+            '{"time": 1, "clock": 0, "error": "x"}\n{"time": 1}\n'
+        )
+        collector = ct.ReplayCollector(self.dir, False)
+        with self.assertRaisesRegex(ct.ToolError, r"samples.jsonl:2: not a sample"):
+            collector.connect()
+            collector.collect()
+        (self.dir / ct.CAPTURE_META_FILE).write_text("{}")
+        with self.assertRaisesRegex(ct.ToolError, "no positive mgr_stats_period"):
+            ct.ReplayCollector(self.dir, False).connect()
+        with self.assertRaisesRegex(ct.ToolError, "cannot read --load-state capture"):
+            ct.ReplayCollector(self.dir / "missing", False).connect()
+
+    def test_tui_keeps_the_last_sample_at_the_end_of_the_capture(self):
+        app = make_tui()
+        app.stdscr = mock.Mock()
+        keys = [-1, ord("q")]
+        app.stdscr.getch.side_effect = lambda: keys.pop(0)
+        with (
+            mock.patch.object(
+                app.collector,
+                "collect",
+                side_effect=[raw_sample({"n": 1}), ct.CaptureEnd],
+            ),
+            mock.patch.object(app.collector, "next_wait", return_value=0),
+            mock.patch.object(app.deriver, "snapshot", side_effect=lambda r: r.stats),
+            mock.patch.object(app, "draw") as draw,
+        ):
+            app.run_display()
+        self.assertEqual(
+            [(c.args[0], c.args[2]) for c in draw.call_args_list],
+            [({"n": 1}, True), ({"n": 1}, False)],
+        )
+        self.assertEqual(app.query_error, "end of the capture")
+        self.assertEqual(app.stdscr.timeout.call_args_list[-1].args, (-1,))
+
+
 class CliTest(unittest.TestCase):
     def run_script(self, *args, env=None):
         return subprocess.run(
@@ -1708,6 +2031,53 @@ class CliTest(unittest.TestCase):
                 r = self.run_script(*args)
                 self.assertEqual(r.returncode, 2)
                 self.assertIn(message, r.stderr)
+
+    def test_state_options_need_their_mode(self):
+        for args, message in (
+            (
+                ("-b", "--save-state", "x"),
+                "--save-state requires -b/--batch and -n/--iterations",
+            ),
+            (
+                ("--load-state", "x", "-d", "5"),
+                "-d/--delay does not apply to --load-state",
+            ),
+            (("--load-state", "x", "--id", "a"), "--id does not apply to --load-state"),
+            (("--load-state", "x", "--save-state", "y"), "not allowed with argument"),
+            (("--no-delay",), "--no-delay requires --load-state"),
+        ):
+            with self.subTest(args=args):
+                r = self.run_script(*args)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(message, r.stderr)
+
+    def test_save_state_dir_in_use_fails_before_connecting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "x").touch()
+            r = self.run_script(
+                "-b",
+                "-n",
+                "1",
+                "--save-state",
+                tmp,
+                env={**os.environ, "CEPH_CONF": "/nonexistent/ceph.conf"},
+            )
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, f"--save-state directory is not empty: {tmp}\n")
+
+    def test_load_state_replays_without_a_cluster(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = ct.CaptureWriter(Path(tmp), 5)
+            for clock in (0, 5):
+                stats = whole_stats(
+                    {"client.1": metrics()}, {"client.1": {"hostname": "n1"}}
+                )
+                writer.sample(raw_sample(stats, clock=clock))
+            r = self.run_script("--load-state", tmp, "-b", "--json", "--no-delay")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [json.loads(x) for x in r.stdout.splitlines()]
+        self.assertEqual([x["interval"] for x in lines], [None, None])
+        self.assertEqual([x["rows"][0]["host"] for x in lines], ["h1", "h1"])
 
     def test_error_exits_1_with_message(self):
         r = self.run_script(env={**os.environ, "CEPH_CONF": "/nonexistent/ceph.conf"})

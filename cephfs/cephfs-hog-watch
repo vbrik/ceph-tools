@@ -13,15 +13,19 @@ import curses
 import errno
 import functools
 import ipaddress
+import itertools
 import json
 import math
 import os
+import re
 import signal
 import sys
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, wait
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from threading import Event, Thread
 from typing import NamedTuple
 
@@ -37,6 +41,11 @@ class ToolError(Exception):
 class CommandError(ToolError):
     """A mon or mgr command that failed or timed out; once the tool shows a sample,
     one that does not end it."""
+
+
+class CaptureEnd(Exception):
+    """ReplayCollector.collect() has replayed every sample. Not a CommandError, which
+    the Tui would show over the last sample and then query again."""
 
 
 # 'fs perf stats' output version this tool understands
@@ -90,6 +99,27 @@ MGR_STATS_MISSING = "N/A"
 
 GLOBAL_METRICS_KEY = "global_metrics"
 GLOBAL_COUNTERS_KEY = "global_counters"
+
+# a --save-state capture: {"mgr_stats_period": s} ...
+CAPTURE_META_FILE = "meta.json"
+# ... and a JSON line per Collector.collect(): {"time", "clock", "stats", "errors"} or,
+# for a failed query, {"time", "clock", "error"}; clock is s since the first line
+CAPTURE_SAMPLES_FILE = "samples.jsonl"
+# what a capture keeps of 'fs perf stats': what this tool reads
+KEPT_STATS_KEYS = (
+    "version",
+    GLOBAL_COUNTERS_KEY,
+    GLOBAL_METRICS_KEY,
+    CLIENT_METADATA_KEY,
+)
+KEPT_CLIENT_METADATA_KEYS = (
+    CLIENT_METADATA_IP_KEY,
+    CLIENT_METADATA_HOSTNAME_KEY,
+    CLIENT_METADATA_MOUNT_ROOT_KEY,
+    CLIENT_METADATA_MOUNT_POINT_KEY,
+    "kernel_version",
+    CLIENT_METADATA_VALID_METRICS_KEY,
+)
 
 
 class _Idle:
@@ -426,6 +456,8 @@ class RawSample:
     """What one collection gathered, as the cluster sent it."""
 
     time: float  # Unix time of the query
+    # time.monotonic() then, or a capture's s since its first query; rates are timed by it
+    clock: float
     stats: dict  # 'fs perf stats' answer, MDS metadata merged into its client_metadata
     errors: tuple[str, ...]  # what went wrong gathering MDS metadata, short of failing
 
@@ -839,10 +871,10 @@ class Deriver:
         self.values = {}
         self.values_interval = None  # update_values() interval of self.values
 
-    def update_values(self, stats_json):
-        """Return (calc_values(), interval) for the latest mgr/stats update, interval the
-        seconds its LAST_UPDATE values are over: None for the first sample, which has no
-        previous one to change from.
+    def update_values(self, stats_json, now):
+        """Return (calc_values(), interval) for the latest mgr/stats update, queried at
+        now (RawSample.clock), interval the seconds its LAST_UPDATE values are over: None
+        for the first sample, which has no previous one to change from.
 
         mgr/stats updates once per mgr_stats_period, so a shorter refresh mostly gets
         the same sample again: keep the last values until the sample changes. A changed
@@ -855,7 +887,6 @@ class Deriver:
         a multiple of the period catches a varying number of updates, so its rates
         swing around the true one (-d 7 over 5 s updates: about 0.7x, then 1.4x).
         """
-        now = time.monotonic()
         since_query = 0 if self.last_query_time is None else now - self.last_query_time
         self.last_query_time = now
         metrics = stats_json[GLOBAL_METRICS_KEY]
@@ -873,7 +904,7 @@ class Deriver:
 
     def snapshot(self, raw):
         """Return the Snapshot of RawSample raw; see update_values()."""
-        values, interval = self.update_values(raw.stats)
+        values, interval = self.update_values(raw.stats, raw.clock)
         return build_snapshot(raw, values, interval)
 
 
@@ -881,7 +912,7 @@ class Collector:
     """The collect stage: the cluster connection, and the cache of MDS client metadata
     that fills in what mgr/stats loses."""
 
-    def __init__(self, client_name):
+    def __init__(self, client_name, mds_meta_fetch_wait=MDS_META_FETCH_WAIT):
         self.rados = None
         self.cephfs = None
         self.client_name = client_name
@@ -890,8 +921,9 @@ class Collector:
         self.mds_meta_seen = set()
         self.mds_meta_fetch = None  # (Future, clients it was started for, start time)
         self.mds_meta_next_fetch = 0
-        self.mds_meta_fetch_wait = MDS_META_FETCH_WAIT
+        self.mds_meta_fetch_wait = mds_meta_fetch_wait
         self.mds_meta_error = None
+        self.capture = None  # a CaptureWriter that collect() saves to (--save-state)
 
     def connect(self):
         """Connect to the cluster, check it runs mgr/stats and read mgr_stats_period."""
@@ -961,11 +993,25 @@ class Collector:
 
     def collect(self):
         """Return a RawSample: perf_stats_query() with add_mds_client_metadata(). Raise
-        as perf_stats_query() does."""
-        stats_json = self.perf_stats_query()
+        as perf_stats_query() does. With self.capture, save the sample, or the failed
+        query, first."""
+        try:
+            stats_json = self.perf_stats_query()
+        except CommandError as e:
+            if self.capture:
+                self.capture.error(time.time(), time.monotonic(), str(e))
+            raise
         self.add_mds_client_metadata(stats_json)
         errors = tuple(e for e in (self.mds_meta_error,) if e)
-        return RawSample(time.time(), stats_json, errors)
+        raw = RawSample(time.time(), time.monotonic(), stats_json, errors)
+        if self.capture:
+            self.capture.sample(raw)
+        return raw
+
+    def next_wait(self, default):
+        """Return the seconds to wait before the next collect(): default, the refresh
+        interval or retry delay the caller asks for (ReplayCollector paces otherwise)."""
+        return default
 
     def add_mds_client_metadata(self, stats_json):
         """Merge client metadata from MDS 'session ls' into stats_json.
@@ -1081,6 +1127,246 @@ class Collector:
             answers.append(answer)
         error = f"MDS session ls failed ({'; '.join(errors)})" if errors else None
         return answers, error
+
+
+def collector_for(args):
+    """Return the collect stage the command line asks for: a ReplayCollector with
+    --load-state, else a Collector that waits longer for the first MDS metadata with
+    --batch, as there are no keys to keep responsive."""
+    if args.load_state is not None:
+        return ReplayCollector(args.load_state, realtime=not args.no_delay)
+    return Collector(
+        args.id, BATCH_MDS_META_FETCH_WAIT if args.batch else MDS_META_FETCH_WAIT
+    )
+
+
+def resolve_save_dir(path):
+    """Return the --save-state directory path, created if missing. Raise ToolError
+    unless it is empty."""
+    save_dir = Path(path)
+    try:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        empty = not any(save_dir.iterdir())
+    except OSError as e:
+        raise ToolError(f"--save-state directory: {e}")
+    if not empty:
+        raise ToolError(f"--save-state directory is not empty: {save_dir}")
+    return save_dir
+
+
+class Anonymizer:
+    """Pseudonyms for what identifies hosts and paths in a capture, so it is safe to
+    share: the same value always gets the same pseudonym, in every sample.
+
+    An IP, and a hostname that is one, becomes 10.x.y.z, so host_name() still takes
+    it for an address. Other hostnames are renamed label by label (hN) and paths
+    component by component (dN), keeping the short name host_name() shows, the depth
+    of paths and their shared prefixes; localhost labels are kept, as host_name()
+    reads them.
+    """
+
+    def __init__(self):
+        self.names = {}  # {(kind, original): pseudonym}
+        self.counters = defaultdict(lambda: itertools.count(1))  # {kind: pseudonym #s}
+        self.originals = {}  # {whole original value: pseudonym}, for scrub()
+
+    def name(self, kind, value):
+        """Return the pseudonym of value, numbered in the order kind's values come."""
+        if (kind, value) not in self.names:
+            n = next(self.counters[kind])
+            self.names[kind, value] = (
+                f"10.{n >> 16 & 255}.{n >> 8 & 255}.{n & 255}"
+                if kind == "ip"
+                else f"{kind}{n}"
+            )
+        return self.names[kind, value]
+
+    def ip(self, value):
+        return self.name("ip", value)
+
+    def hostname(self, value):
+        try:
+            ipaddress.ip_address(value)
+            return self.ip(value)
+        except ValueError:
+            return ".".join(
+                label
+                if label.lower() in LOCALHOST_NAMES or not label
+                else self.name("h", label)
+                for label in value.split(".")
+            )
+
+    def path(self, value):
+        return "/".join(c and self.name("d", c) for c in value.split("/"))
+
+    def client_meta(self, meta):
+        """Return a client's metadata with only KEPT_CLIENT_METADATA_KEYS, anonymized; an
+        identifying field that is not text is dropped."""
+        how = {
+            CLIENT_METADATA_IP_KEY: self.ip,
+            CLIENT_METADATA_HOSTNAME_KEY: self.hostname,
+            CLIENT_METADATA_MOUNT_ROOT_KEY: self.path,
+            CLIENT_METADATA_MOUNT_POINT_KEY: self.path,
+        }
+        out = {}
+        for key in KEPT_CLIENT_METADATA_KEYS:
+            if key not in meta:
+                continue
+            value = meta[key]
+            if key in how:
+                if not isinstance(value, str):
+                    continue
+                self.originals[value] = out[key] = how[key](value)
+            else:
+                out[key] = value
+        return out
+
+    def stats(self, stats):
+        """Return an 'fs perf stats' answer with only KEPT_STATS_KEYS, anonymized."""
+        kept = {k: stats[k] for k in KEPT_STATS_KEYS if k in stats}
+        kept[CLIENT_METADATA_KEY] = {
+            client_id: self.client_meta(meta)
+            for client_id, meta in stats[CLIENT_METADATA_KEY].items()
+        }
+        return kept
+
+    def scrub(self, text):
+        """Return error text with the whole metadata values seen so far replaced by
+        their pseudonyms."""
+        # shortcut: only values already seen are scrubbed from daemon error text; a
+        # host or path first named in an error stays
+        if not self.originals:
+            return text
+        pattern = "|".join(
+            map(re.escape, sorted(self.originals, key=len, reverse=True))
+        )
+        return re.sub(
+            rf"(?<![\w.-])(?:{pattern})(?![\w.-])",
+            lambda m: self.originals[m[0]],
+            text,
+        )
+
+
+class CaptureWriter:
+    """Writes a --save-state capture to save_dir: CAPTURE_META_FILE, then a line of
+    CAPTURE_SAMPLES_FILE per collect, anonymized. Each line is flushed as written, so
+    an interrupted capture keeps its samples."""
+
+    def __init__(self, save_dir, mgr_stats_period):
+        (save_dir / CAPTURE_META_FILE).write_text(
+            json.dumps({"mgr_stats_period": mgr_stats_period})
+        )
+        self.samples_path = save_dir / CAPTURE_SAMPLES_FILE
+        self.samples_path.touch()  # a capture without samples is still one
+        self.anonymizer = Anonymizer()
+        self.origin = None  # clock of the first line
+
+    def write(self, unix_time, clock, **fields):
+        if self.origin is None:
+            self.origin = clock
+        line = {"time": unix_time, "clock": clock - self.origin, **fields}
+        with self.samples_path.open("a") as f:
+            f.write(json.dumps(line, separators=(",", ":")) + "\n")
+
+    def sample(self, raw):
+        """Save RawSample raw."""
+        self.write(
+            raw.time,
+            raw.clock,
+            stats=self.anonymizer.stats(raw.stats),
+            errors=[self.anonymizer.scrub(e) for e in raw.errors],
+        )
+
+    def error(self, unix_time, clock, message):
+        """Save a failed query."""
+        self.write(unix_time, clock, error=self.anonymizer.scrub(message))
+
+
+class ReplayCollector:
+    """The collect stage over a --save-state capture (--load-state): collect() returns
+    its samples in order, and next_wait() paces them as captured, or with realtime
+    False not at all. Rates come from the captured clock either way."""
+
+    def __init__(self, load_dir, realtime):
+        self.load_dir = Path(load_dir)
+        self.realtime = realtime
+        self.mgr_stats_period = DEFAULT_MGR_STATS_PERIOD
+        self.lines = iter(())  # (line number, text) of CAPTURE_SAMPLES_FILE
+        self.next_record = None  # the record collect() returns next
+        self.start = None  # time.monotonic() of clock 0, from the first collect()
+
+    def connect(self):
+        """Read the capture's mgr_stats_period and its first sample. Raise ToolError if
+        the capture cannot be read."""
+        try:
+            meta = json.loads((self.load_dir / CAPTURE_META_FILE).read_text())
+            samples = (self.load_dir / CAPTURE_SAMPLES_FILE).read_text()
+        except (OSError, ValueError) as e:
+            raise ToolError(f"cannot read --load-state capture: {e}")
+        period = meta.get("mgr_stats_period") if isinstance(meta, dict) else None
+        if not (isinstance(period, (int, float)) and period > 0):
+            raise ToolError(
+                f"{self.load_dir / CAPTURE_META_FILE}: no positive mgr_stats_period"
+            )
+        self.mgr_stats_period = period
+        self.lines = enumerate(samples.splitlines(), 1)
+        self.next_record = self.read_record()
+        if self.next_record is None:
+            raise ToolError(f"capture has no samples: {self.load_dir}")
+
+    def fini(self):
+        pass
+
+    def read_record(self):
+        """Return the next CAPTURE_SAMPLES_FILE record, None after the last. Raise
+        ToolError if it is malformed: a capture is input like an mgr answer."""
+        number, line = next(self.lines, (None, None))
+        if line is None:
+            return None
+        try:
+            record = json.loads(line)
+            if not (
+                isinstance(record, dict)
+                and all(
+                    isinstance(record.get(k), (int, float)) for k in ("time", "clock")
+                )
+                and (
+                    isinstance(record.get("error"), str)
+                    or (
+                        isinstance(record.get("errors"), list)
+                        and all(isinstance(e, str) for e in record["errors"])
+                    )
+                )
+            ):
+                raise ValueError("not a sample or a failed query")
+            if "error" not in record:
+                check_perf_stats(record.get("stats"))
+        except (ValueError, ToolError) as e:
+            raise ToolError(f"{self.load_dir / CAPTURE_SAMPLES_FILE}:{number}: {e}")
+        return record
+
+    def collect(self):
+        """Return the next RawSample. Raise CommandError for a failed query, as captured,
+        and CaptureEnd after the last line."""
+        record = self.next_record
+        if record is None:
+            raise CaptureEnd
+        if self.start is None:
+            self.start = time.monotonic() - record["clock"]
+        self.next_record = self.read_record()
+        if "error" in record:
+            raise CommandError(record["error"])
+        return RawSample(
+            record["time"], record["clock"], record["stats"], tuple(record["errors"])
+        )
+
+    def next_wait(self, default):
+        """Return the seconds until the next sample is due as captured (0 without
+        realtime, or after the last one); default, what live collection would wait, does
+        not apply."""
+        if not self.realtime or self.next_record is None:
+            return 0
+        return max(0, self.start + self.next_record["clock"] - time.monotonic())
 
 
 class Tui:
@@ -1324,7 +1610,7 @@ class Tui:
 
         A failed query ends the tool only if there is no sample yet: later, during an
         mgr failover say, the header shows the error over the last sample until a query
-        succeeds.
+        succeeds. Once a replay ends, its last sample stays until q.
         """
         key = -1  # getch() for "no key"
         next_query = 0
@@ -1334,6 +1620,9 @@ class Tui:
             if fresh:
                 try:
                     raw = self.collector.collect()
+                except CaptureEnd:
+                    self.query_error, fresh = "end of the capture", False
+                    next_query = math.inf
                 except CommandError as e:
                     if snapshot is None:
                         raise
@@ -1341,13 +1630,20 @@ class Tui:
                 else:
                     self.query_error = None
                     snapshot = self.deriver.snapshot(raw)
-                # timed from the end of the query, so a slow mgr is not queried back to back
-                next_query = time.monotonic() + self.refresh_interval_secs
+                if next_query != math.inf:
+                    # timed from the end of the query, so a slow mgr is not queried back
+                    # to back
+                    next_query = time.monotonic() + self.collector.next_wait(
+                        self.refresh_interval_secs
+                    )
             self.draw(snapshot, key, fresh)
             # querying on a key would hammer the mgr while one is held
-            # ceil: waking early would redraw the old sample, then query right after
+            # ceil: waking early would redraw the old sample, then query right after;
+            # -1: no more queries, wait for a key
             self.stdscr.timeout(
-                max(0, math.ceil((next_query - time.monotonic()) * 1000))
+                -1
+                if next_query == math.inf
+                else max(0, math.ceil((next_query - time.monotonic()) * 1000))
             )
             key = self.stdscr.getch()
             if key == curses.KEY_MOUSE:
@@ -1393,23 +1689,30 @@ class Batch:
         mgr update, seen 5.4 s later with a 5 s mgr_stats_period. So while the first
         sample has no clients it is asked again every EMPTY_FIRST_SAMPLE_RETRY seconds,
         for up to two periods; a cluster with no clients then prints.
+
+        A replay also ends after its last sample.
         """
         printed = 0
         retry_until = None
-        self.collector.mds_meta_fetch_wait = BATCH_MDS_META_FETCH_WAIT
         while not self.exit_ev.is_set():
             try:
                 raw = self.collector.collect()
+            except CaptureEnd:
+                return
             except CommandError as e:
                 if not printed:
                     raise
                 print(e, file=sys.stderr, flush=True)
             else:
                 if not (printed or raw.stats[GLOBAL_METRICS_KEY]):
-                    now = time.monotonic()
-                    retry_until = retry_until or now + 2 * self.deriver.mgr_stats_period
+                    # by the sample's clock, so a replay retries as the capture did
+                    now = raw.clock
+                    if retry_until is None:
+                        retry_until = now + 2 * self.deriver.mgr_stats_period
                     if now < retry_until:
-                        self.exit_ev.wait(EMPTY_FIRST_SAMPLE_RETRY)
+                        self.exit_ev.wait(
+                            self.collector.next_wait(EMPTY_FIRST_SAMPLE_RETRY)
+                        )
                         continue
                 snapshot = self.deriver.snapshot(raw)
                 if self.json:
@@ -1421,7 +1724,7 @@ class Batch:
                 if printed == iterations:
                     return
             # timed from the end of the query, as in Tui.run_display()
-            self.exit_ev.wait(self.refresh_interval_secs)
+            self.exit_ev.wait(self.collector.next_wait(self.refresh_interval_secs))
 
 
 if __name__ == "__main__":
@@ -1454,18 +1757,19 @@ if __name__ == "__main__":
         "(counts by kind), errors, and rows by the sort column, each with client_id, "
         "host, mount_root and a field per column named as in the table heading; a field "
         "the client does not report or that is unknown is absent, an idle one ('-' in "
-        "the table) null. The Ceph config is read from /etc/ceph/ceph.conf, or from the "
-        "file named by CEPH_CONF.",
+        "the table) null. --save-state DIR saves the samples of a -b -n N run, "
+        "anonymized (hostnames, addresses, paths), and --load-state DIR replays them in "
+        "place of a cluster, -b or not, paced as captured or, with --no-delay, at once; "
+        "rates are of the captured times either way. The Ceph config is read from "
+        "/etc/ceph/ceph.conf, or from the file named by CEPH_CONF.",
     )
     parser.add_argument(
         "--id",
-        default="admin",
         help="Ceph user to connect as (default: admin)",
     )
     parser.add_argument(
         "-d",
         "--delay",
-        default=DEFAULT_REFRESH_INTERVAL,
         type=refresh_interval,
         help=f"Interval to refresh data (default: {DEFAULT_REFRESH_INTERVAL})",
     )
@@ -1488,12 +1792,30 @@ if __name__ == "__main__":
         "--iterations",
         type=positive_int,
         metavar="N",
-        help="With -b, exit after N samples (default: run until interrupted)",
+        help="With -b, exit after N samples (default: run until interrupted, or the "
+        "end of a --load-state capture); required with --save-state",
     )
     parser.add_argument(
         "--json",
         action="store_true",
         help="With -b, print each sample as a JSON line instead of a table",
+    )
+    state = parser.add_mutually_exclusive_group()
+    state.add_argument(
+        "--save-state",
+        metavar="DIR",
+        help="With -b -n, also save each sample to DIR (created if missing, must be "
+        "empty), anonymized, for --load-state",
+    )
+    state.add_argument(
+        "--load-state",
+        metavar="DIR",
+        help="Replay a --save-state capture from DIR instead of querying a cluster",
+    )
+    parser.add_argument(
+        "--no-delay",
+        action="store_true",
+        help="With --load-state, replay without waiting between samples",
     )
 
     args = parser.parse_args()
@@ -1501,13 +1823,30 @@ if __name__ == "__main__":
         parser.error("-n/--iterations requires -b/--batch")
     if args.json and not args.batch:
         parser.error("--json requires -b/--batch")
+    if args.save_state is not None and args.iterations is None:
+        parser.error("--save-state requires -b/--batch and -n/--iterations")
+    if args.load_state is not None:
+        for option, value in (("-d/--delay", args.delay), ("--id", args.id)):
+            if value is not None:
+                parser.error(f"{option} does not apply to --load-state")
+    if args.no_delay and args.load_state is None:
+        parser.error("--no-delay requires --load-state")
+    if args.id is None:
+        args.id = "admin"
+    if args.delay is None:
+        args.delay = DEFAULT_REFRESH_INTERVAL
     # Esc waits this long (ms) to tell itself from an arrow key's escape sequence; the
     # 1 s default makes Esc feel dead. Set before initscr; ESCDELAY in the env wins.
     os.environ.setdefault("ESCDELAY", "100")
     exit_ev = Event()
-    collector = Collector(args.id)
+    collector = collector_for(args)
     try:
+        # before connecting, so a directory in use fails fast
+        if args.save_state is not None:
+            save_dir = resolve_save_dir(args.save_state)
         collector.connect()
+        if args.save_state is not None:
+            collector.capture = CaptureWriter(save_dir, collector.mgr_stats_period)
         for signum in (signal.SIGTERM, signal.SIGINT):
             signal.signal(signum, lambda *_: exit_ev.set())
         deriver = Deriver(collector.mgr_stats_period)
