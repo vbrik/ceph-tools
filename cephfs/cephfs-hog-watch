@@ -55,9 +55,10 @@ COL_CLIENT_ID = "client_id"
 COL_MOUNT_ROOT = "mount_root"
 COL_MOUNT_POINT_HOST_ADDR = "mount_point@host/addr"
 
-# table columns before and after the metric columns
-LEADING_COLUMNS = [COLUMN_GAP, COL_CLIENT_ID, COL_MOUNT_ROOT]
-TRAILING_COLUMNS = [COL_MOUNT_POINT_HOST_ADDR]
+# table columns before and after the metric columns; mount_root last, as roots can be
+# ~100 characters (CSI volume paths)
+LEADING_COLUMNS = [COLUMN_GAP, COL_CLIENT_ID]
+TRAILING_COLUMNS = [COL_MOUNT_POINT_HOST_ADDR, COL_MOUNT_ROOT]
 
 
 CLIENT_METADATA_KEY = "client_metadata"
@@ -545,13 +546,6 @@ def run_in_daemon_thread(fn):
     return future
 
 
-def wrap(s, sl):
-    """return a '+' suffixed wrapped string"""
-    if len(s) < sl:
-        return s
-    return f"{s[0 : sl - 1]}+"
-
-
 # pseudo keys for the mouse wheel: getch() returns no negative key but -1 (none), while
 # codes above KEY_MAX are extended keys such as Ctrl+Up
 WHEEL_UP, WHEEL_DOWN = -2, -3
@@ -602,8 +596,8 @@ def scroll(offset, step, content, view):
 
 
 def table_heading(widths):
-    """Return the table heading and {column: (x, width including COLUMN_GAP)}, a metric
-    column at least as wide as its widths entry."""
+    """Return the table heading and {column: (x, width including COLUMN_GAP)}, a column
+    at least as wide as its widths entry."""
     columns = [
         *((col, col) for col in LEADING_COLUMNS),
         *((col.key, col.name + col.unit) for col in COLUMNS),
@@ -637,6 +631,16 @@ def mount_point_host_addr(client_meta):
     return "{}@{}/{}".format(*(client_meta.get(k, "N/A") for k in keys))
 
 
+def row_texts(client_id, client_meta, values):
+    """Return {column: text} of a client's table row, values its client_values()."""
+    return {
+        COL_CLIENT_ID: client_id.split(".")[1],
+        **{col: cell_text(value) for col, value in values.items()},
+        COL_MOUNT_POINT_HOST_ADDR: mount_point_host_addr(client_meta),
+        COL_MOUNT_ROOT: client_meta.get(CLIENT_METADATA_MOUNT_ROOT_KEY, "N/A"),
+    }
+
+
 class App:
     def __init__(self, args):
         self.rados = None
@@ -664,7 +668,8 @@ class App:
         self.table_size = (
             None  # (rows, columns) of the drawn client table; None if not drawn
         )
-        self.col_width = {}  # widest text seen per client_values() column, so columns never shrink
+        # widest text seen per row_texts() column, in cells, so columns never shrink
+        self.col_width = {}
         self.sort_column = DEFAULT_SORT_COLUMN
         self.sort_row = (
             None  # selected COLUMNS row while the 's' menu is shown, else None
@@ -883,73 +888,51 @@ class App:
         self.last_global_metrics = metrics
         return self.values
 
-    def draw_row(self, client_id, values, client_meta, column_spans, y):
-        """Draw row y of self.rows_pad: client_id, its metadata and client_values()."""
-        for col, text in (
-            (COL_CLIENT_ID, client_id.split(".")[1]),
-            (COL_MOUNT_ROOT, client_meta.get(CLIENT_METADATA_MOUNT_ROOT_KEY, "N/A")),
-        ):
+    def draw_row(self, texts, column_spans, y):
+        """Draw row y of self.rows_pad: a client's row_texts()."""
+        for col, text in texts.items():
             x, width = column_spans[col]
-            hlen = width - len(COLUMN_GAP)
-            self.rows_pad.addnstr(y, x, wrap(text, hlen), hlen)
+            self.rows_pad.addnstr(y, x, text, width - len(COLUMN_GAP))
 
-        for col, value in values.items():
-            x, width = column_spans[col]
-            self.rows_pad.addnstr(y, x, cell_text(value), width - len(COLUMN_GAP))
-
-        # the only TRAILING_COLUMNS column; last because it is long
-        self.rows_pad.addstr(
-            y,
-            column_spans[COL_MOUNT_POINT_HOST_ADDR][0],
-            mount_point_host_addr(client_meta),
-        )
-
-    def draw_rows(self, column_spans, values, client_metadata):
-        """Draw a row per client of {client_id: client_values()} into self.rows_pad, sorted by
-        self.sort_column; return the column each row ends at."""
+    def draw_rows(self, column_spans, values, texts):
+        """Draw a row per client of {client_id: row_texts()} into self.rows_pad, sorted
+        by self.sort_column over {client_id: client_values()}; return the column each
+        row ends at."""
         ends = []
         for y, client_id in enumerate(sort_clients(values, self.sort_column)):
             try:
-                self.draw_row(
-                    client_id,
-                    values[client_id],
-                    client_metadata[client_id],
-                    column_spans,
-                    y,
-                )
+                self.draw_row(texts[client_id], column_spans, y)
             except curses.error:
-                # a row wider than build_table() allows for (e.g. tabs) must not hide the rest
+                # a row wider than build_table() allows for must not hide the rest
                 pass
             ends.append(self.rows_pad.getyx()[1])
         return ends
 
     def build_table(self, stats_json, values):
         """Draw the client table heading and rows whole into pads, for show_table(), from
-        update_values(), and set self.table_size."""
+        update_values(), and set self.table_size. Every column is as wide as its widest
+        text so far, the heading too, so it sizes the pads."""
         clients = stats_json[GLOBAL_METRICS_KEY]
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         shown = {
             client_id: client_values(client_metadata[client_id], values[client_id])
             for client_id in clients
         }
-        for row in shown.values():
-            for col, value in row.items():
-                self.col_width[col] = max(
-                    self.col_width.get(col, 0), len(cell_text(value))
-                )
+        texts = {
+            client_id: row_texts(client_id, client_metadata[client_id], row)
+            for client_id, row in shown.items()
+        }
+        for row in texts.values():
+            for col, text in row.items():
+                self.col_width[col] = max(self.col_width.get(col, 0), text_cells(text))
         title, column_spans = table_heading(self.col_width)
-        mount_x = column_spans[COL_MOUNT_POINT_HOST_ADDR][0]
-        longest = max(
-            (text_cells(mount_point_host_addr(client_metadata[c])) for c in clients),
-            default=0,
-        )
         # the spare column keeps writes off a pad's bottom-right cell, which raises
         # curses.error
-        pad_width = max(len(title), mount_x + longest) + 1
+        pad_width = len(title) + 1
         self.heading_pad = curses.newpad(1, pad_width)
         self.heading_pad.addstr(0, 0, title, curses.A_STANDOUT | curses.A_BOLD)
         self.rows_pad = curses.newpad(max(1, len(clients)), pad_width)
-        row_ends = self.draw_rows(column_spans, shown, client_metadata)
+        row_ends = self.draw_rows(column_spans, shown, texts)
         self.table_size = (len(clients), max([len(title)] + row_ends))
 
     def show_table(self, key):

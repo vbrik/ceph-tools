@@ -876,7 +876,8 @@ class RefreshClientsTest(unittest.TestCase):
                 app.sort_column = column
                 app.rows_pad = mock.Mock()
                 app.rows_pad.getyx.return_value = (0, 0)
-                app.draw_rows(column_spans, values, dict.fromkeys(clients, meta))
+                texts = {c: ct.row_texts(c, meta, values[c]) for c in clients}
+                app.draw_rows(column_spans, values, texts)
                 drawn = {
                     call.args[0]: call.args[2]
                     for call in app.rows_pad.addnstr.call_args_list
@@ -891,12 +892,60 @@ class RefreshClientsTest(unittest.TestCase):
         app.rows_pad = mock.Mock()
         app.rows_pad.getyx.return_value = (0, 0)
         values = {"client.1": ct.client_values(meta, sample_values())}
-        app.draw_rows(column_spans, values, {"client.1": meta})
+        texts = {"client.1": ct.row_texts("client.1", meta, values["client.1"])}
+        app.draw_rows(column_spans, values, texts)
         drawn = {
             call.args[1]: call.args[2] for call in app.rows_pad.addnstr.call_args_list
         }
         self.assertEqual(drawn[column_spans["CAP_HIT"][0]], "-")
         self.assertEqual(drawn[column_spans["DENTRY_LEASE"][0]], "N/A")
+
+
+class BuildTableTest(unittest.TestCase):
+    ROOT = "/volumes/csi/csi-vol-e28ab21a-7aa5-4c04-a50a-aa30d5386b72/30bec677"
+
+    def build_table(self, client_metadata):
+        """build_table() of clients with client_metadata; return the App, the
+        {x: text} drawn into each row and the pad widths."""
+        app = make_app()
+        meta = {"valid_metrics": ALL_METRICS}
+        stats = {
+            ct.GLOBAL_METRICS_KEY: dict.fromkeys(client_metadata, metrics()),
+            ct.CLIENT_METADATA_KEY: {c: meta | m for c, m in client_metadata.items()},
+        }
+        values = dict.fromkeys(client_metadata, sample_values())
+        rows = {}
+        with mock.patch.object(ct.curses, "newpad") as newpad:
+            pad = newpad.return_value
+            pad.getyx.return_value = (0, 0)
+            pad.addnstr.side_effect = lambda y, x, text, n: rows.setdefault(
+                y, {}
+            ).update({x: text[:n]})
+            app.build_table(stats, values)
+        return app, rows, [c.args[1] for c in newpad.call_args_list]
+
+    def test_columns_fit_their_longest_text(self):
+        # live client ids have 10 digits, one more than the client_id heading
+        app, rows, _ = self.build_table(
+            {
+                "client.1000307152": {"root": self.ROOT, "hostname": "h1"},
+                "client.7": {"root": "/npx", "hostname": "n-gpu-55.icecube"},
+            }
+        )
+        self.assertEqual(app.col_width[ct.COL_CLIENT_ID], 10)
+        drawn = {text for row in rows.values() for text in row.values()}
+        self.assertLessEqual(
+            {"1000307152", self.ROOT, "N/A@n-gpu-55.icecube/N/A"}, drawn
+        )
+
+    def test_mount_root_is_the_last_column_and_sizes_the_pads(self):
+        app, rows, widths = self.build_table({"client.1": {"root": self.ROOT}})
+        _, column_spans = ct.table_heading(app.col_width)
+        last = max(column_spans, key=lambda c: column_spans[c][0])
+        self.assertEqual(last, ct.COL_MOUNT_ROOT)
+        x = column_spans[ct.COL_MOUNT_ROOT][0]
+        self.assertEqual(rows[0][x], self.ROOT)
+        self.assertEqual(widths, [x + len(self.ROOT) + 1] * 2)
 
 
 class SortClientsTest(unittest.TestCase):
