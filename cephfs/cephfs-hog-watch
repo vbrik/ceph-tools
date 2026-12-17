@@ -260,9 +260,21 @@ def calc_rate(count, duration):
     return round(count / duration, 2)
 
 
+def _latency_column(op):
+    """Return the RATE_COLUMNS entry of op's average latency (op 'READ', 'WRITE' or
+    'METADATA'). The sum folds into ns so an nsec rollover is not a decrease."""
+    return {
+        f"AVG_{op}_LATENCY": (
+            (f"{op}_LATENCY", f"STDEV_{op}_LATENCY"),
+            lambda s, c: (nsec(s), c[1]),
+            lambda d, t: calc_ratio(d[0] / 10**6, d[1]),
+        )
+    }
+
+
 def _io_columns(rw):
     """Return the RATE_COLUMNS of reads or writes (rw 'READ' or 'WRITE')."""
-    sizes, lat, count = f"{rw}_IO_SIZES", f"{rw}_LATENCY", f"STDEV_{rw}_LATENCY"
+    sizes = f"{rw}_IO_SIZES"
     return {
         f"{rw}_IO_AVG": (
             (sizes,),
@@ -275,11 +287,7 @@ def _io_columns(rw):
             lambda d, t: calc_rate(d[0] / (1024 * 1024), t),
         ),
         f"{rw}_IO_OPS": ((sizes,), lambda p: (p[0],), lambda d, t: calc_rate(d[0], t)),
-        f"AVG_{rw}_LATENCY": (
-            (lat, count),
-            lambda s, c: (nsec(s), c[1]),
-            lambda d, t: calc_ratio(d[0] / 10**6, d[1]),
-        ),
+        **_latency_column(rw),
     }
 
 
@@ -297,11 +305,7 @@ RATE_COLUMNS = {
     ),
     **_io_columns("READ"),
     **_io_columns("WRITE"),
-    "AVG_METADATA_LATENCY": (
-        ("METADATA_LATENCY", "STDEV_METADATA_LATENCY"),
-        lambda s, c: (nsec(s), c[1]),
-        lambda d, t: calc_ratio(d[0] / 10**6, d[1]),
-    ),
+    **_latency_column("METADATA"),
     "METADATA_OPS": (
         ("STDEV_METADATA_LATENCY",),
         lambda p: (p[1],),
@@ -310,12 +314,12 @@ RATE_COLUMNS = {
 }
 
 
-def calc_rates(metrics_by_client, counters, prev, duration):
+def calc_rates(metrics_by_client, prev, duration):
     """Return ({client_id: {column: value}}, state) for the RATE_COLUMNS.
 
     A value is of the change of its totals since prev, the state of the previous call,
-    over duration seconds. metrics_by_client is 'fs perf stats' global_metrics,
-    counters its upper-cased global_counters. Computing every client, drawn or not,
+    over duration seconds. metrics_by_client is 'fs perf stats' global_metrics, pairs
+    in MGR_STATS_COUNTERS order (check_perf_stats). Computing every client, drawn or not,
     keeps a client that comes into view from reporting what it did while hidden.
 
     Totals that are all 0 are a report the mgr lacks: a column keeps its totals and
@@ -326,7 +330,7 @@ def calc_rates(metrics_by_client, counters, prev, duration):
     """
     rates, state = {}, {}
     for client_id, metrics in metrics_by_client.items():
-        pairs = dict(zip(counters, metrics))
+        pairs = dict(zip(MGR_STATS_COUNTERS, metrics))
         old = prev.get(client_id, {})
         rates[client_id], state[client_id] = {}, {}
         for col, (needs, totals, value_of) in RATE_COLUMNS.items():
@@ -376,17 +380,17 @@ EXTRA_COLUMNS = {
 }
 
 
-def client_values(metrics, counters, client_meta, rates):
+def client_values(metrics, client_meta, rates):
     """Return {column: value} for a client's metric columns, None where it is N/A.
 
-    metrics and counters are as in calc_rates; rates is the client's entry from it.
+    metrics is as in calc_rates; rates is the client's entry from it.
     Columns are table_heading() keys: the shown counters, each followed by its
     EXTRA_COLUMNS. A column is N/A when the client does not report every counter it
     is computed from: its RATE_COLUMNS counters, else the counter it is shown after.
     """
     valid = client_meta.get(CLIENT_METADATA_VALID_METRICS_KEY, [])
     values = {}
-    for item, m in zip(counters, metrics):
+    for item, m in zip(MGR_STATS_COUNTERS, metrics):
         if item in HIDDEN_COUNTERS:
             continue
         own = (
@@ -414,7 +418,7 @@ def sort_clients(values_by_client, column):
     then IDLE, then N/A; ties keep their order."""
 
     def key(client_id):
-        value = values_by_client[client_id].get(column)
+        value = values_by_client[client_id][column]
         return (value is None, value is IDLE, 0 if value in (None, IDLE) else -value)
 
     return sorted(values_by_client, key=key)
@@ -849,13 +853,12 @@ class App:
         """
         now = time.monotonic()
         metrics = stats_json[GLOBAL_METRICS_KEY]
-        counters = [m.upper() for m in stats_json[GLOBAL_COUNTERS_KEY]]
         if metrics == self.last_global_metrics:
             if now - self.rates_change_time > 2 * self.mgr_stats_period:
-                return calc_rates(metrics, counters, {}, self.mgr_stats_period)[0]
+                return calc_rates(metrics, {}, self.mgr_stats_period)[0]
             return self.rates
         self.rates, self.rate_state = calc_rates(
-            metrics, counters, self.rate_state, self.mgr_stats_period
+            metrics, self.rate_state, self.mgr_stats_period
         )
         self.rates_change_time = now
         self.last_global_metrics = metrics
@@ -947,10 +950,9 @@ class App:
         """Draw the client table heading and rows whole into pads, for show_table()."""
         clients = stats_json[GLOBAL_METRICS_KEY]
         client_metadata = stats_json[CLIENT_METADATA_KEY]
-        counters = [m.upper() for m in stats_json[GLOBAL_COUNTERS_KEY]]
         values = {
             client_id: client_values(
-                metrics, counters, client_metadata[client_id], rates[client_id]
+                metrics, client_metadata[client_id], rates[client_id]
             )
             for client_id, metrics in clients.items()
         }

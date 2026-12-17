@@ -37,7 +37,7 @@ def rate_series(*samples, duration=1.0):
     """calc_rates() of one client through the metrics samples, an entry per sample."""
     state, out = {}, []
     for m in samples:
-        r, state = ct.calc_rates({"c": m}, ct.MGR_STATS_COUNTERS, state, duration)
+        r, state = ct.calc_rates({"c": m}, state, duration)
         out.append(r["c"])
     return out
 
@@ -64,7 +64,6 @@ class CalcRatesTest(unittest.TestCase):
     def test_first_sample_is_no_change(self):
         r, state = ct.calc_rates(
             {"client.1": metrics(5 * MB, 7 * MB, CAP_HIT=[9, 1])},
-            ct.MGR_STATS_COUNTERS,
             {},
             1.0,
         )
@@ -178,28 +177,13 @@ class CalcRatesTest(unittest.TestCase):
 
     def test_every_client_advances_so_none_spikes_when_it_comes_into_view(self):
         clients = {f"client.{i}": metrics(i * MB, 0) for i in range(100)}
-        _, state = ct.calc_rates(clients, ct.MGR_STATS_COUNTERS, {}, 1.0)
+        _, state = ct.calc_rates(clients, {}, 1.0)
         self.assertEqual(set(state), set(clients))
 
     def test_departed_clients_are_dropped(self):
-        _, state = ct.calc_rates(
-            {"client.1": metrics()}, ct.MGR_STATS_COUNTERS, {}, 1.0
-        )
-        _, state = ct.calc_rates(
-            {"client.2": metrics()}, ct.MGR_STATS_COUNTERS, state, 1.0
-        )
+        _, state = ct.calc_rates({"client.1": metrics()}, {}, 1.0)
+        _, state = ct.calc_rates({"client.2": metrics()}, state, 1.0)
         self.assertEqual(set(state), {"client.2"})
-
-    def test_follows_reported_counter_order(self):
-        counters = list(reversed(ct.MGR_STATS_COUNTERS))
-        m0 = list(reversed(metrics(MB, MB, CAP_HIT=[1, 1])))
-        _, state = ct.calc_rates({"client.1": m0}, counters, {}, 1.0)
-        m = list(reversed(metrics(5 * MB, 7 * MB, CAP_HIT=[2, 4])))
-        r, _ = ct.calc_rates({"client.1": m}, counters, state, 1.0)
-        self.assertEqual(
-            [r["client.1"][c] for c in ("READ_IO_SPEED", "WRITE_IO_SPEED", "CAP_HIT")],
-            [4.0, 6.0, 25.0],
-        )
 
     def test_zero_duration(self):
         r = rates(metrics(READ_IO_SIZES=[1, 1]), metrics(READ_IO_SIZES=[5, MB]), 0)
@@ -541,9 +525,7 @@ class ClientValuesTest(unittest.TestCase):
         )
         _, column_spans = app.table_heading({})
         text_columns = ct.LEADING_COLUMNS + ct.TRAILING_COLUMNS
-        values = ct.client_values(
-            metrics(), ct.MGR_STATS_COUNTERS, self.meta, idle_rates()
-        )
+        values = ct.client_values(metrics(), self.meta, idle_rates())
         self.assertEqual(set(values), set(column_spans) - set(text_columns))
         self.assertLessEqual({row[0] for row in ct.SORT_MENU}, set(values))
 
@@ -565,7 +547,7 @@ class ClientValuesTest(unittest.TestCase):
             WRITE_IO_OPS=6.0,
             METADATA_OPS=7.0,
         )
-        values = ct.client_values(m, ct.MGR_STATS_COUNTERS, self.meta, r)
+        values = ct.client_values(m, self.meta, r)
         self.assertEqual(values["CAP_HIT"], 10.0)
         self.assertIs(values["DENTRY_LEASE"], ct.IDLE)
         self.assertEqual(
@@ -608,7 +590,6 @@ class ClientValuesTest(unittest.TestCase):
             with self.subTest(sent=sent):
                 values = ct.client_values(
                     metrics(OPENED_INODES=[5, sent]),
-                    ct.MGR_STATS_COUNTERS,
                     self.meta,
                     idle_rates(),
                 )
@@ -623,7 +604,7 @@ class ClientValuesTest(unittest.TestCase):
         )
         meta = {"valid_metrics": [m for m in ALL_METRICS if m not in unreported]}
         r = idle_rates(CAP_HIT=50.0, READ_IO_SPEED=1.0, READ_IO_OPS=1.0)
-        values = ct.client_values(metrics(MB, MB), ct.MGR_STATS_COUNTERS, meta, r)
+        values = ct.client_values(metrics(MB, MB), meta, r)
         none = {col for col, value in values.items() if value is None}
         self.assertEqual(
             none,
@@ -642,18 +623,9 @@ class ClientValuesTest(unittest.TestCase):
         self.assertTrue(
             all(
                 v is None
-                for v in ct.client_values(
-                    metrics(), ct.MGR_STATS_COUNTERS, {}, idle_rates()
-                ).values()
+                for v in ct.client_values(metrics(), {}, idle_rates()).values()
             )
         )
-
-    def test_follows_reported_counter_order(self):
-        counters = list(reversed(ct.MGR_STATS_COUNTERS))
-        m = metrics()
-        m[ct.MGR_STATS_COUNTERS.index("OPENED_FILES")] = [12, 0]
-        values = ct.client_values(list(reversed(m)), counters, self.meta, idle_rates())
-        self.assertEqual(values["OPENED_FILES"], 12)
 
 
 class RefreshClientsTest(unittest.TestCase):
@@ -669,10 +641,7 @@ class RefreshClientsTest(unittest.TestCase):
         r = {
             c: idle_rates(CAP_HIT=hits) for c, hits in zip(clients, (10.0, 90.0, 50.0))
         }
-        values = {
-            c: ct.client_values(m, ct.MGR_STATS_COUNTERS, meta, r[c])
-            for c, m in clients.items()
-        }
+        values = {c: ct.client_values(m, meta, r[c]) for c, m in clients.items()}
         _, column_spans = app.table_heading({})
         x_client_id = column_spans[ct.COL_CLIENT_ID][0]
         for column, order in (
@@ -699,11 +668,7 @@ class RefreshClientsTest(unittest.TestCase):
         _, column_spans = app.table_heading({})
         app.rows_pad = mock.Mock()
         app.rows_pad.getyx.return_value = (0, 0)
-        values = {
-            "client.1": ct.client_values(
-                metrics(), ct.MGR_STATS_COUNTERS, meta, idle_rates()
-            )
-        }
+        values = {"client.1": ct.client_values(metrics(), meta, idle_rates())}
         app.draw_rows(column_spans, values, {"client.1": meta})
         drawn = {
             call.args[1]: call.args[2] for call in app.rows_pad.addnstr.call_args_list
