@@ -342,7 +342,8 @@ class UpdateValuesTest(unittest.TestCase):
 
     def test_change_after_idle_counts_one_period_and_goes_stale_on_time(self):
         self.speeds(0, 0)
-        self.speeds(2, MB)
+        for t in range(2, 62):
+            self.speeds(t, MB)
         self.assertEqual(self.speeds(62, 51 * MB), 10.0)  # not 50 MB over 60s
         self.assertEqual(self.speeds(72, 51 * MB), 10.0)
         self.assertEqual(self.speeds(73, 51 * MB), 0.0)
@@ -351,6 +352,12 @@ class UpdateValuesTest(unittest.TestCase):
         self.app.mgr_stats_period = 2
         self.speeds(0, 0)
         self.assertEqual(self.speeds(1, 10 * MB), 5.0)
+
+    def test_refresh_longer_than_period_divides_by_time_since_last_query(self):
+        # -d 10 over 5s mgr updates: each sample holds two updates of 10 MB/s
+        self.speeds(0, 0)
+        self.assertEqual(self.speeds(10, 100 * MB), 10.0)
+        self.assertEqual(self.speeds(20, 200 * MB), 10.0)
 
 
 class ReadMgrStatsPeriodTest(unittest.TestCase):

@@ -650,6 +650,7 @@ class App:
             None  # mgr/stats sample the values were last computed on
         )
         self.values_change_time = None  # when that sample first appeared
+        self.last_query_time = None  # of the last update_values() call
         self.value_state = {}
         self.values = {}
         self.mds_client_meta = {}
@@ -857,21 +858,26 @@ class App:
         """Return calc_values() for the latest mgr/stats update.
 
         mgr/stats updates once per mgr_stats_period, so a shorter refresh mostly gets
-        the same sample again: keep the last values until the sample changes, then
-        divide the change by the period. The period, not the time since the last
-        change: an unchanged sample means no activity, so after an idle stretch the
-        change still happened within one period. Without a change for two periods
-        every client is idle: LAST_UPDATE values of no change. A report the mgr misses
-        makes one rate up to 2x too high.
+        the same sample again: keep the last values until the sample changes. A changed
+        sample holds the mgr updates since the previous query, so its change is over the
+        time since that query, at least one period: one update can be up to a period
+        old. Not the time since the last change: an unchanged sample means no activity,
+        so after an idle stretch the change still happened within one period. Without a
+        change for two periods every client is idle: LAST_UPDATE values of no change.
+        A report the mgr misses makes one rate up to 2x too high. A refresh that is not
+        a multiple of the period catches a varying number of updates, so its rates
+        swing around the true one (-d 7 over 5 s updates: about 0.7x, then 1.4x).
         """
         now = time.monotonic()
+        since_query = 0 if self.last_query_time is None else now - self.last_query_time
+        self.last_query_time = now
         metrics = stats_json[GLOBAL_METRICS_KEY]
         if metrics == self.last_global_metrics:
             if now - self.values_change_time > 2 * self.mgr_stats_period:
                 return calc_values(metrics, {}, self.mgr_stats_period)[0]
             return self.values
         self.values, self.value_state = calc_values(
-            metrics, self.value_state, self.mgr_stats_period
+            metrics, self.value_state, max(self.mgr_stats_period, since_query)
         )
         self.values_change_time = now
         self.last_global_metrics = metrics
@@ -1046,8 +1052,9 @@ class App:
                 2,
                 (
                     f"{NOW}: current value | {SINCE_MOUNT}: total since the client mounted | "
-                    f'{LAST_UPDATE}: of the last mgr/stats update (every {period} s), "-" if '
-                    "nothing happened in it | N/A: the client does not report it"
+                    f"{LAST_UPDATE}: of the change since the previous sample (mgr/stats "
+                    f'updates every {period} s), "-" if nothing happened | N/A: the '
+                    "client does not report it"
                 ),
                 curses.A_DIM,
             ),
@@ -1068,8 +1075,9 @@ class App:
             (
                 6 + len(shown),
                 (
-                    "x[0], x[1]: the pair mgr/stats reports for counter x; "
-                    f"d(x): its change over the last update; T: {period} s"
+                    "x[0], x[1]: the pair mgr/stats reports for counter x; d(x): its "
+                    "change since the previous sample; T: seconds since the refresh "
+                    f"before it, at least {period}"
                 ),
                 curses.A_DIM,
             ),
