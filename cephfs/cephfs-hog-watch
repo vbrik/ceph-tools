@@ -72,7 +72,7 @@ MDS_META_FETCH_INTERVAL = 10
 MDS_META_FETCH_WAIT = 1
 # the same for --batch: no keys to keep responsive, and -b -n 1 prints only one table
 BATCH_MDS_META_FETCH_WAIT = COMMAND_TIMEOUT
-# seconds between --batch queries while the first sample has no clients (Batch.run)
+# seconds between queries while Deriver.awaiting_clients()
 EMPTY_FIRST_SAMPLE_RETRY = 1
 
 # metadata provided by mgr/stats
@@ -870,6 +870,26 @@ class Deriver:
         self.value_state = {}
         self.values = {}
         self.values_interval = None  # update_values() interval of self.values
+        # clock until which awaiting_clients(); None until its first call
+        self.clients_due = None
+
+    def awaiting_clients(self, raw):
+        """Return whether RawSample raw has no clients because mgr/stats has only just
+        begun to collect: ask again in EMPTY_FIRST_SAMPLE_RETRY seconds, without
+        deriving a snapshot() from it.
+
+        mgr/stats drops its query after a minute without a request, and the request
+        that registers it again answers with no clients: the clients come with the next
+        mgr update, seen 5.4 s later with a 5 s mgr_stats_period. So this holds from the
+        first sample until one has clients, for up to two periods: after that, the
+        cluster has none.
+        """
+        if raw.stats[GLOBAL_METRICS_KEY]:
+            self.clients_due = -math.inf
+        elif self.clients_due is None:
+            # by the sample's clock, so a replay waits as the capture did
+            self.clients_due = raw.clock + 2 * self.mgr_stats_period
+        return raw.clock < self.clients_due
 
     def update_values(self, stats_json, now):
         """Return (calc_values(), interval) for the latest mgr/stats update, queried at
@@ -1455,7 +1475,13 @@ class Tui:
 
     def draw_header(self, snapshot):
         hlen = self.width - 2
-        line = clients_line(snapshot.counts, (self.query_error, *snapshot.errors))
+        if snapshot is None:
+            line = self.query_error or (
+                "Waiting for the first client stats from the MDSes "
+                f"(about {self.deriver.mgr_stats_period:g} s)"
+            )
+        else:
+            line = clients_line(snapshot.counts, (self.query_error, *snapshot.errors))
         self.header.addnstr(0, 0, line, hlen)
         self.header.addnstr(
             1,
@@ -1466,7 +1492,8 @@ class Tui:
         )
 
     def draw(self, snapshot, key, fresh):
-        """Draw the screen from snapshot, scrolling the client table by key.
+        """Draw the screen from snapshot, scrolling the client table by key. Without a
+        snapshot yet (None), draw only the header, which says what it waits for.
 
         The table pads are built only for a fresh sample or a new sort column (see
         handle_sort_key()): building every client's row takes longer than key repeat
@@ -1581,7 +1608,7 @@ class Tui:
 
     def draw_screen(self, snapshot, key):
         """Draw the header from snapshot, and build the client table pads for
-        show_table() unless they are built (self.table_size)."""
+        show_table() unless they are built (self.table_size) or snapshot is None."""
         self.blank_screen(key)
         # getch() refreshes stdscr first: done now, that cannot paint over the windows below
         self.stdscr.noutrefresh()
@@ -1592,7 +1619,11 @@ class Tui:
             self.draw_header(snapshot)
             self.header.noutrefresh()
             # the pads do not depend on the terminal size: a resize reuses them
-            if self.table_size is None and self.height >= HEADER_LINES + 2:
+            if (
+                snapshot is not None
+                and self.table_size is None
+                and self.height >= HEADER_LINES + 2
+            ):
                 self.build_table(snapshot)
         except curses.error:
             # e.g. the terminal shrank while drawing; the next draw retries
@@ -1603,7 +1634,9 @@ class Tui:
 
         A failed query ends the tool only if there is no sample yet: later, during an
         mgr failover say, the header shows the error over the last sample until a query
-        succeeds. Once a replay ends, its last sample stays until q.
+        succeeds. Once a replay ends, its last sample stays until q. While
+        Deriver.awaiting_clients() there is no sample to draw yet, and queries are
+        EMPTY_FIRST_SAMPLE_RETRY apart.
         """
         key = -1  # getch() for "no key"
         next_query = 0
@@ -1611,6 +1644,7 @@ class Tui:
         while not self.exit_ev.is_set():
             fresh = time.monotonic() >= next_query
             if fresh:
+                query_wait = self.refresh_interval_secs
                 try:
                     raw = self.collector.collect()
                 except CaptureEnd:
@@ -1622,13 +1656,14 @@ class Tui:
                     self.query_error, fresh = f"{e} (showing the last sample)", False
                 else:
                     self.query_error = None
-                    snapshot = self.deriver.snapshot(raw)
+                    if self.deriver.awaiting_clients(raw):
+                        query_wait = EMPTY_FIRST_SAMPLE_RETRY
+                    else:
+                        snapshot = self.deriver.snapshot(raw)
                 if next_query != math.inf:
                     # timed from the end of the query, so a slow mgr is not queried back
                     # to back
-                    next_query = time.monotonic() + self.collector.next_wait(
-                        self.refresh_interval_secs
-                    )
+                    next_query = time.monotonic() + self.collector.next_wait(query_wait)
             self.draw(snapshot, key, fresh)
             # querying on a key would hammer the mgr while one is held
             # ceil: waking early would redraw the old sample, then query right after;
@@ -1677,16 +1712,11 @@ class Batch:
         A failed query ends the tool only before the first table: later, it goes to
         stderr and that interval prints no table, so stdout holds only fresh samples.
 
-        mgr/stats drops its query after a minute without a request, and the request
-        that registers it again answers with no clients: the clients come with the next
-        mgr update, seen 5.4 s later with a 5 s mgr_stats_period. So while the first
-        sample has no clients it is asked again every EMPTY_FIRST_SAMPLE_RETRY seconds,
-        for up to two periods; a cluster with no clients then prints.
+        Samples without clients are not printed while Deriver.awaiting_clients().
 
         A replay also ends after its last sample.
         """
         printed = 0
-        retry_until = None
         while not self.exit_ev.is_set():
             try:
                 raw = self.collector.collect()
@@ -1697,16 +1727,11 @@ class Batch:
                     raise
                 print(e, file=sys.stderr, flush=True)
             else:
-                if not (printed or raw.stats[GLOBAL_METRICS_KEY]):
-                    # by the sample's clock, so a replay retries as the capture did
-                    now = raw.clock
-                    if retry_until is None:
-                        retry_until = now + 2 * self.deriver.mgr_stats_period
-                    if now < retry_until:
-                        self.exit_ev.wait(
-                            self.collector.next_wait(EMPTY_FIRST_SAMPLE_RETRY)
-                        )
-                        continue
+                if self.deriver.awaiting_clients(raw):
+                    self.exit_ev.wait(
+                        self.collector.next_wait(EMPTY_FIRST_SAMPLE_RETRY)
+                    )
+                    continue
                 snapshot = self.deriver.snapshot(raw)
                 if self.json:
                     print(json_line(snapshot, self.sort_column), flush=True)

@@ -669,7 +669,7 @@ class RunDisplayTest(unittest.TestCase):
 
         app.stdscr = mock.Mock()
         app.stdscr.getch.side_effect = getch
-        stats = {"version": ct.MGR_STATS_VERSION}
+        stats = {ct.GLOBAL_METRICS_KEY: {"client.1": []}}
         with (
             mock.patch.object(ct.time, "monotonic", lambda: now[0]),
             mock.patch.object(
@@ -699,14 +699,17 @@ class RunDisplayTest(unittest.TestCase):
         )
 
 
-class RunDisplayErrorTest(unittest.TestCase):
+class RunDisplayQueryTest(unittest.TestCase):
+    NONE = "none"
+
     def run_display(self, *answers):
-        """run_display() over perf_stats_query() answers (an exception is raised), a
-        query per getch(), each derived as itself; return the Tui and the answer each
-        draw got."""
-        app = make_tui(delay=1)
+        """run_display() over perf_stats_query() answers, a query per getch(): n is a
+        sample with a client, derived as n; NONE a sample with no clients; an exception is
+        raised. Return the Tui and the (snapshot, fresh) of each draw."""
+        app = make_tui(delay=7)
         app.stdscr = mock.Mock()
         answers = list(answers)
+        now = [1000.0]  # advanced by each getch() to its timeout
 
         def query():
             answer = answers.pop(0)
@@ -714,28 +717,55 @@ class RunDisplayErrorTest(unittest.TestCase):
                 app.exit_ev.set()
             if isinstance(answer, Exception):
                 raise answer
-            return raw_sample(answer)
-
-        now = [0.0]
+            clients = {} if answer == self.NONE else {"client.1": []}
+            return raw_sample(
+                {"n": answer, ct.GLOBAL_METRICS_KEY: clients}, clock=now[0]
+            )
 
         def getch():
-            now[0] += 1
+            now[0] += app.stdscr.timeout.call_args.args[0] / 1000
             return -1
 
         app.stdscr.getch.side_effect = getch
         with (
             mock.patch.object(ct.time, "monotonic", lambda: now[0]),
             mock.patch.object(app.collector, "collect", side_effect=query),
-            mock.patch.object(app.deriver, "snapshot", side_effect=lambda r: r.stats),
+            mock.patch.object(
+                app.deriver, "snapshot", side_effect=lambda r: r.stats["n"]
+            ),
             mock.patch.object(app, "draw") as draw,
         ):
             app.run_display()
         return app, [(call.args[0], call.args[2]) for call in draw.call_args_list]
 
+    def waits(self, app):
+        """The seconds each getch() waited."""
+        return [call.args[0] / 1000 for call in app.stdscr.timeout.call_args_list]
+
+    def test_first_sample_without_clients_is_asked_again_until_it_has_some(self):
+        app, drawn = self.run_display(self.NONE, self.NONE, 1, 2)
+        self.assertEqual(drawn, [(None, True), (None, True), (1, True), (2, True)])
+        self.assertEqual(self.waits(app), [ct.EMPTY_FIRST_SAMPLE_RETRY] * 2 + [7] * 2)
+
+    def test_no_clients_shows_after_two_mgr_periods(self):
+        retries = int(2 * ct.DEFAULT_MGR_STATS_PERIOD / ct.EMPTY_FIRST_SAMPLE_RETRY)
+        app, drawn = self.run_display(*[self.NONE] * (retries + 1))
+        self.assertEqual(drawn, [(None, True)] * retries + [(self.NONE, True)])
+        self.assertEqual(self.waits(app), [ct.EMPTY_FIRST_SAMPLE_RETRY] * retries + [7])
+
+    def test_later_samples_without_clients_show_at_once(self):
+        app, drawn = self.run_display(1, self.NONE)
+        self.assertEqual(drawn, [(1, True), (self.NONE, True)])
+        self.assertEqual(self.waits(app), [7, 7])
+
+    def test_failed_query_before_any_clients_ends_the_tool(self):
+        with self.assertRaisesRegex(ct.CommandError, "down"):
+            self.run_display(self.NONE, ct.CommandError("down"))
+
     def test_failed_query_keeps_the_last_sample_and_shows_why(self):
         down = ct.CommandError("'fs perf stats' failed: Connection timed out")
-        app, drawn = self.run_display({"n": 1}, down)
-        self.assertEqual(drawn, [({"n": 1}, True), ({"n": 1}, False)])
+        app, drawn = self.run_display(1, down)
+        self.assertEqual(drawn, [(1, True), (1, False)])
         self.assertEqual(
             app.query_error,
             "'fs perf stats' failed: Connection timed out (showing the last sample)",
@@ -743,8 +773,8 @@ class RunDisplayErrorTest(unittest.TestCase):
 
     def test_next_good_query_clears_the_error(self):
         down = ct.CommandError("down")
-        app, drawn = self.run_display({"n": 1}, down, {"n": 2})
-        self.assertEqual(drawn[-1], ({"n": 2}, True))
+        app, drawn = self.run_display(1, down, 2)
+        self.assertEqual(drawn[-1], (2, True))
         self.assertIsNone(app.query_error)
 
     def test_failed_first_query_ends_the_tool(self):
@@ -753,7 +783,7 @@ class RunDisplayErrorTest(unittest.TestCase):
 
     def test_incompatible_answer_ends_the_tool(self):
         with self.assertRaisesRegex(ct.ToolError, "incompatible"):
-            self.run_display({"n": 1}, ct.ToolError("incompatible"))
+            self.run_display(1, ct.ToolError("incompatible"))
 
 
 class DrawTest(unittest.TestCase):
@@ -790,7 +820,7 @@ class DrawTest(unittest.TestCase):
 
 
 class DrawScreenTest(unittest.TestCase):
-    def draw_screen(self, table_size):
+    def draw_screen(self, table_size, snapshot):
         app = make_tui()
         app.stdscr = mock.Mock()
         app.stdscr.getmaxyx.return_value = (24, 80)
@@ -800,12 +830,15 @@ class DrawScreenTest(unittest.TestCase):
             mock.patch.object(app, "draw_header"),
             mock.patch.object(app, "build_table") as build,
         ):
-            app.draw_screen({}, -1)
+            app.draw_screen(snapshot, -1)
         return build.called
 
     def test_builds_the_table_only_if_not_built(self):
-        self.assertTrue(self.draw_screen(None))
-        self.assertFalse(self.draw_screen((10, 10)))
+        self.assertTrue(self.draw_screen(None, {}))
+        self.assertFalse(self.draw_screen((10, 10), {}))
+
+    def test_no_table_before_the_first_snapshot(self):
+        self.assertFalse(self.draw_screen(None, None))
 
 
 class RefreshHeaderTest(unittest.TestCase):
@@ -825,6 +858,22 @@ class RefreshHeaderTest(unittest.TestCase):
         self.assertEqual([y for y, _, _ in lines], list(range(ct.HEADER_LINES)))
         self.assertTrue(
             lines[0][2].startswith("Client(s): 3 - 1 FUSE, 1 kclient, 1 libcephfs")
+        )
+
+    def test_header_says_what_it_waits_for_before_the_first_snapshot(self):
+        app = make_tui()
+        app.width, app.header = 80, mock.MagicMock()
+        app.deriver.mgr_stats_period = 2
+        app.draw_header(None)
+        lines = [c.args[2] for c in app.header.addnstr.call_args_list]
+        self.assertEqual(
+            lines[0], "Waiting for the first client stats from the MDSes (about 2 s)"
+        )
+        self.assertIn("q - quit", lines[1])
+        app.query_error = "end of the capture"
+        app.draw_header(None)
+        self.assertEqual(
+            app.header.addnstr.call_args_list[2].args[2], "end of the capture"
         )
 
     def test_header_shows_query_and_mds_errors(self):
@@ -902,7 +951,7 @@ class SortMenuKeysTest(unittest.TestCase):
         app.stdscr.getch.side_effect = lambda: (
             keys.pop(0) if keys else app.exit_ev.set()
         )
-        stats = {"version": ct.MGR_STATS_VERSION}
+        stats = {ct.GLOBAL_METRICS_KEY: {"client.1": []}}
         with (
             mock.patch.object(app.collector, "collect", return_value=raw_sample(stats)),
             mock.patch.object(app.deriver, "snapshot", return_value={}),
@@ -924,7 +973,7 @@ class SortMenuKeysTest(unittest.TestCase):
         app.stdscr.getch.side_effect = lambda: (
             keys.pop(0) if keys else app.exit_ev.set()
         )
-        stats = {"version": ct.MGR_STATS_VERSION}
+        stats = {ct.GLOBAL_METRICS_KEY: {"client.1": []}}
         with (
             mock.patch.object(app.collector, "collect", return_value=raw_sample(stats)),
             mock.patch.object(app.deriver, "snapshot", return_value={}),
@@ -2006,10 +2055,13 @@ class CaptureTest(unittest.TestCase):
             mock.patch.object(
                 app.collector,
                 "collect",
-                side_effect=[raw_sample({"n": 1}), ct.CaptureEnd],
+                side_effect=[
+                    raw_sample({ct.GLOBAL_METRICS_KEY: {"client.1": []}}),
+                    ct.CaptureEnd,
+                ],
             ),
             mock.patch.object(app.collector, "next_wait", return_value=0),
-            mock.patch.object(app.deriver, "snapshot", side_effect=lambda r: r.stats),
+            mock.patch.object(app.deriver, "snapshot", return_value={"n": 1}),
             mock.patch.object(app, "draw") as draw,
         ):
             app.run_display()
