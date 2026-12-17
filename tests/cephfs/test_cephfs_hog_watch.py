@@ -1750,14 +1750,26 @@ class AnonymizerTest(unittest.TestCase):
         self.assertEqual(kept[ct.CLIENT_METADATA_KEY], {"client.1": {"hostname": "h1"}})
         self.assertEqual(stats[ct.CLIENT_METADATA_KEY]["client.1"]["hostname"], "n")
 
-    def test_scrub_replaces_whole_values_seen(self):
-        a = ct.Anonymizer()
-        a.client_meta({"hostname": "node1.example.com", "IP": "192.168.1.5"})
-        self.assertEqual(
-            a.scrub("node1.example.com: 192.168.1.5 up, 192.168.1.50 down, node1 ok"),
-            "h1.h2.h3: 10.0.0.1 up, 192.168.1.50 down, node1 ok",
-        )
-        self.assertEqual(ct.Anonymizer().scrub("as is"), "as is")
+
+class CaptureErrorTextTest(unittest.TestCase):
+    def test_keeps_the_tools_prefix_of_every_error_it_makes(self):
+        for text, kept in (
+            (
+                "'fs perf stats' failed: mgr on mgr1.corp (10.1.1.1) down",
+                "'fs perf stats' failed",
+            ),
+            ("'fs dump' failed: answer is not JSON: x", "'fs dump' failed"),
+            ("MDS session ls failed (gid 4: mds1.corp: down)", "MDS session ls failed"),
+            (
+                "no more MDS metadata: 'session ls' denied for client.x: ...",
+                "no more MDS metadata",
+            ),
+            ("MDS session ls: no answer for 12s", "MDS session ls"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    ct.capture_error_text(text), f"{kept}: reason not saved"
+                )
 
 
 class CollectorForTest(unittest.TestCase):
@@ -1886,7 +1898,7 @@ class CaptureTest(unittest.TestCase):
         replayed, err, waits = self.replay()
         self.assertEqual(len(live), 3)
         self.assertEqual(live_err, "'fs perf stats' failed: mgr on 192.168.1.5 down\n")
-        self.assertEqual(err, "'fs perf stats' failed: mgr on 10.0.0.1 down\n")
+        self.assertEqual(err, "'fs perf stats' failed: reason not saved\n")
         self.assertEqual(waits, [0] * len(waits))
         pseudonyms = {
             "node1": "h1",
@@ -1929,6 +1941,17 @@ class CaptureTest(unittest.TestCase):
             lines[3]["stats"][ct.CLIENT_METADATA_KEY]["client.2"]["kernel_version"],
             "4.19",
         )
+
+    def test_sample_errors_keep_only_the_tools_prefix(self):
+        writer = ct.CaptureWriter(self.dir, self.PERIOD)
+        writer.sample(
+            raw_sample(
+                whole_stats({}, {}),
+                errors=("MDS session ls failed (gid 1: mds1.corp down)",),
+            )
+        )
+        line = json.loads((self.dir / ct.CAPTURE_SAMPLES_FILE).read_text())
+        self.assertEqual(line["errors"], ["MDS session ls failed: reason not saved"])
 
     def test_iterations_stop_a_replay_early(self):
         self.live()

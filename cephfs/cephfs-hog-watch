@@ -1168,7 +1168,6 @@ class Anonymizer:
     def __init__(self):
         self.names = {}  # {(kind, original): pseudonym}
         self.counters = defaultdict(lambda: itertools.count(1))  # {kind: pseudonym #s}
-        self.originals = {}  # {whole original value: pseudonym}, for scrub()
 
     def name(self, kind, value):
         """Return the pseudonym of value, numbered in the order kind's values come."""
@@ -1216,7 +1215,7 @@ class Anonymizer:
             if key in how:
                 if not isinstance(value, str):
                     continue
-                self.originals[value] = out[key] = how[key](value)
+                out[key] = how[key](value)
             else:
                 out[key] = value
         return out
@@ -1230,26 +1229,18 @@ class Anonymizer:
         }
         return kept
 
-    def scrub(self, text):
-        """Return error text with the whole metadata values seen so far replaced by
-        their pseudonyms."""
-        # shortcut: only values already seen are scrubbed from daemon error text; a
-        # host or path first named in an error stays
-        if not self.originals:
-            return text
-        pattern = "|".join(
-            map(re.escape, sorted(self.originals, key=len, reverse=True))
-        )
-        return re.sub(
-            rf"(?<![\w.-])(?:{pattern})(?![\w.-])",
-            lambda m: self.originals[m[0]],
-            text,
-        )
+
+def capture_error_text(text):
+    """Return what a capture keeps of an error message: the tool's own prefix (e.g.
+    "'fs perf stats' failed"), without the reason after it (after the first ": " or
+    " ("). The reason is daemon text, which may name hosts and addresses the
+    Anonymizer cannot recognize."""
+    return re.split(r": | \(", text, maxsplit=1)[0] + ": reason not saved"
 
 
 class CaptureWriter:
     """Writes a --save-state capture to save_dir: CAPTURE_META_FILE, then a line of
-    CAPTURE_SAMPLES_FILE per collect, anonymized. Each line is flushed as written, so
+    CAPTURE_SAMPLES_FILE per collect, anonymized, errors by capture_error_text(). Each line is flushed as written, so
     an interrupted capture keeps its samples."""
 
     def __init__(self, save_dir, mgr_stats_period):
@@ -1274,12 +1265,12 @@ class CaptureWriter:
             raw.time,
             raw.clock,
             stats=self.anonymizer.stats(raw.stats),
-            errors=[self.anonymizer.scrub(e) for e in raw.errors],
+            errors=[capture_error_text(e) for e in raw.errors],
         )
 
     def error(self, unix_time, clock, message):
         """Save a failed query."""
-        self.write(unix_time, clock, error=self.anonymizer.scrub(message))
+        self.write(unix_time, clock, error=capture_error_text(message))
 
 
 class ReplayCollector:
@@ -1758,7 +1749,7 @@ if __name__ == "__main__":
         "host, mount_root and a field per column named as in the table heading; a field "
         "the client does not report or that is unknown is absent, an idle one ('-' in "
         "the table) null. --save-state DIR saves the samples of a -b -n N run, "
-        "anonymized (hostnames, addresses, paths), and --load-state DIR replays them in "
+        "anonymized (hostnames, addresses, paths; error reasons dropped), and --load-state DIR replays them in "
         "place of a cluster, -b or not, paced as captured or, with --no-delay, at once; "
         "rates are of the captured times either way. The Ceph config is read from "
         "/etc/ceph/ceph.conf, or from the file named by CEPH_CONF.",
