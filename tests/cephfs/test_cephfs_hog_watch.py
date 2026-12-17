@@ -397,6 +397,12 @@ class InitTest(unittest.TestCase):
                 app.init()
         return r, str(cm.exception)
 
+    def test_bounds_mon_and_mgr_commands(self):
+        r, _ = self.init(None)
+        r.conf_set.assert_called_once_with(
+            "rados_mon_op_timeout", str(ct.COMMAND_TIMEOUT)
+        )
+
     def test_reads_the_config_once_by_default_search(self):
         r, err = self.init("/etc/ceph/ceph2.conf")
         r.conf_read_file.assert_called_once_with()
@@ -426,9 +432,17 @@ class JsonCommandTest(unittest.TestCase):
         ):
             with (
                 self.subTest(reason=reason),
-                self.assertRaisesRegex(ct.ToolError, f"^'fs dump' failed: {reason}$"),
+                self.assertRaisesRegex(
+                    ct.CommandError, f"^'fs dump' failed: {reason}$"
+                ),
             ):
                 ct.json_command(send, prefix="fs dump")
+
+    def test_answer_that_is_not_json_is_a_command_error(self):
+        # e.g. the empty answer of an mgr failing over
+        send = mock.Mock(return_value=(0, b"", ""))
+        with self.assertRaisesRegex(ct.CommandError, "^'fs dump' failed: answer is"):
+            ct.json_command(send, prefix="fs dump")
 
 
 def perf_stats(**overrides):
@@ -619,6 +633,63 @@ class RunDisplayTest(unittest.TestCase):
         )
 
 
+class RunDisplayErrorTest(unittest.TestCase):
+    def run_display(self, *answers):
+        """run_display() over perf_stats_query() answers (an exception is raised), a
+        query per getch(); return the App and the stats each draw got."""
+        app = make_app(delay=1)
+        app.stdscr = mock.Mock()
+        answers = list(answers)
+
+        def query():
+            answer = answers.pop(0)
+            if not answers:
+                app.exit_ev.set()
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        now = [0.0]
+
+        def getch():
+            now[0] += 1
+            return -1
+
+        app.stdscr.getch.side_effect = getch
+        with (
+            mock.patch.object(ct.time, "monotonic", lambda: now[0]),
+            mock.patch.object(app, "perf_stats_query", side_effect=query),
+            mock.patch.object(app, "add_mds_client_metadata"),
+            mock.patch.object(app, "update_values", return_value={}),
+            mock.patch.object(app, "draw") as draw,
+        ):
+            app.run_display()
+        return app, [(call.args[0], call.args[3]) for call in draw.call_args_list]
+
+    def test_failed_query_keeps_the_last_sample_and_shows_why(self):
+        down = ct.CommandError("'fs perf stats' failed: Connection timed out")
+        app, drawn = self.run_display({"n": 1}, down)
+        self.assertEqual(drawn, [({"n": 1}, True), ({"n": 1}, False)])
+        self.assertEqual(
+            app.query_error,
+            "'fs perf stats' failed: Connection timed out (showing the last sample)",
+        )
+
+    def test_next_good_query_clears_the_error(self):
+        down = ct.CommandError("down")
+        app, drawn = self.run_display({"n": 1}, down, {"n": 2})
+        self.assertEqual(drawn[-1], ({"n": 2}, True))
+        self.assertIsNone(app.query_error)
+
+    def test_failed_first_query_ends_the_tool(self):
+        with self.assertRaisesRegex(ct.CommandError, "denied"):
+            self.run_display(ct.CommandError("denied"))
+
+    def test_incompatible_answer_ends_the_tool(self):
+        with self.assertRaisesRegex(ct.ToolError, "incompatible"):
+            self.run_display({"n": 1}, ct.ToolError("incompatible"))
+
+
 class DrawTest(unittest.TestCase):
     def draw(self, key, fresh, height=24):
         """Draw with a built table; return the table_size draw_screen() saw, or False if
@@ -688,6 +759,17 @@ class RefreshHeaderTest(unittest.TestCase):
         self.assertEqual([y for y, _, _ in lines], list(range(ct.HEADER_LINES)))
         self.assertTrue(
             lines[0][2].startswith("Client(s): 3 - 1 FUSE, 1 kclient, 1 libcephfs")
+        )
+
+    def test_header_shows_query_and_mds_errors(self):
+        app = make_app()
+        app.width, app.header = 200, mock.MagicMock()
+        app.query_error, app.mds_meta_error = "mgr down", "mds slow"
+        app.draw_header({ct.CLIENT_METADATA_KEY: {}})
+        self.assertTrue(
+            app.header.addnstr.call_args_list[0]
+            .args[2]
+            .endswith(" - mgr down - mds slow")
         )
 
 
@@ -1164,15 +1246,19 @@ class AddMdsClientMetadataTest(unittest.TestCase):
             self.app.add_mds_client_metadata(stats)
         self.assertEqual(stats["client_metadata"]["client.2"]["hostname"], "h2")
 
-    def test_permission_error_propagates(self):
+    def test_fetch_that_raises_is_shown_and_stops_fetching(self):
         def denied():
-            raise ct.ToolError("denied")
+            self.fetches += 1
+            raise ct.ToolError("'session ls' denied")
 
-        with (
-            mock.patch.object(self.app, "fetch_mds_client_metadata", denied),
-            self.assertRaises(ct.ToolError),
-        ):
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", denied):
             self.app.add_mds_client_metadata(self.stats("client.1"))
+            self.assertEqual(
+                self.app.mds_meta_error, "no more MDS metadata: 'session ls' denied"
+            )
+            self.now += 3600
+            self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
+        self.assertEqual(self.fetches, 1)
 
 
 class FetchMdsClientMetadataTest(unittest.TestCase):

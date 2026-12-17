@@ -32,6 +32,11 @@ class ToolError(Exception):
     """A failure that ends the tool; its message is printed to stderr."""
 
 
+class CommandError(ToolError):
+    """A mon or mgr command that failed or timed out; once the tool shows a sample,
+    one that does not end it."""
+
+
 # 'fs perf stats' output version this tool understands
 MGR_STATS_VERSION = 1
 # lines above the client table: client counts, and sort column and keys
@@ -41,6 +46,11 @@ COLUMN_GAP = " "
 DEFAULT_REFRESH_INTERVAL = 10
 # min refresh interval allowed
 MIN_REFRESH_INTERVAL = 1
+# seconds a mon or mgr command may take, as rados_mon_op_timeout: the rados bindings
+# ignore the timeout argument of mon_command and mgr_command, while MonClient's
+# MonCommand and RadosClient::mgr_command honour the config (v17.2.5 to v20.2.5);
+# without one a hung mgr freezes the tool
+COMMAND_TIMEOUT = 10
 # seconds between mgr/stats updates if the mgr_stats_period config cannot be read
 DEFAULT_MGR_STATS_PERIOD = 5
 # min seconds between MDS 'session ls' fetches, so client churn or a failing MDS
@@ -517,15 +527,20 @@ def client_meta_from_session(meta):
 
 def json_command(send, **cmd):
     """Return the JSON answer of a mon or mgr command, send being rados mon_command or
-    mgr_command and cmd its arguments. Raise ToolError "'<prefix>' failed: <reason>"."""
+    mgr_command and cmd its arguments. Raise CommandError "'<prefix>' failed: <reason>",
+    also for a timeout (COMMAND_TIMEOUT) and an answer that is not JSON (e.g. an empty
+    one from an mgr failing over)."""
     failed = f"'{cmd['prefix']}' failed"
     try:
         ret, buf, out = send(json.dumps({**cmd, "format": "json"}), b"")
     except rados.Error as e:
-        raise ToolError(f"{failed}: {e}") from e
+        raise CommandError(f"{failed}: {e}") from e
     if ret != 0:
-        raise ToolError(f"{failed}: {out or os.strerror(-ret)}")
-    return json.loads(buf)
+        raise CommandError(f"{failed}: {out or os.strerror(-ret)}")
+    try:
+        return json.loads(buf)
+    except ValueError as e:
+        raise CommandError(f"{failed}: answer is not JSON: {e}") from e
 
 
 def run_in_daemon_thread(fn):
@@ -662,6 +677,7 @@ class App:
         self.mds_meta_fetch = None  # (Future, clients it was started for, start time)
         self.mds_meta_next_fetch = 0
         self.mds_meta_error = None
+        self.query_error = None  # why the last 'fs perf stats' query failed
         self.height = self.width = 0  # of the terminal, as of the last blank_screen()
         self.voff, self.hoff = 0, 0  # client table scroll offsets: rows, columns
         self.heading_pad = self.rows_pad = None  # client table heading and rows pads
@@ -683,6 +699,7 @@ class App:
         try:
             r_rados = rados.Rados(rados_id=self.client_name)
             r_rados.conf_read_file()  # $CEPH_CONF, else /etc/ceph/ceph.conf, ...
+            r_rados.conf_set("rados_mon_op_timeout", str(COMMAND_TIMEOUT))
         except rados.Error as e:
             where = os.environ.get("CEPH_CONF") or "/etc/ceph/ceph.conf"
             raise ToolError(f"error reading config file {where}: {e}")
@@ -752,9 +769,10 @@ class App:
         return period if period > 0 else DEFAULT_MGR_STATS_PERIOD
 
     def perf_stats_query(self):
-        """Return the 'fs perf stats' answer; raise ToolError unless it has the structure
-        this tool reads. Every answer is checked, not only the first: an mgr upgraded
-        while the tool runs ends it with the reason, not a KeyError."""
+        """Return the 'fs perf stats' answer. Raise CommandError if the command fails,
+        and ToolError unless the answer has the structure this tool reads. Every answer
+        is checked, not only the first: an mgr upgraded while the tool runs ends it with
+        the reason, not a KeyError."""
         stats = json_command(self.rados.mgr_command, prefix="fs perf stats")
         check_perf_stats(stats)
         return stats
@@ -768,8 +786,10 @@ class App:
         runs in a daemon thread because MDS commands have no timeout, so a slow MDS
         only delays metadata. Only a fetch started with no metadata yet is waited for
         (MDS_META_FETCH_WAIT): a full table on the first screen is worth a second, but
-        later a new client's host is not worth freezing the keys every fetch. Fields mgr/stats marks missing are dropped, so a missing
-        field is always an absent one.
+        later a new client's host is not worth freezing the keys every fetch. A fetch
+        that raises (e.g. no mds caps) shows why in the header and stops fetching: the
+        metadata only adds detail. Fields mgr/stats marks missing are dropped, so a
+        missing field is always an absent one.
         """
         clients = set(stats_json[GLOBAL_METRICS_KEY])
         now = time.monotonic()
@@ -787,10 +807,15 @@ class App:
             future, fetched_clients, started = self.mds_meta_fetch
             if future.done():
                 self.mds_meta_fetch = None
-                entries, self.mds_meta_error = future.result()
-                self.mds_client_meta.update(entries)
-                if not self.mds_meta_error:
-                    self.mds_meta_seen |= fetched_clients
+                try:
+                    entries, self.mds_meta_error = future.result()
+                except Exception as e:  # noqa: BLE001 - optional data: show it, go on
+                    self.mds_meta_error = f"no more MDS metadata: {e}"
+                    self.mds_meta_next_fetch = math.inf
+                else:
+                    self.mds_client_meta.update(entries)
+                    if not self.mds_meta_error:
+                        self.mds_meta_seen |= fetched_clients
             else:
                 self.mds_meta_error = (
                     f"MDS session ls: no answer for {time.monotonic() - started:.0f}s"
@@ -964,8 +989,9 @@ class App:
             f"Client(s): {num_clients} - {num_mounts} FUSE, "
             f"{num_kclients} kclient, {num_libs} libcephfs"
         )
-        if self.mds_meta_error:
-            clients_line += f" - {self.mds_meta_error}"
+        for error in (self.query_error, self.mds_meta_error):
+            if error:
+                clients_line += f" - {error}"
         self.header.addnstr(0, 0, clients_line, hlen)
         self.header.addnstr(
             1,
@@ -1109,15 +1135,28 @@ class App:
             pass
 
     def run_display(self):
-        """Query and draw every refresh interval; redraw the last sample on a key."""
+        """Query and draw every refresh interval; redraw the last sample on a key.
+
+        A failed query ends the tool only if there is no sample yet: later, during an
+        mgr failover say, the header shows the error over the last sample until a query
+        succeeds.
+        """
         key = -1  # getch() for "no key"
         next_query = 0
+        stats_json = values = None
         while not self.exit_ev.is_set():
             fresh = time.monotonic() >= next_query
             if fresh:
-                stats_json = self.perf_stats_query()
-                self.add_mds_client_metadata(stats_json)
-                values = self.update_values(stats_json)
+                try:
+                    stats_json = self.perf_stats_query()
+                except CommandError as e:
+                    if stats_json is None:
+                        raise
+                    self.query_error, fresh = f"{e} (showing the last sample)", False
+                else:
+                    self.query_error = None
+                    self.add_mds_client_metadata(stats_json)
+                    values = self.update_values(stats_json)
                 # timed from the end of the query, so a slow mgr is not queried back to back
                 next_query = time.monotonic() + self.refresh_interval_secs
             self.draw(stats_json, values, key, fresh)
