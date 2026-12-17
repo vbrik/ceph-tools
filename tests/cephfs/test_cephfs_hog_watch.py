@@ -1183,6 +1183,30 @@ class MountPointHostAddrTest(unittest.TestCase):
         self.assertEqual(ct.mount_point_host_addr({"valid_metrics": []}), "N/A")
 
 
+class EscapeUnprintableTest(unittest.TestCase):
+    def test_client_metadata_cannot_drive_the_terminal(self):
+        # an OSC title change and a screen clear, as a malicious client could send
+        meta = {"hostname": "h\x1b]0;pwned\x07", "root": "/r\x1b[2J\n\u200b"}
+        texts = ct.row_texts("client.1", meta, {})
+        self.assertEqual(
+            texts[ct.COL_MOUNT_POINT_HOST_ADDR], "N/A@h\\x1b]0;pwned\\x07/N/A"
+        )
+        self.assertEqual(texts[ct.COL_MOUNT_ROOT], "/r\\x1b[2J\\n\\u200b")
+        self.assertTrue(all(t.isprintable() for t in texts.values()))
+
+    def test_printable_text_is_kept(self):
+        for text in ("/mnt/caf\u00e9 x", "/mnt/\u65e5", "a\\b'\""):
+            with self.subTest(text=text):
+                self.assertEqual(ct.escape_unprintable(text), text)
+
+    def test_clients_line_escapes_errors(self):
+        line = ct.clients_line({}, ("MDS said\x1b[31m\nno", None))
+        self.assertEqual(
+            line,
+            "Client(s): 0 - 0 FUSE, 0 kclient, 0 libcephfs - MDS said\\x1b[31m\\nno",
+        )
+
+
 class ClientMetaFromSessionTest(unittest.TestCase):
     def test_all_metrics(self):
         entry = ct.client_meta_from_session(session_meta(kernel_version="5.14"))

@@ -631,6 +631,13 @@ def table_heading(widths):
     return COLUMN_GAP.join(heading), column_spans
 
 
+def escape_unprintable(text):
+    """Return text with each non-printable character as its Python escape (ESC as
+    \\x1b): clients set the metadata the table shows, and --batch prints it raw, so
+    escape sequences in it would drive the terminal."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 def text_cells(text):
     """Return the most terminal cells ncurses can print text in: one per printable ASCII
     character, else up to 4 per character (wide, ^X, M-^X)."""
@@ -667,14 +674,17 @@ def clients_line(client_metadata, errors):
     )
     num_kclients = sum("kernel_version" in m for m in client_metadata.values())
     num_libs = num_clients - (num_mounts + num_kclients)
-    return " - ".join(
-        [
-            (
-                f"Client(s): {num_clients} - {num_mounts} FUSE, "
-                f"{num_kclients} kclient, {num_libs} libcephfs"
-            ),
-            *(e for e in errors if e),
-        ]
+    # errors carry daemon text, e.g. an MDS's 'session ls' error
+    return escape_unprintable(
+        " - ".join(
+            [
+                (
+                    f"Client(s): {num_clients} - {num_mounts} FUSE, "
+                    f"{num_kclients} kclient, {num_libs} libcephfs"
+                ),
+                *(e for e in errors if e),
+            ]
+        )
     )
 
 
@@ -683,8 +693,12 @@ def row_texts(client_id, client_meta, values):
     return {
         COL_CLIENT_ID: client_id.split(".")[1],
         **{col: cell_text(value) for col, value in values.items()},
-        COL_MOUNT_POINT_HOST_ADDR: mount_point_host_addr(client_meta),
-        COL_MOUNT_ROOT: client_meta.get(CLIENT_METADATA_MOUNT_ROOT_KEY, "N/A"),
+        COL_MOUNT_POINT_HOST_ADDR: escape_unprintable(
+            mount_point_host_addr(client_meta)
+        ),
+        COL_MOUNT_ROOT: escape_unprintable(
+            client_meta.get(CLIENT_METADATA_MOUNT_ROOT_KEY, "N/A")
+        ),
     }
 
 
