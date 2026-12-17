@@ -59,6 +59,8 @@ MDS_META_FETCH_INTERVAL = 10
 # seconds to wait for a fetch before drawing without its result, while no metadata has
 # arrived yet; later fetches are not waited for, their result shows on a later refresh
 MDS_META_FETCH_WAIT = 1
+# the same for --batch: no keys to keep responsive, and -b -n 1 prints only one table
+BATCH_MDS_META_FETCH_WAIT = COMMAND_TIMEOUT
 
 # metadata provided by mgr/stats
 COL_CLIENT_ID = "client_id"
@@ -648,6 +650,34 @@ def mount_point_host_addr(client_meta):
     return "{}@{}/{}".format(*(client_meta.get(k, "N/A") for k in keys))
 
 
+def format_row(texts, column_spans):
+    """Return a client's row_texts() as a line of the table that table_heading() heads,
+    column_spans its spans."""
+    return "".join(
+        texts.get(col, "").ljust(width) for col, (_, width) in column_spans.items()
+    ).rstrip()
+
+
+def clients_line(client_metadata, errors):
+    """Return the header line of client counts by kind, followed by the errors that are
+    not None."""
+    num_clients = len(client_metadata)
+    num_mounts = sum(
+        CLIENT_METADATA_MOUNT_POINT_KEY in m for m in client_metadata.values()
+    )
+    num_kclients = sum("kernel_version" in m for m in client_metadata.values())
+    num_libs = num_clients - (num_mounts + num_kclients)
+    return " - ".join(
+        [
+            (
+                f"Client(s): {num_clients} - {num_mounts} FUSE, "
+                f"{num_kclients} kclient, {num_libs} libcephfs"
+            ),
+            *(e for e in errors if e),
+        ]
+    )
+
+
 def row_texts(client_id, client_meta, values):
     """Return {column: text} of a client's table row, values its client_values()."""
     return {
@@ -678,6 +708,7 @@ class App:
         self.mds_meta_seen = set()
         self.mds_meta_fetch = None  # (Future, clients it was started for, start time)
         self.mds_meta_next_fetch = 0
+        self.mds_meta_fetch_wait = MDS_META_FETCH_WAIT
         self.mds_meta_error = None
         self.query_error = None  # why the last 'fs perf stats' query failed
         self.height = self.width = 0  # of the terminal, as of the last blank_screen()
@@ -787,7 +818,7 @@ class App:
         fetched metadata appears, at most every MDS_META_FETCH_INTERVAL seconds. It
         runs in a daemon thread because MDS commands have no timeout, so a slow MDS
         only delays metadata. Only a fetch started with no metadata yet is waited for
-        (MDS_META_FETCH_WAIT): a full table on the first screen is worth a second, but
+        (self.mds_meta_fetch_wait): a full table on the first screen is worth a second, but
         later a new client's host is not worth freezing the keys every fetch. A fetch
         that raises (e.g. no mds caps) shows why in the header and stops fetching: the
         metadata only adds detail. Fields mgr/stats marks missing are dropped, so a
@@ -804,7 +835,7 @@ class App:
             self.mds_meta_fetch = (future, clients, now)
             self.mds_meta_next_fetch = now + MDS_META_FETCH_INTERVAL
             if not self.mds_client_meta:
-                wait([future], timeout=MDS_META_FETCH_WAIT)
+                wait([future], timeout=self.mds_meta_fetch_wait)
         if self.mds_meta_fetch:
             future, fetched_clients, started = self.mds_meta_fetch
             if future.done():
@@ -942,15 +973,13 @@ class App:
             ends.append(self.rows_pad.getyx()[1])
         return ends
 
-    def build_table(self, stats_json, values):
-        """Draw the client table heading and rows whole into pads, for show_table(), from
-        update_values(), and set self.table_size. Every column is as wide as its widest
-        text so far, the heading too, so it sizes the pads."""
-        clients = stats_json[GLOBAL_METRICS_KEY]
+    def table_texts(self, stats_json, values):
+        """Return ({client_id: client_values()}, {client_id: row_texts()}) of the clients
+        in stats_json, values from update_values(), and widen self.col_width to fit."""
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         shown = {
             client_id: client_values(client_metadata[client_id], values[client_id])
-            for client_id in clients
+            for client_id in stats_json[GLOBAL_METRICS_KEY]
         }
         texts = {
             client_id: row_texts(client_id, client_metadata[client_id], row)
@@ -959,6 +988,14 @@ class App:
         for row in texts.values():
             for col, text in row.items():
                 self.col_width[col] = max(self.col_width.get(col, 0), text_cells(text))
+        return shown, texts
+
+    def build_table(self, stats_json, values):
+        """Draw the client table heading and rows whole into pads, for show_table(), from
+        update_values(), and set self.table_size. Every column is as wide as its widest
+        text so far, the heading too, so it sizes the pads."""
+        clients = stats_json[GLOBAL_METRICS_KEY]
+        shown, texts = self.table_texts(stats_json, values)
         title, column_spans = table_heading(self.col_width)
         # the spare column keeps writes off a pad's bottom-right cell, which raises
         # curses.error
@@ -987,21 +1024,10 @@ class App:
 
     def draw_header(self, stats_json):
         hlen = self.width - 2
-        client_metadata = stats_json[CLIENT_METADATA_KEY]
-        num_clients = len(client_metadata)
-        num_mounts = sum(
-            CLIENT_METADATA_MOUNT_POINT_KEY in m for m in client_metadata.values()
+        line = clients_line(
+            stats_json[CLIENT_METADATA_KEY], (self.query_error, self.mds_meta_error)
         )
-        num_kclients = sum("kernel_version" in m for m in client_metadata.values())
-        num_libs = num_clients - (num_mounts + num_kclients)
-        clients_line = (
-            f"Client(s): {num_clients} - {num_mounts} FUSE, "
-            f"{num_kclients} kclient, {num_libs} libcephfs"
-        )
-        for error in (self.query_error, self.mds_meta_error):
-            if error:
-                clients_line += f" - {error}"
-        self.header.addnstr(0, 0, clients_line, hlen)
+        self.header.addnstr(0, 0, line, hlen)
         self.header.addnstr(
             1,
             0,
@@ -1181,6 +1207,46 @@ class App:
                 return
             self.handle_sort_key(key)
 
+    def batch_table(self, stats_json, values):
+        """Return the lines --batch prints for a sample, values from update_values(): the
+        clients line, the table heading and a row per client by self.sort_column."""
+        shown, texts = self.table_texts(stats_json, values)
+        heading, column_spans = table_heading(self.col_width)
+        return [
+            clients_line(stats_json[CLIENT_METADATA_KEY], (self.mds_meta_error,)),
+            heading.rstrip(),
+            *(
+                format_row(texts[c], column_spans)
+                for c in sort_clients(shown, self.sort_column)
+            ),
+        ]
+
+    def run_batch(self, iterations):
+        """Print a table every refresh interval, blank-line separated, until a signal or,
+        if iterations is not None, after that many tables.
+
+        A failed query ends the tool only before the first table: later, it goes to
+        stderr and that interval prints no table, so stdout holds only fresh samples.
+        """
+        printed = 0
+        self.mds_meta_fetch_wait = BATCH_MDS_META_FETCH_WAIT
+        while not self.exit_ev.is_set():
+            try:
+                stats_json = self.perf_stats_query()
+            except CommandError as e:
+                if not printed:
+                    raise
+                print(e, file=sys.stderr, flush=True)
+            else:
+                self.add_mds_client_metadata(stats_json)
+                lines = self.batch_table(stats_json, self.update_values(stats_json))
+                print(*([""] if printed else []), *lines, sep="\n", flush=True)
+                printed += 1
+                if printed == iterations:
+                    return
+            # timed from the end of the query, as in run_display()
+            self.exit_ev.wait(self.refresh_interval_secs)
+
 
 if __name__ == "__main__":
 
@@ -1192,13 +1258,21 @@ if __name__ == "__main__":
             )
         return value
 
+    def positive_int(x):
+        value = int(x)
+        if value < 1:
+            raise argparse.ArgumentTypeError(f"{x} is not a positive integer")
+        return value
+
     parser = argparse.ArgumentParser(
         description="Live per-client view of CephFS load, to find the clients hogging the cluster.",
         epilog="Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; "
         "Home/End jump to its first/last column. Press s to choose the metric clients "
         "are sorted by (highest first); that menu says what each column is and how it "
         "is computed. q or Esc closes the menu, or quits. Select text with Shift+drag. "
-        "The Ceph config is read from /etc/ceph/ceph.conf, or from the file named by CEPH_CONF.",
+        "With -b, print the table to stdout every refresh instead, like top -b; its "
+        "first table has no rates (they need two samples), so -b -n 2 is the shortest "
+        "run with them if -d is at least the mgr_stats_period (5 s by default). The Ceph config is read from /etc/ceph/ceph.conf, or from the file named by CEPH_CONF.",
     )
     parser.add_argument(
         "--id",
@@ -1220,15 +1294,37 @@ if __name__ == "__main__":
         help="Column to sort clients by, as the table heading names it, e.g. rsp; the s "
         f"menu lists them (default: {sort_column_name(DEFAULT_SORT_COLUMN)})",
     )
+    parser.add_argument(
+        "-b",
+        "--batch",
+        action="store_true",
+        help="Print the table to stdout every refresh instead of the interactive view",
+    )
+    parser.add_argument(
+        "-n",
+        "--iterations",
+        type=positive_int,
+        metavar="N",
+        help="With -b, exit after N tables (default: run until interrupted)",
+    )
 
     args = parser.parse_args()
+    if args.iterations is not None and not args.batch:
+        parser.error("-n/--iterations requires -b/--batch")
     # Esc waits this long (ms) to tell itself from an arrow key's escape sequence; the
     # 1 s default makes Esc feel dead. Set before initscr; ESCDELAY in the env wins.
     os.environ.setdefault("ESCDELAY", "100")
     app = App(args)
     try:
         app.init()
-        curses.wrapper(app.setup_curses)
+        if args.batch:
+            app.run_batch(args.iterations)
+        else:
+            curses.wrapper(app.setup_curses)
+    except BrokenPipeError:
+        # e.g. -b | head: exit quietly; devnull keeps the exit-time stdout flush quiet
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
     except ToolError as e:
         sys.exit(str(e))  # prints to stderr, exits 1; finally runs first
     except Exception as e:  # noqa: BLE001 - report anything else and exit non-zero

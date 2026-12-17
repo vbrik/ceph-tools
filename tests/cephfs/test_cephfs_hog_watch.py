@@ -1,8 +1,10 @@
 """Unit tests for cephfs-hog-watch."""
 
 import argparse
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import subprocess
 import sys
@@ -1034,6 +1036,99 @@ class BuildTableTest(unittest.TestCase):
         self.assertEqual(widths, [x + len(self.ROOT) + 1] * 2)
 
 
+class BatchTableTest(unittest.TestCase):
+    def test_rows_sort_by_column_and_line_up_under_the_heading(self):
+        app = make_app(sort="rsp")
+        meta = {"valid_metrics": ALL_METRICS, "hostname": "h", "root": "/r"}
+        clients = ("client.1", "client.22", "client.3")
+        stats = {
+            ct.GLOBAL_METRICS_KEY: dict.fromkeys(clients, metrics()),
+            # client.3 reports no valid_metrics: its values are N/A, sorted last
+            ct.CLIENT_METADATA_KEY: {
+                "client.1": meta,
+                "client.22": meta,
+                "client.3": {},
+            },
+        }
+        values = {
+            "client.1": sample_values(READ_IO_SPEED=1.5),
+            "client.22": sample_values(READ_IO_SPEED=30.25),
+            "client.3": sample_values(),
+        }
+        app.mds_meta_error = "mds slow"
+        lines = app.batch_table(stats, values)
+        self.assertEqual(
+            lines[0], "Client(s): 3 - 0 FUSE, 0 kclient, 3 libcephfs - mds slow"
+        )
+        heading, rows = lines[1], lines[2:]
+        self.assertEqual([r.split()[0] for r in rows], ["22", "1", "3"])
+        x = heading.index("rsp(MiB/s)")
+        self.assertEqual([r[x:].split()[0] for r in rows], ["30.25", "1.5", "N/A"])
+        x = heading.index(ct.COL_MOUNT_ROOT)
+        self.assertEqual([r[x:] for r in rows], ["/r", "/r", "N/A"])
+        self.assertEqual(heading, heading.rstrip())
+
+
+class RunBatchTest(unittest.TestCase):
+    def run_batch(self, *answers, iterations=None):
+        """run_batch() over perf_stats_query() answers (an exception is raised), ending
+        when they run out; return (stdout, stderr, exit_ev.wait() call count)."""
+        app = make_app(delay=7)
+        answers = list(answers)
+
+        def query():
+            answer = answers.pop(0)
+            if not answers:
+                app.exit_ev.set()
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(app, "perf_stats_query", side_effect=query),
+            mock.patch.object(app, "add_mds_client_metadata"),
+            mock.patch.object(app, "update_values", return_value={}),
+            mock.patch.object(
+                app, "batch_table", side_effect=lambda s, v: [f"t{s}", "row"]
+            ),
+            mock.patch.object(app.exit_ev, "wait") as wait,
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            app.run_batch(iterations)
+        self.assertTrue(all(c.args == (7,) for c in wait.call_args_list))
+        return out.getvalue(), err.getvalue(), wait.call_count
+
+    def test_tables_are_blank_line_separated_until_a_signal(self):
+        out, err, waits = self.run_batch(1, 2, 3)
+        self.assertEqual(out, "t1\nrow\n\nt2\nrow\n\nt3\nrow\n")
+        self.assertEqual((err, waits), ("", 3))
+
+    def test_stops_after_iterations_tables_without_waiting(self):
+        out, _, waits = self.run_batch(1, 2, 3, iterations=2)
+        self.assertEqual(out, "t1\nrow\n\nt2\nrow\n")
+        self.assertEqual(waits, 1)
+
+    def test_later_query_errors_go_to_stderr_and_skip_the_table(self):
+        out, err, _ = self.run_batch(
+            1, ct.CommandError("'fs perf stats' failed: down"), 3, iterations=2
+        )
+        self.assertEqual(out, "t1\nrow\n\nt3\nrow\n")
+        self.assertEqual(err, "'fs perf stats' failed: down\n")
+
+    def test_waits_longer_for_the_first_mds_metadata(self):
+        app = make_app()
+        app.exit_ev.set()
+        app.run_batch(None)
+        self.assertEqual(app.mds_meta_fetch_wait, ct.BATCH_MDS_META_FETCH_WAIT)
+        self.assertGreater(ct.BATCH_MDS_META_FETCH_WAIT, ct.MDS_META_FETCH_WAIT)
+
+    def test_first_query_error_ends_the_tool(self):
+        with self.assertRaises(ct.CommandError):
+            self.run_batch(ct.CommandError("no mgr"), 2)
+
+
 class SortClientsTest(unittest.TestCase):
     def test_highest_first_none_last_ties_in_order(self):
         values = {
@@ -1215,7 +1310,7 @@ class AddMdsClientMetadataTest(unittest.TestCase):
 
         with (
             mock.patch.object(self.app, "fetch_mds_client_metadata", slow_fetch),
-            mock.patch.object(ct, "MDS_META_FETCH_WAIT", 0.01),
+            mock.patch.object(self.app, "mds_meta_fetch_wait", 0.01),
         ):
             stats = self.stats("client.1")
             self.app.add_mds_client_metadata(stats)
@@ -1239,7 +1334,7 @@ class AddMdsClientMetadataTest(unittest.TestCase):
 
         with (
             mock.patch.object(self.app, "fetch_mds_client_metadata", slow_fetch),
-            mock.patch.object(ct, "MDS_META_FETCH_WAIT", 30),
+            mock.patch.object(self.app, "mds_meta_fetch_wait", 30),
             mock.patch.object(ct, "wait") as wait,
         ):
             self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
@@ -1365,7 +1460,7 @@ class CliTest(unittest.TestCase):
         )
 
     def test_options_require_a_value(self):
-        for option in ("-d", "--id", "--sort"):
+        for option in ("-d", "--id", "--sort", "-n"):
             with self.subTest(option=option):
                 r = self.run_script(option)
                 self.assertEqual(r.returncode, 2)
@@ -1376,6 +1471,16 @@ class CliTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("invalid choice: 'CAP_HIT'", r.stderr)
         self.assertIn("'rsp'", r.stderr)
+
+    def test_iterations_need_batch_and_a_positive_count(self):
+        for args, message in (
+            (("-n", "2"), "-n/--iterations requires -b/--batch"),
+            (("-b", "-n", "0"), "argument -n/--iterations: 0 is not a positive"),
+        ):
+            with self.subTest(args=args):
+                r = self.run_script(*args)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(message, r.stderr)
 
     def test_error_exits_1_with_message(self):
         r = self.run_script(env={**os.environ, "CEPH_CONF": "/nonexistent/ceph.conf"})
