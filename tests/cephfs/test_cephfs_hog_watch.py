@@ -139,6 +139,33 @@ class CalcRatesTest(unittest.TestCase):
         )
         self.assertEqual([r["CAP_HIT"] for r in series], [ct.IDLE, 100.0, 100.0, 25.0])
 
+    def test_a_held_zero_stays_zero(self):
+        # all misses is 0.0, not IDLE, and a lacking report must not turn it into IDLE
+        series = rate_series(
+            *(
+                metrics(CAP_HIT=pair)
+                for pair in ([900, 100], [900, 120], [0, 0], [900, 125])
+            )
+        )
+        self.assertEqual([r["CAP_HIT"] for r in series], [ct.IDLE, 0.0, 0.0, 0.0])
+
+    def test_a_column_keeps_its_value_while_one_of_its_counters_lacks_a_report(self):
+        series = rate_series(
+            metrics(READ_LATENCY=[1, 0], STDEV_READ_LATENCY=[0, 10]),
+            metrics(READ_LATENCY=[2, 0], STDEV_READ_LATENCY=[0, 20]),
+            metrics(READ_LATENCY=[0, 0], STDEV_READ_LATENCY=[0, 30]),
+            # the sum's change spans two updates, as does the op count's
+            metrics(READ_LATENCY=[4, 0], STDEV_READ_LATENCY=[0, 40]),
+        )
+        self.assertEqual(
+            [r["AVG_READ_LATENCY"] for r in series], [ct.IDLE, 100.0, 100.0, 200.0]
+        )
+
+    def test_a_pair_starts_over_as_a_whole(self):
+        # read ops going down restarts the [ops, bytes] pair, bytes too
+        r = rates(metrics(READ_IO_SIZES=[5, MB]), metrics(READ_IO_SIZES=[2, 3 * MB]))
+        self.assertEqual((r["READ_IO_SPEED"], r["READ_IO_OPS"]), (0.0, 0.0))
+
     def test_first_nonzero_totals_are_a_start_not_a_change(self):
         series = rate_series(
             *(metrics(CAP_HIT=pair) for pair in ([0, 0], [900, 100], [910, 130]))
@@ -156,7 +183,7 @@ class CalcRatesTest(unittest.TestCase):
             [(0.0, 0.0, ct.IDLE), (0.0, 1.0, ct.IDLE), (0.5, 1.0, 100.0)],
         )
 
-    def test_only_the_used_totals_are_checked(self):
+    def test_stdev_sum_of_squares_is_ignored(self):
         # the sum of squares in stdev_metadata_latency can wrap; only its count is used
         r = rates(
             metrics(STDEV_METADATA_LATENCY=[2**63, 10]),
@@ -189,6 +216,33 @@ class CalcRatesTest(unittest.TestCase):
         _, state = ct.calc_rates({"client.1": metrics()}, {}, 1.0)
         _, state = ct.calc_rates({"client.2": metrics()}, state, 1.0)
         self.assertEqual(set(state), {"client.2"})
+
+
+class NormaliseMetricsTest(unittest.TestCase):
+    def test_pairs_become_the_values_columns_read(self):
+        m = ct.normalise_metrics(
+            metrics(
+                READ_LATENCY=[2, 5],
+                STDEV_READ_LATENCY=[2**64 - 1, 7],
+                OPENED_INODES=[3, 2**64 - 4],
+                AVG_READ_LATENCY=[1, 1],
+                CAP_HIT=[9, 1],
+            )
+        )
+        self.assertEqual(m["READ_LATENCY"], (2_000_000_005,))
+        self.assertEqual(m["STDEV_READ_LATENCY"], (7,))
+        self.assertEqual(m["OPENED_INODES"], (3, -4))
+        self.assertEqual(m["AVG_READ_LATENCY"], ())
+        self.assertEqual(m["CAP_HIT"], (9, 1))
+
+    def test_names_match_values(self):
+        m = ct.normalise_metrics(metrics())
+        for counter, (names, _) in ct.NORMALISED.items():
+            with self.subTest(counter=counter):
+                self.assertEqual(len(m[counter]), len(names))
+
+    def test_in_counter_order(self):
+        self.assertEqual(list(ct.NORMALISED), ct.MGR_STATS_COUNTERS)
 
 
 class UpdateRatesTest(unittest.TestCase):

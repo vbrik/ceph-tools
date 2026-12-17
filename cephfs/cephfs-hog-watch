@@ -238,58 +238,95 @@ def calc_size(c):
     return round(c[1] / (1024 * 1024), 2)
 
 
-def nsec(c):
-    """Return a [sec, nsec] latency sum in ns."""
-    return c[0] * 10**9 + c[1]
-
-
 def calc_rate(count, duration):
     return round(count / duration, 2)
 
 
+def signed64(v):
+    """Return a u64 as the signed value it was sent from."""
+    return v - 2**64 if v >= 2**63 else v
+
+
+# counter: (names of the values normalise_metrics() makes of its pair, how). *_LATENCY
+# is a [sec, nsec] sum, folded into ns so an nsec rollover is not a decrease;
+# STDEV_*_LATENCY is [sum of squared deviations, ops], and the sum wraps at 2^64; the
+# client sends OPENED_INODES[1], the inodes it caches, as a signed sum in a u64 (seen
+# below 0 on kernel clients); AVG_*_LATENCY is the mgr's own average, which no column
+# reads. In MGR_STATS_COUNTERS order.
+NORMALISED = {
+    "CAP_HIT": (("cap_hits", "cap_misses"), tuple),
+    "READ_LATENCY": (("read_lat_ns",), lambda p: (p[0] * 10**9 + p[1],)),
+    "WRITE_LATENCY": (("write_lat_ns",), lambda p: (p[0] * 10**9 + p[1],)),
+    "METADATA_LATENCY": (("metadata_lat_ns",), lambda p: (p[0] * 10**9 + p[1],)),
+    "DENTRY_LEASE": (("lease_hits", "lease_misses"), tuple),
+    "OPENED_FILES": (("opened_files",), lambda p: (p[0],)),
+    "PINNED_ICAPS": (("pinned_icaps",), lambda p: (p[0],)),
+    "OPENED_INODES": (
+        ("opened_inodes", "total_inodes"),
+        lambda p: (p[0], signed64(p[1])),
+    ),
+    "READ_IO_SIZES": (("read_ops", "read_bytes"), tuple),
+    "WRITE_IO_SIZES": (("write_ops", "write_bytes"), tuple),
+    "AVG_READ_LATENCY": ((), lambda p: ()),
+    "STDEV_READ_LATENCY": (("read_lat_ops",), lambda p: (p[1],)),
+    "AVG_WRITE_LATENCY": ((), lambda p: ()),
+    "STDEV_WRITE_LATENCY": (("write_lat_ops",), lambda p: (p[1],)),
+    "AVG_METADATA_LATENCY": ((), lambda p: ()),
+    "STDEV_METADATA_LATENCY": (("metadata_lat_ops",), lambda p: (p[1],)),
+}
+# counters whose values only grow, so a change over an update is their rate; the
+# others are current values
+CUMULATIVE = [
+    c
+    for c in NORMALISED
+    if c not in ("OPENED_FILES", "PINNED_ICAPS", "OPENED_INODES")
+    and not c.startswith("AVG_")
+]
+
+
+def normalise_metrics(metrics):
+    """Return {counter: values} of a client's 'fs perf stats' global_metrics pairs (in
+    MGR_STATS_COUNTERS order, check_perf_stats), values as NORMALISED names them."""
+    return {c: NORMALISED[c][1](p) for c, p in zip(MGR_STATS_COUNTERS, metrics)}
+
+
 def _latency_column(op):
     """Return the RATE_COLUMNS entry of op's average latency (op 'READ', 'WRITE' or
-    'METADATA'). The sum folds into ns so an nsec rollover is not a decrease."""
+    'METADATA'): the change of its latency sum over the change of its op count."""
+    o = op.lower()
     return {
         f"AVG_{op}_LATENCY": (
             (f"{op}_LATENCY", f"STDEV_{op}_LATENCY"),
-            lambda s, c: (nsec(s), c[1]),
-            lambda d, t: calc_ratio(d[0] / 10**6, d[1]),
+            lambda d, t: calc_ratio(d[f"{o}_lat_ns"] / 10**6, d[f"{o}_lat_ops"]),
         )
     }
 
 
-def _hit_column(counter):
-    """Return the RATE_COLUMNS entry of a [hits, misses] counter's hit %."""
-    return {counter: ((counter,), tuple, lambda d, t: calc_perc(*d))}
-
-
 def _io_columns(rw):
     """Return the RATE_COLUMNS of read or write sizes (rw 'READ' or 'WRITE')."""
-    sizes = f"{rw}_IO_SIZES"
+    r, sizes = rw.lower(), (f"{rw}_IO_SIZES",)
     return {
         f"{rw}_IO_AVG": (
-            (sizes,),
-            tuple,
-            lambda d, t: calc_ratio(d[1] / 1024, d[0]),
+            sizes,
+            lambda d, t: calc_ratio(d[f"{r}_bytes"] / 1024, d[f"{r}_ops"]),
         ),
         f"{rw}_IO_SPEED": (
-            (sizes,),
-            lambda p: (p[1],),
-            lambda d, t: calc_rate(d[0] / (1024 * 1024), t),
+            sizes,
+            lambda d, t: calc_rate(d[f"{r}_bytes"] / (1024 * 1024), t),
         ),
-        f"{rw}_IO_OPS": ((sizes,), lambda p: (p[0],), lambda d, t: calc_rate(d[0], t)),
+        f"{rw}_IO_OPS": (sizes, lambda d, t: calc_rate(d[f"{r}_ops"], t)),
     }
 
 
-# column: (counters, totals of their pairs, value of the totals' change over a duration)
-# for calc_rates(). Pairs are [ops, bytes] for *_IO_SIZES, [hits, misses] for CAP_HIT and
-# DENTRY_LEASE, [sec, nsec] of the latency sum for *_LATENCY, and [sum of squared
-# deviations, ops] for STDEV_*_LATENCY; the first wraps at 2^64, so only ops is used.
-# A column is N/A for a client that does not report every one of its counters.
+# column: (counters, value of the changes of their NORMALISED values over a duration)
+# for calc_rates(). A column is N/A for a client that does not report every one of its
+# counters.
 RATE_COLUMNS = {
-    **_hit_column("CAP_HIT"),
-    **_hit_column("DENTRY_LEASE"),
+    "CAP_HIT": (("CAP_HIT",), lambda d, t: calc_perc(d["cap_hits"], d["cap_misses"])),
+    "DENTRY_LEASE": (
+        ("DENTRY_LEASE",),
+        lambda d, t: calc_perc(d["lease_hits"], d["lease_misses"]),
+    ),
     **_io_columns("READ"),
     **_io_columns("WRITE"),
     **_latency_column("READ"),
@@ -297,48 +334,57 @@ RATE_COLUMNS = {
     **_latency_column("METADATA"),
     "METADATA_OPS": (
         ("STDEV_METADATA_LATENCY",),
-        lambda p: (p[1],),
-        lambda d, t: calc_rate(d[0], t),
+        lambda d, t: calc_rate(d["metadata_lat_ops"], t),
     ),
 }
+# the changes of an update in which nothing happened
+NO_CHANGE = dict.fromkeys((n for c in CUMULATIVE for n in NORMALISED[c][0]), 0)
 
 
 def calc_rates(metrics_by_client, prev, duration):
     """Return ({client_id: {column: value}}, state) for the RATE_COLUMNS.
 
-    A value is of the change of its totals since prev, the state of the previous call,
-    over duration seconds. metrics_by_client is 'fs perf stats' global_metrics, pairs
-    in MGR_STATS_COUNTERS order (check_perf_stats). Computing every client, drawn or not,
-    keeps a client that comes into view from reporting what it did while hidden.
+    A value is of the changes of its counters since prev, the state of the previous
+    call, over duration seconds. Computing every client, drawn or not, keeps a client
+    that comes into view from reporting what it did while hidden.
 
-    Totals that are all 0 are a report the mgr lacks: a column keeps its totals and
-    value. mgr/stats does this to cap_hit, alternating each update between the rank
-    the client reports to and [0, 0] (no 'updated' check in the MDS MetricAggregator).
-    Totals that go down start over. Either way, and with no previous totals, a column
-    gets the value of no change.
+    A CUMULATIVE counter whose values are all 0 is a report the mgr lacks: the counter
+    keeps its values for the next report, and a column that reads it keeps its value.
+    mgr/stats does this to cap_hit, alternating each update between the rank the
+    client reports to and [0, 0] (no 'updated' check in the MDS MetricAggregator).
+    A counter with any value going down starts over. Either way, and with no previous
+    values, a counter's change is 0.
     """
     rates, state = {}, {}
     for client_id, metrics in metrics_by_client.items():
-        pairs = dict(zip(MGR_STATS_COUNTERS, metrics))
-        old = prev.get(client_id, {})
-        rates[client_id], state[client_id] = {}, {}
-        for col, (needs, totals, value_of) in RATE_COLUMNS.items():
-            cur = totals(*(pairs[c] for c in needs))
-            last = old.get(col)  # (totals, value)
-            if any(cur):
-                base = (
-                    last[0]
-                    if last and all(c >= b for c, b in zip(cur, last[0]))
-                    else cur
-                )
+        cur = normalise_metrics(metrics)
+        held, old_values = prev.get(client_id, ({}, {}))
+        totals, changes, lacking = {}, dict(NO_CHANGE), set()
+        for counter in CUMULATIVE:
+            now, last = cur[counter], held.get(counter)
+            if not any(now):
+                lacking.add(counter)
+                if last:
+                    totals[counter] = last
+                continue
+            totals[counter] = now
+            if last and all(n >= b for n, b in zip(now, last)):
                 # shortcut: after a lacking report the change spans two updates, so a
                 # rate (not a ratio) reads up to 2x; only cap_hit is seen to lack reports
-                last = (cur, value_of([c - b for c, b in zip(cur, base)], duration))
-            if last:
-                state[client_id][col] = last
-                rates[client_id][col] = last[1]
+                changes.update(
+                    zip(NORMALISED[counter][0], (n - b for n, b in zip(now, last)))
+                )
+        values = {}
+        for col, (needs, value_of) in RATE_COLUMNS.items():
+            if lacking.intersection(needs):
+                values[col] = (
+                    old_values[col]
+                    if col in old_values
+                    else value_of(NO_CHANGE, duration)
+                )
             else:
-                rates[client_id][col] = value_of([0] * len(cur), duration)
+                values[col] = value_of(changes, duration)
+        rates[client_id], state[client_id] = values, (totals, values)
     return rates, state
 
 
@@ -352,10 +398,7 @@ CALC_BY_KIND = {
 # counter's pair); None means the value is calc_rates()'s. OPENED_INODES holds [opened,
 # cached inodes].
 EXTRA_COLUMNS = {
-    # the client sends a signed sum as u64; seen below 0 on kernel clients
-    "OPENED_INODES": [
-        ("TOTAL_INODES", "", lambda m: m[1] - 2**64 if m[1] >= 2**63 else m[1])
-    ],
+    "OPENED_INODES": [("TOTAL_INODES", "", lambda m: signed64(m[1]))],
     "READ_IO_SIZES": [
         ("READ_IO_AVG", "(KiB)", None),
         ("READ_IO_SPEED", "(MiB/s)", None),
