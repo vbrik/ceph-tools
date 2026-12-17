@@ -12,6 +12,7 @@ import argparse
 import curses
 import errno
 import json
+import math
 import os
 import signal
 import sys
@@ -66,18 +67,8 @@ COL_MOUNT_POINT_HOST_ADDR = "mount_point@host/addr"
 LEADING_COLUMNS = [COLUMN_GAP, COL_CLIENT_ID, COL_MOUNT_ROOT]
 TRAILING_COLUMNS = [COL_MOUNT_POINT_HOST_ADDR]
 
+# every counter of MGR_STATS_VERSION, in the order mgr/stats sends them; None for the
 # counters without a column of their own, read only by RATE_COLUMNS
-HIDDEN_COUNTERS = [
-    "READ_LATENCY",
-    "WRITE_LATENCY",
-    "METADATA_LATENCY",
-    "STDEV_READ_LATENCY",
-    "STDEV_WRITE_LATENCY",
-    "STDEV_METADATA_LATENCY",
-]
-
-# every counter of MGR_STATS_VERSION, in the order mgr/stats sends them; None for
-# HIDDEN_COUNTERS, as no column shows them
 MGR_STATS_COUNTER_KINDS = {
     "CAP_HIT": CounterKind.PERCENT,
     "READ_LATENCY": None,
@@ -108,8 +99,9 @@ UNIT_SUFFIXES = {
 NOW, SINCE_MOUNT, LAST_UPDATE = "now", "since mount", "last update"
 
 
-def _io_menu(rw, r):
-    """Return the SORT_MENU rows of reads or writes (rw 'read' or 'write', r 'r' or 'w')."""
+def _io_menu(rw):
+    """Return the SORT_MENU rows of reads or writes (rw 'read' or 'write')."""
+    r = rw[0]
     sizes = f"{rw}_io_sizes"
     pair = f"{sizes} = [ops, bytes]"
     did = "read" if rw == "read" else "written"
@@ -145,11 +137,11 @@ def _io_menu(rw, r):
     ]
 
 
-def _latency_menu(op, m, what):
+def _latency_menu(op, what):
     """Return the SORT_MENU row of the average latency of op ('read', 'write', 'metadata')."""
     return (
         f"AVG_{op.upper()}_LATENCY",
-        f"{m}lat",
+        f"{op[0]}lat",
         LAST_UPDATE,
         f"average {what} latency (ms)",
         (
@@ -189,11 +181,11 @@ SORT_MENU = [
         "inodes in the client's cache",
         "opened_inodes[1], sent as u64 but signed",
     ),
-    *_io_menu("read", "r"),
-    *_io_menu("write", "w"),
-    _latency_menu("read", "r", "read"),
-    _latency_menu("write", "w", "write"),
-    _latency_menu("metadata", "m", "metadata (MDS request)"),
+    *_io_menu("read"),
+    *_io_menu("write"),
+    _latency_menu("read", "read"),
+    _latency_menu("write", "write"),
+    _latency_menu("metadata", "metadata (MDS request)"),
     (
         "METADATA_OPS",
         "mops",
@@ -203,11 +195,6 @@ SORT_MENU = [
     ),
 ]
 DEFAULT_SORT_COLUMN = "CAP_HIT"
-
-CLIENT_HEADER_FMT = (
-    "Client(s): {num_clients} - {num_mounts} FUSE, "
-    "{num_kclients} kclient, {num_libs} libcephfs"
-)
 
 CLIENT_METADATA_KEY = "client_metadata"
 CLIENT_METADATA_MOUNT_POINT_KEY = "mount_point"
@@ -255,8 +242,6 @@ def nsec(c):
 
 
 def calc_rate(count, duration):
-    if duration == 0:
-        return 0.0
     return round(count / duration, 2)
 
 
@@ -272,13 +257,18 @@ def _latency_column(op):
     }
 
 
+def _hit_column(counter):
+    """Return the RATE_COLUMNS entry of a [hits, misses] counter's hit %."""
+    return {counter: ((counter,), tuple, lambda d, t: calc_perc(*d))}
+
+
 def _io_columns(rw):
-    """Return the RATE_COLUMNS of reads or writes (rw 'READ' or 'WRITE')."""
+    """Return the RATE_COLUMNS of read or write sizes (rw 'READ' or 'WRITE')."""
     sizes = f"{rw}_IO_SIZES"
     return {
         f"{rw}_IO_AVG": (
             (sizes,),
-            lambda p: (p[0], p[1]),
+            tuple,
             lambda d, t: calc_ratio(d[1] / 1024, d[0]),
         ),
         f"{rw}_IO_SPEED": (
@@ -287,7 +277,6 @@ def _io_columns(rw):
             lambda d, t: calc_rate(d[0] / (1024 * 1024), t),
         ),
         f"{rw}_IO_OPS": ((sizes,), lambda p: (p[0],), lambda d, t: calc_rate(d[0], t)),
-        **_latency_column(rw),
     }
 
 
@@ -297,14 +286,12 @@ def _io_columns(rw):
 # deviations, ops] for STDEV_*_LATENCY; the first wraps at 2^64, so only ops is used.
 # A column is N/A for a client that does not report every one of its counters.
 RATE_COLUMNS = {
-    "CAP_HIT": (("CAP_HIT",), lambda p: (p[0], p[1]), lambda d, t: calc_perc(*d)),
-    "DENTRY_LEASE": (
-        ("DENTRY_LEASE",),
-        lambda p: (p[0], p[1]),
-        lambda d, t: calc_perc(*d),
-    ),
+    **_hit_column("CAP_HIT"),
+    **_hit_column("DENTRY_LEASE"),
     **_io_columns("READ"),
     **_io_columns("WRITE"),
+    **_latency_column("READ"),
+    **_latency_column("WRITE"),
     **_latency_column("METADATA"),
     "METADATA_OPS": (
         ("STDEV_METADATA_LATENCY",),
@@ -359,24 +346,25 @@ CALC_BY_KIND = {
     CounterKind.COUNT: lambda m: m[0],
 }
 
-# columns shown after a counter's own, as (column, heading, value of the counter's
-# pair); None means the value is calc_rates()'s. OPENED_INODES holds [opened, cached inodes].
+# columns shown after a counter's own, as (column, heading unit suffix, value of the
+# counter's pair); None means the value is calc_rates()'s. OPENED_INODES holds [opened,
+# cached inodes].
 EXTRA_COLUMNS = {
     # the client sends a signed sum as u64; seen below 0 on kernel clients
     "OPENED_INODES": [
-        ("TOTAL_INODES", "tinodes", lambda m: m[1] - 2**64 if m[1] >= 2**63 else m[1])
+        ("TOTAL_INODES", "", lambda m: m[1] - 2**64 if m[1] >= 2**63 else m[1])
     ],
     "READ_IO_SIZES": [
-        ("READ_IO_AVG", "rsz(KiB)", None),
-        ("READ_IO_SPEED", "rsp(MiB/s)", None),
-        ("READ_IO_OPS", "rops(/s)", None),
+        ("READ_IO_AVG", "(KiB)", None),
+        ("READ_IO_SPEED", "(MiB/s)", None),
+        ("READ_IO_OPS", "(/s)", None),
     ],
     "WRITE_IO_SIZES": [
-        ("WRITE_IO_AVG", "wsz(KiB)", None),
-        ("WRITE_IO_SPEED", "wsp(MiB/s)", None),
-        ("WRITE_IO_OPS", "wops(/s)", None),
+        ("WRITE_IO_AVG", "(KiB)", None),
+        ("WRITE_IO_SPEED", "(MiB/s)", None),
+        ("WRITE_IO_OPS", "(/s)", None),
     ],
-    "AVG_METADATA_LATENCY": [("METADATA_OPS", "mops(/s)", None)],
+    "AVG_METADATA_LATENCY": [("METADATA_OPS", "(/s)", None)],
 }
 
 
@@ -391,7 +379,7 @@ def client_values(metrics, client_meta, rates):
     valid = client_meta.get(CLIENT_METADATA_VALID_METRICS_KEY, [])
     values = {}
     for item, m in zip(MGR_STATS_COUNTERS, metrics):
-        if item in HIDDEN_COUNTERS:
+        if MGR_STATS_COUNTER_KINDS[item] is None:
             continue
         own = (
             rates[item]
@@ -600,6 +588,28 @@ def scroll(offset, step, content, view):
     return max(0, min(offset + step, content - view))
 
 
+def table_heading(widths):
+    """Return the table heading and {column: (x, width including COLUMN_GAP)}, a metric
+    column at least as wide as its widths entry."""
+    columns = [(col, col) for col in LEADING_COLUMNS]
+    for item, kind in MGR_STATS_COUNTER_KINDS.items():
+        if kind is None:
+            continue
+        columns.append((item, sort_column_name(item) + UNIT_SUFFIXES[kind]))
+        columns += [
+            (col, sort_column_name(col) + unit)
+            for col, unit, _ in EXTRA_COLUMNS.get(item, [])
+        ]
+    columns += [(col, col) for col in TRAILING_COLUMNS]
+    heading, column_spans, x = [], {}, 0
+    for col, text in columns:
+        text = text.ljust(widths.get(col, 0))
+        heading.append(text)
+        column_spans[col] = (x, len(text) + len(COLUMN_GAP))
+        x += len(text) + len(COLUMN_GAP)
+    return COLUMN_GAP.join(heading), column_spans
+
+
 def mount_point_host_addr(client_meta):
     """Return the mount_point@host/addr column text for a client."""
     keys = (
@@ -646,24 +656,16 @@ class App:
         )
         self.menu_off = 0  # first SORT_MENU row shown
 
-    def refresh_window_size(self):
-        self.height, self.width = self.stdscr.getmaxyx()
-
     def handle_signal(self, signum, _):
         self.exit_ev.set()
 
     def init(self):
         try:
-            if self.conffile:
-                r_rados = rados.Rados(
-                    rados_id=self.client_name,
-                    clustername=self.cluster_name,
-                    conffile=self.conffile,
-                )
-            else:
-                r_rados = rados.Rados(
-                    rados_id=self.client_name, clustername=self.cluster_name
-                )
+            r_rados = rados.Rados(
+                rados_id=self.client_name,
+                clustername=self.cluster_name,
+                conffile=self.conffile,
+            )
             r_rados.conf_read_file()
             r_rados.connect()
             self.rados = r_rados
@@ -864,57 +866,15 @@ class App:
         self.last_global_metrics = metrics
         return self.rates
 
-    def table_heading(self, widths):
-        """Return the table heading and {column: (x, width including COLUMN_GAP)}, a metric
-        column at least as wide as its widths entry."""
-        xp = 0
-        column_spans = {}
-
-        heading = []
-        for item in LEADING_COLUMNS:
-            heading.append(item)
-            nlen = len(item) + len(COLUMN_GAP)
-            column_spans[item] = (xp, nlen)
-            xp += nlen
-
-        for item, kind in MGR_STATS_COUNTER_KINDS.items():
-            if item in HIDDEN_COUNTERS:
-                continue
-            columns = [(item, sort_column_name(item) + UNIT_SUFFIXES[kind])]
-            columns += [(col, it) for col, it, _ in EXTRA_COLUMNS.get(item, [])]
-            for col, it in columns:
-                it = it.ljust(widths.get(col, 0))
-                heading.append(it)
-                nlen = len(it) + len(COLUMN_GAP)
-                column_spans[col] = (xp, nlen)
-                xp += nlen
-
-        for item in TRAILING_COLUMNS:
-            heading.append(item)
-            nlen = len(item) + len(COLUMN_GAP)
-            column_spans[item] = (xp, nlen)
-            xp += nlen
-        return COLUMN_GAP.join(heading), column_spans
-
     def draw_row(self, client_id, values, client_meta, column_spans, y):
         """Draw row y of self.rows_pad: client_id, its metadata and client_values()."""
-        for item in LEADING_COLUMNS:
-            coord = column_spans[item]
-            hlen = coord[1] - len(COLUMN_GAP)
-            if item == COL_CLIENT_ID:
-                self.rows_pad.addnstr(
-                    y, coord[0], wrap(client_id.split(".")[1], hlen), hlen
-                )
-            elif item == COL_MOUNT_ROOT:
-                if CLIENT_METADATA_MOUNT_ROOT_KEY in client_meta:
-                    self.rows_pad.addnstr(
-                        y,
-                        coord[0],
-                        wrap(client_meta[CLIENT_METADATA_MOUNT_ROOT_KEY], hlen),
-                        hlen,
-                    )
-                else:
-                    self.rows_pad.addnstr(y, coord[0], "N/A", hlen)
+        for col, text in (
+            (COL_CLIENT_ID, client_id.split(".")[1]),
+            (COL_MOUNT_ROOT, client_meta.get(CLIENT_METADATA_MOUNT_ROOT_KEY, "N/A")),
+        ):
+            x, width = column_spans[col]
+            hlen = width - len(COLUMN_GAP)
+            self.rows_pad.addnstr(y, x, wrap(text, hlen), hlen)
 
         for col, value in values.items():
             x, width = column_spans[col]
@@ -961,7 +921,7 @@ class App:
                 self.col_width[col] = max(
                     self.col_width.get(col, 0), len(cell_text(value))
                 )
-        title, column_spans = self.table_heading(self.col_width)
+        title, column_spans = table_heading(self.col_width)
         mount_x = column_spans[COL_MOUNT_POINT_HOST_ADDR][0]
         longest = max(
             (len(mount_point_host_addr(client_metadata[c])) for c in clients), default=0
@@ -998,27 +958,15 @@ class App:
             return False
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         num_clients = len(client_metadata)
-        num_mounts = len(
-            [
-                client
-                for client, metadata in client_metadata.items()
-                if CLIENT_METADATA_MOUNT_POINT_KEY in metadata
-                and metadata[CLIENT_METADATA_MOUNT_POINT_KEY] != "N/A"
-            ]
+        num_mounts = sum(
+            m.get(CLIENT_METADATA_MOUNT_POINT_KEY, "N/A") != "N/A"
+            for m in client_metadata.values()
         )
-        num_kclients = len(
-            [
-                client
-                for client, metadata in client_metadata.items()
-                if "kernel_version" in metadata
-            ]
-        )
+        num_kclients = sum("kernel_version" in m for m in client_metadata.values())
         num_libs = num_clients - (num_mounts + num_kclients)
-        clients_line = CLIENT_HEADER_FMT.format(
-            num_clients=num_clients,
-            num_mounts=num_mounts,
-            num_kclients=num_kclients,
-            num_libs=num_libs,
+        clients_line = (
+            f"Client(s): {num_clients} - {num_mounts} FUSE, "
+            f"{num_kclients} kclient, {num_libs} libcephfs"
         )
         if self.mds_meta_error:
             clients_line += f" - {self.mds_meta_error}"
@@ -1032,7 +980,7 @@ class App:
         )
         return True
 
-    def draw(self, stats_json, rates, key, fresh=False):
+    def draw(self, stats_json, rates, key, fresh):
         """Draw the screen from stats_json, scrolling the client table by key.
 
         Unless stats_json is a fresh sample, a scroll key only moves the view over the
@@ -1062,7 +1010,7 @@ class App:
             self.stdscr.clear()
         else:
             self.stdscr.erase()
-        self.refresh_window_size()
+        self.height, self.width = self.stdscr.getmaxyx()
 
     def draw_sort_menu(self, key):
         """Draw the 's' menu: the columns, scrolled to keep the selected row (reversed) in
@@ -1156,7 +1104,7 @@ class App:
                 self.build_table(stats_json, rates)
         except curses.error:
             # e.g. the terminal shrank while drawing; the next draw retries
-            self.table_size = None
+            pass
 
     def run_display(self):
         """Query and draw every refresh interval; redraw the last sample on a key."""
@@ -1174,7 +1122,10 @@ class App:
                 next_query = time.monotonic() + self.refresh_interval_secs
             self.draw(stats_json, rates, key, fresh)
             # querying on a key would hammer the mgr while one is held
-            self.stdscr.timeout(max(0, round((next_query - time.monotonic()) * 1000)))
+            # ceil: waking early would redraw the old sample, then query right after
+            self.stdscr.timeout(
+                max(0, math.ceil((next_query - time.monotonic()) * 1000))
+            )
             key = self.stdscr.getch()
             if key == curses.KEY_MOUSE:
                 key = mouse_key()
@@ -1185,7 +1136,7 @@ class App:
 
 if __name__ == "__main__":
 
-    def float_greater_than(x):
+    def refresh_interval(x):
         value = float(x)
         if value < MIN_REFRESH_INTERVAL:
             raise argparse.ArgumentTypeError(
@@ -1221,7 +1172,7 @@ if __name__ == "__main__":
         "-d",
         "--delay",
         default=DEFAULT_REFRESH_INTERVAL,
-        type=float_greater_than,
+        type=refresh_interval,
         help=f"Interval to refresh data (default: {DEFAULT_REFRESH_INTERVAL})",
     )
 

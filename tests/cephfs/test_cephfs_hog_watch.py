@@ -52,6 +52,11 @@ def idle_rates(**columns):
     return {**rates(metrics(), metrics()), **columns}
 
 
+def make_app(id="admin", delay=1):
+    """An App for --id id and --delay delay, not connected to a cluster."""
+    return ct.App(argparse.Namespace(id=id, cluster="ceph", conffile=None, delay=delay))
+
+
 def session_meta(bits="0x000000000080ffff", **extra):
     """A 'session ls' client_metadata with the given metric feature_bits."""
     meta = {"hostname": "h1", "root": "/r", **extra}
@@ -185,16 +190,10 @@ class CalcRatesTest(unittest.TestCase):
         _, state = ct.calc_rates({"client.2": metrics()}, state, 1.0)
         self.assertEqual(set(state), {"client.2"})
 
-    def test_zero_duration(self):
-        r = rates(metrics(READ_IO_SIZES=[1, 1]), metrics(READ_IO_SIZES=[5, MB]), 0)
-        self.assertEqual((r["READ_IO_SPEED"], r["READ_IO_OPS"]), (0.0, 0.0))
-
 
 class UpdateRatesTest(unittest.TestCase):
     def setUp(self):
-        self.app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
-        )
+        self.app = make_app()
 
     def rates(self, at, write_bytes, cap_hit=(1, 1)):
         # nonzero totals: calc_rates() takes all-zero totals for a lacking report
@@ -247,9 +246,7 @@ class UpdateRatesTest(unittest.TestCase):
 
 class ReadMgrStatsPeriodTest(unittest.TestCase):
     def period(self, **mon_command):
-        app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
-        )
+        app = make_app()
         app.rados = mock.Mock()
         app.rados.mon_command.configure_mock(**mon_command)
         return app.read_mgr_stats_period()
@@ -333,9 +330,7 @@ class MouseKeyTest(unittest.TestCase):
 
 class RunDisplayTest(unittest.TestCase):
     def test_keys_redraw_the_last_sample_and_queries_keep_their_interval(self):
-        app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
-        )
+        app = make_app(delay=10)
         now = [1000.0]
         c = ct.curses
         # (getch result, seconds that pass while getch waits)
@@ -388,9 +383,7 @@ class RunDisplayTest(unittest.TestCase):
 
 class DrawTest(unittest.TestCase):
     def draw(self, key, fresh):
-        app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
-        )
+        app = make_app()
         app.table_size = (10, 10)
         with (
             mock.patch.object(app, "draw_screen") as screen,
@@ -410,9 +403,7 @@ class DrawTest(unittest.TestCase):
 
 class RefreshHeaderTest(unittest.TestCase):
     def test_header_fills_its_lines_starting_with_client_counts(self):
-        app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
-        )
+        app = make_app()
         app.width, app.header = 80, mock.MagicMock()
         stats = {
             "version": ct.MGR_STATS_VERSION,
@@ -426,9 +417,7 @@ class RefreshHeaderTest(unittest.TestCase):
 
 class SortMenuKeysTest(unittest.TestCase):
     def setUp(self):
-        self.app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
-        )
+        self.app = make_app(delay=10)
 
     def press(self, *keys):
         for key in keys:
@@ -520,14 +509,11 @@ class ClientValuesTest(unittest.TestCase):
         self.meta = {"valid_metrics": ALL_METRICS}
 
     def test_columns_are_the_shown_metric_columns(self):
-        app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
-        )
-        _, column_spans = app.table_heading({})
+        _, column_spans = ct.table_heading({})
         text_columns = ct.LEADING_COLUMNS + ct.TRAILING_COLUMNS
         values = ct.client_values(metrics(), self.meta, idle_rates())
         self.assertEqual(set(values), set(column_spans) - set(text_columns))
-        self.assertLessEqual({row[0] for row in ct.SORT_MENU}, set(values))
+        self.assertEqual([row[0] for row in ct.SORT_MENU], list(values))
 
     def test_values(self):
         m = metrics(
@@ -630,9 +616,7 @@ class ClientValuesTest(unittest.TestCase):
 
 class RefreshClientsTest(unittest.TestCase):
     def test_rows_follow_the_sort_column(self):
-        app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
-        )
+        app = make_app(delay=10)
         clients = {
             f"client.{i}": metrics(OPENED_FILES=[files, 0])
             for i, files in enumerate((3, 1, 2), 1)
@@ -642,7 +626,7 @@ class RefreshClientsTest(unittest.TestCase):
             c: idle_rates(CAP_HIT=hits) for c, hits in zip(clients, (10.0, 90.0, 50.0))
         }
         values = {c: ct.client_values(m, meta, r[c]) for c, m in clients.items()}
-        _, column_spans = app.table_heading({})
+        _, column_spans = ct.table_heading({})
         x_client_id = column_spans[ct.COL_CLIENT_ID][0]
         for column, order in (
             ("CAP_HIT", ["2", "3", "1"]),
@@ -661,11 +645,9 @@ class RefreshClientsTest(unittest.TestCase):
                 self.assertEqual([drawn[y] for y in range(3)], order)
 
     def test_idle_draws_a_dash_and_unreported_na(self):
-        app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=10)
-        )
+        app = make_app(delay=10)
         meta = {"valid_metrics": [m for m in ALL_METRICS if m != "dentry_lease"]}
-        _, column_spans = app.table_heading({})
+        _, column_spans = ct.table_heading({})
         app.rows_pad = mock.Mock()
         app.rows_pad.getyx.return_value = (0, 0)
         values = {"client.1": ct.client_values(metrics(), meta, idle_rates())}
@@ -746,9 +728,7 @@ class ClientMetaFromSessionTest(unittest.TestCase):
 
 class AddMdsClientMetadataTest(unittest.TestCase):
     def setUp(self):
-        self.app = ct.App(
-            argparse.Namespace(id="admin", cluster="ceph", conffile=None, delay=1)
-        )
+        self.app = make_app()
         self.now = 1000.0
         patcher = mock.patch.object(ct.time, "monotonic", lambda: self.now)
         patcher.start()
@@ -857,9 +837,7 @@ class AddMdsClientMetadataTest(unittest.TestCase):
 
 class FetchMdsClientMetadataTest(unittest.TestCase):
     def setUp(self):
-        self.app = ct.App(
-            argparse.Namespace(id="watcher", cluster="ceph", conffile=None, delay=1)
-        )
+        self.app = make_app(id="watcher")
         fs_dump = {
             "filesystems": [
                 {
