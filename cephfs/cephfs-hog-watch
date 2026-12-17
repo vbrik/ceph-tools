@@ -523,6 +523,19 @@ def client_meta_from_session(meta):
     return entry
 
 
+def json_command(send, **cmd):
+    """Return the JSON answer of a mon or mgr command, send being rados mon_command or
+    mgr_command and cmd its arguments. Raise ToolError "'<prefix>' failed: <reason>"."""
+    failed = f"'{cmd['prefix']}' failed"
+    try:
+        ret, buf, out = send(json.dumps({**cmd, "format": "json"}), b"")
+    except rados.Error as e:
+        raise ToolError(f"{failed}: {e}") from e
+    if ret != 0:
+        raise ToolError(f"{failed}: {out or os.strerror(-ret)}")
+    return json.loads(buf)
+
+
 def run_in_daemon_thread(fn):
     """Run fn in a daemon thread and return a Future for its result.
 
@@ -721,14 +734,8 @@ class App:
         self.run_display()
 
     def verify_perf_stats_support(self):
-        mon_cmd = {"prefix": "mgr module ls", "format": "json"}
-        try:
-            ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b"")
-        except rados.Error as e:
-            raise ToolError(f"error checking 'stats' module: {e}")
-        if ret != 0:
-            raise ToolError(f"error checking 'stats' module: {out}")
-        if "stats" not in json.loads(buf.decode("utf-8"))["enabled_modules"]:
+        modules = json_command(self.rados.mon_command, prefix="mgr module ls")
+        if "stats" not in modules["enabled_modules"]:
             raise ToolError(
                 "'stats' module not enabled. Use 'ceph mgr module "
                 "enable stats' to enable"
@@ -748,28 +755,21 @@ class App:
     def read_mgr_stats_period(self):
         """Return the mgr_stats_period config in seconds, or DEFAULT_MGR_STATS_PERIOD if
         it cannot be read; only IO speeds depend on it, so do not fail over it."""
-        mon_cmd = {
-            "prefix": "config get",
-            "who": "mgr",
-            "key": "mgr_stats_period",
-            "format": "json",
-        }
         try:
-            ret, buf, _ = self.rados.mon_command(json.dumps(mon_cmd), b"")
-            period = float(json.loads(buf)) if ret == 0 else 0
-        except (rados.Error, ValueError):
+            period = float(
+                json_command(
+                    self.rados.mon_command,
+                    prefix="config get",
+                    who="mgr",
+                    key="mgr_stats_period",
+                )
+            )
+        except (ToolError, ValueError):
             period = 0
         return period if period > 0 else DEFAULT_MGR_STATS_PERIOD
 
     def perf_stats_query(self):
-        mgr_cmd = {"prefix": "fs perf stats", "format": "json"}
-        try:
-            ret, buf, out = self.rados.mgr_command(json.dumps(mgr_cmd), b"")
-        except rados.Error as e:
-            raise ToolError(f"error in 'perf stats' query: {e}")
-        if ret != 0:
-            raise ToolError(f"error in 'perf stats' query: {out}")
-        return json.loads(buf.decode("utf-8"))
+        return json_command(self.rados.mgr_command, prefix="fs perf stats")
 
     def add_mds_client_metadata(self, stats_json):
         """Merge client metadata from MDS 'session ls' into stats_json.
@@ -835,13 +835,13 @@ class App:
         rather than the sum: each dumps every session it holds. Not "*" as mds_spec: in
         17.2.5 libcephfs keeps only the last MDS's answer (each reply overwrites outbl).
         """
-        mon_cmd = {"prefix": "fs dump", "format": "json"}
-        ret, buf, out = self.rados.mon_command(json.dumps(mon_cmd), b"")
-        if ret != 0:
-            return [], f"'fs dump' failed: {out or os.strerror(-ret)}"
+        try:
+            fs_dump = json_command(self.rados.mon_command, prefix="fs dump")
+        except ToolError as e:
+            return [], str(e)
         gids = [
             info["gid"]
-            for fs in json.loads(buf)["filesystems"]
+            for fs in fs_dump["filesystems"]
             for info in fs["mdsmap"]["info"].values()
             if info["state"] == "up:active"
         ]

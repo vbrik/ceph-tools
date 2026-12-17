@@ -262,6 +262,28 @@ class ReadMgrStatsPeriodTest(unittest.TestCase):
         self.assertEqual(self.period(side_effect=ct.rados.Error("down")), default)
 
 
+class JsonCommandTest(unittest.TestCase):
+    def test_sends_json_format_and_parses_answer(self):
+        send = mock.Mock(return_value=(0, b'{"a": 1}', ""))
+        self.assertEqual(ct.json_command(send, prefix="fs dump"), {"a": 1})
+        self.assertEqual(
+            ct.json.loads(send.call_args.args[0]),
+            {"prefix": "fs dump", "format": "json"},
+        )
+
+    def test_failures_raise_with_prefix_and_reason(self):
+        for send, reason in (
+            (mock.Mock(return_value=(-13, b"", "denied")), "denied"),
+            (mock.Mock(return_value=(-13, b"", "")), os.strerror(13)),
+            (mock.Mock(side_effect=ct.rados.Error("down")), "down"),
+        ):
+            with (
+                self.subTest(reason=reason),
+                self.assertRaisesRegex(ct.ToolError, f"^'fs dump' failed: {reason}$"),
+            ):
+                ct.json_command(send, prefix="fs dump")
+
+
 class ScrollTest(unittest.TestCase):
     def test_steps(self):
         c = ct.curses
@@ -923,6 +945,12 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
         entries, error = self.app.fetch_mds_client_metadata()
         self.assertEqual(set(entries), {"client.1", "client.2"})
         self.assertIsNone(error)
+
+    def test_failed_fs_dump_is_an_error_not_a_raise(self):
+        self.app.rados.mon_command.side_effect = ct.rados.Error("down")
+        self.assertEqual(
+            self.app.fetch_mds_client_metadata(), ({}, "'fs dump' failed: down")
+        )
 
     def test_denied_raises(self):
         self.app.cephfs.mds_command.return_value = (-ct.errno.EACCES, b"", "")
