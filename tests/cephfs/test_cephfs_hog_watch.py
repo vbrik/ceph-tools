@@ -1476,6 +1476,19 @@ class AddMdsClientMetadataTest(unittest.TestCase):
             self.app.add_mds_client_metadata(self.stats("client.1", "client.2"))
         self.assertEqual(self.fetches, 2)
 
+    def test_client_fetched_before_perf_stats_reports_it_does_not_refetch(self):
+        self.result = (
+            {"client.1": {"hostname": "h1"}, "client.2": {"hostname": "h2"}},
+            None,
+        )
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
+            self.app.add_mds_client_metadata(self.stats("client.1"))
+            self.now += ct.MDS_META_FETCH_INTERVAL
+            stats = self.stats("client.1", "client.2")
+            self.app.add_mds_client_metadata(stats)
+        self.assertEqual(self.fetches, 1)
+        self.assertEqual(stats["client_metadata"]["client.2"]["hostname"], "h2")
+
     def test_failed_fetch_is_shown_and_retried_after_interval(self):
         self.result = ({}, "MDS session ls failed (gid 7: busy)")
         with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
