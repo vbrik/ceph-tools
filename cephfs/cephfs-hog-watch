@@ -57,8 +57,6 @@ MDS_META_FETCH_INTERVAL = 10
 # seconds to wait for a fetch before drawing without its result, while no metadata has
 # arrived yet; later fetches are not waited for, their result shows on a later refresh
 MDS_META_FETCH_WAIT = 1
-# seconds to wait at startup for 'session ls' to check its structure
-MDS_CHECK_WAIT = 5
 
 # metadata provided by mgr/stats
 COL_CLIENT_ID = "client_id"
@@ -702,7 +700,6 @@ class App:
         except cephfs.Error as e:
             raise ToolError(f"error initializing libcephfs: {e}")
         self.verify_perf_stats_support()
-        self.check_compatibility()
         self.mgr_stats_period = self.read_mgr_stats_period()
         signal.signal(signal.SIGTERM, self.handle_signal)
         signal.signal(signal.SIGINT, self.handle_signal)
@@ -741,17 +738,6 @@ class App:
                 "enable stats' to enable"
             )
 
-    def check_compatibility(self):
-        """Raise ToolError unless mgr/stats and MDS answers have the structure this
-        tool reads. 'session ls' is checked only if every MDS answers in MDS_CHECK_WAIT
-        seconds: MDS commands have no timeout, and a slow MDS is not an incompatible one."""
-        check_perf_stats(self.perf_stats_query())
-        future = run_in_daemon_thread(self.fetch_mds_sessions)
-        wait([future], timeout=MDS_CHECK_WAIT)
-        if future.done():
-            for answer in future.result()[0]:
-                check_session_ls(answer)
-
     def read_mgr_stats_period(self):
         """Return the mgr_stats_period config in seconds, or DEFAULT_MGR_STATS_PERIOD if
         it cannot be read; only IO speeds depend on it, so do not fail over it."""
@@ -769,7 +755,12 @@ class App:
         return period if period > 0 else DEFAULT_MGR_STATS_PERIOD
 
     def perf_stats_query(self):
-        return json_command(self.rados.mgr_command, prefix="fs perf stats")
+        """Return the 'fs perf stats' answer; raise ToolError unless it has the structure
+        this tool reads. Every answer is checked, not only the first: an mgr upgraded
+        while the tool runs ends it with the reason, not a KeyError."""
+        stats = json_command(self.rados.mgr_command, prefix="fs perf stats")
+        check_perf_stats(stats)
+        return stats
 
     def add_mds_client_metadata(self, stats_json):
         """Merge client metadata from MDS 'session ls' into stats_json.
@@ -829,7 +820,8 @@ class App:
 
     def fetch_mds_sessions(self):
         """Return ([the 'session ls' answer of each active MDS], error message or None).
-        Raise ToolError if this user may not run it.
+        Raise ToolError if this user may not run it, or an answer does not have the
+        structure check_session_ls() checks.
 
         The MDSes are asked in parallel, so the fetch takes as long as the slowest one
         rather than the sum: each dumps every session it holds. Not "*" as mds_spec: in
@@ -864,7 +856,9 @@ class App:
                 # e.g. the MDS failed over since 'fs dump'
                 errors.append(f"gid {gid}: {out or os.strerror(-ret)}")
                 continue
-            answers.append(json.loads(buf))
+            answer = json.loads(buf)
+            check_session_ls(answer)
+            answers.append(answer)
         error = f"MDS session ls failed ({'; '.join(errors)})" if errors else None
         return answers, error
 
@@ -979,9 +973,6 @@ class App:
 
     def draw_header(self, stats_json):
         hlen = self.width - 2
-        if stats_json["version"] != MGR_STATS_VERSION:
-            self.header.addnstr(0, 0, "perf stats version mismatch!", hlen)
-            return False
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         num_clients = len(client_metadata)
         num_mounts = sum(
@@ -1003,7 +994,6 @@ class App:
             hlen,
             curses.A_DIM,
         )
-        return True
 
     def draw(self, stats_json, rates, key, fresh):
         """Draw the screen from stats_json, scrolling the client table by key.
@@ -1123,9 +1113,9 @@ class App:
             return
         try:
             self.header = curses.newwin(HEADER_LINES, self.width - 1, 0, 0)
-            header_ok = self.draw_header(stats_json)
+            self.draw_header(stats_json)
             self.header.noutrefresh()
-            if header_ok and self.height >= HEADER_LINES + 2:
+            if self.height >= HEADER_LINES + 2:
                 self.build_table(stats_json, rates)
         except curses.error:
             # e.g. the terminal shrank while drawing; the next draw retries
@@ -1139,10 +1129,8 @@ class App:
             fresh = time.monotonic() >= next_query
             if fresh:
                 stats_json = self.perf_stats_query()
-                rates = {}
-                if stats_json["version"] == MGR_STATS_VERSION:
-                    self.add_mds_client_metadata(stats_json)
-                    rates = self.update_rates(stats_json)
+                self.add_mds_client_metadata(stats_json)
+                rates = self.update_rates(stats_json)
                 # timed from the end of the query, so a slow mgr is not queried back to back
                 next_query = time.monotonic() + self.refresh_interval_secs
             self.draw(stats_json, rates, key, fresh)

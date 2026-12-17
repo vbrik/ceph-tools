@@ -284,6 +284,75 @@ class JsonCommandTest(unittest.TestCase):
                 ct.json_command(send, prefix="fs dump")
 
 
+def perf_stats(**overrides):
+    """A valid 'fs perf stats' answer with one client, with top-level keys overridden."""
+    return {
+        "version": ct.MGR_STATS_VERSION,
+        "global_counters": [c.lower() for c in ct.MGR_STATS_COUNTERS],
+        "global_metrics": {"client.1": metrics()},
+        "client_metadata": {"client.1": {}},
+        **overrides,
+    }
+
+
+class CheckPerfStatsTest(unittest.TestCase):
+    def test_valid_answer_passes(self):
+        ct.check_perf_stats(perf_stats())
+
+    def test_incompatible_answers_raise(self):
+        counters = [c.lower() for c in ct.MGR_STATS_COUNTERS]
+        for what, stats in (
+            ("not an object", []),
+            ("version", perf_stats(version=2)),
+            ("counters not a list", perf_stats(global_counters={})),
+            ("counters reordered", perf_stats(global_counters=counters[::-1])),
+            ("metrics not an object", perf_stats(global_metrics=[])),
+            ("metrics short", perf_stats(global_metrics={"client.1": [[0, 0]]})),
+            ("not a pair", perf_stats(global_metrics={"client.1": [[0]] * 16})),
+            ("not ints", perf_stats(global_metrics={"client.1": [["0", 0]] * 16})),
+            ("metadata not an object", perf_stats(client_metadata={"client.1": []})),
+        ):
+            with (
+                self.subTest(what),
+                self.assertRaisesRegex(ct.ToolError, "incompatible 'fs perf stats'"),
+            ):
+                ct.check_perf_stats(stats)
+
+    def test_every_query_is_checked(self):
+        app = make_app()
+        app.rados = mock.Mock()
+        app.rados.mgr_command.return_value = (
+            0,
+            ct.json.dumps(perf_stats(version=2)).encode(),
+            "",
+        )
+        with self.assertRaisesRegex(ct.ToolError, "version 2, expected 1"):
+            app.perf_stats_query()
+
+
+class CheckSessionLsTest(unittest.TestCase):
+    def test_valid_answers_pass(self):
+        ct.check_session_ls([])
+        ct.check_session_ls([{"id": 1, "client_metadata": session_meta()}])
+        # clients that predate metrics send no metric_spec
+        ct.check_session_ls([{"id": 1, "client_metadata": session_meta(None)}])
+
+    def test_incompatible_answers_raise(self):
+        for what, sessions in (
+            ("not a list", {}),
+            ("not an object", [1]),
+            ("id not int", [{"id": "1", "client_metadata": {}}]),
+            ("no client_metadata", [{"id": 1}]),
+            ("metric_spec", [{"id": 1, "client_metadata": {"metric_spec": []}}]),
+            ("feature_bits", [{"id": 1, "client_metadata": session_meta(5)}]),
+        ):
+            with (
+                self.subTest(what),
+                self.assertRaisesRegex(ct.ToolError, "incompatible MDS 'session ls'"),
+            ):
+                ct.check_session_ls(sessions)
+
+
 class ScrollTest(unittest.TestCase):
     def test_steps(self):
         c = ct.curses
@@ -435,7 +504,7 @@ class RefreshHeaderTest(unittest.TestCase):
                 "client.3": {},
             },
         }
-        self.assertTrue(app.draw_header(stats))
+        app.draw_header(stats)
         lines = [c.args[:3] for c in app.header.addnstr.call_args_list]
         self.assertEqual([y for y, _, _ in lines], list(range(ct.HEADER_LINES)))
         self.assertTrue(
@@ -951,6 +1020,11 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
         self.assertEqual(
             self.app.fetch_mds_client_metadata(), ({}, "'fs dump' failed: down")
         )
+
+    def test_incompatible_answer_raises(self):
+        self.app.cephfs.mds_command.return_value = (0, b"{}", "")
+        with self.assertRaisesRegex(ct.ToolError, "incompatible MDS 'session ls'"):
+            self.app.fetch_mds_client_metadata()
 
     def test_denied_raises(self):
         self.app.cephfs.mds_command.return_value = (-ct.errno.EACCES, b"", "")
