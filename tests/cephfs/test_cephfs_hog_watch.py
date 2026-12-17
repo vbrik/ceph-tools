@@ -1071,10 +1071,12 @@ class BatchTableTest(unittest.TestCase):
 
 class RunBatchTest(unittest.TestCase):
     def run_batch(self, *answers, iterations=None):
-        """run_batch() over perf_stats_query() answers (an exception is raised), ending
-        when they run out; return (stdout, stderr, exit_ev.wait() call count)."""
+        """run_batch() over perf_stats_query() answers, ending when they run out: n is a
+        sample with a client, printed as table tn; NONE a sample with no clients; an
+        exception is raised. Return (stdout, stderr, [seconds of each exit_ev.wait()])."""
         app = make_app(delay=7)
         answers = list(answers)
+        now = [1000.0]  # advanced by each exit_ev.wait()
 
         def query():
             answer = answers.pop(0)
@@ -1082,7 +1084,8 @@ class RunBatchTest(unittest.TestCase):
                 app.exit_ev.set()
             if isinstance(answer, Exception):
                 raise answer
-            return answer
+            clients = {} if answer == self.NONE else {"client.1": []}
+            return {"n": answer, ct.GLOBAL_METRICS_KEY: clients}
 
         out, err = io.StringIO(), io.StringIO()
         with (
@@ -1090,25 +1093,47 @@ class RunBatchTest(unittest.TestCase):
             mock.patch.object(app, "add_mds_client_metadata"),
             mock.patch.object(app, "update_values", return_value={}),
             mock.patch.object(
-                app, "batch_table", side_effect=lambda s, v: [f"t{s}", "row"]
+                app, "batch_table", side_effect=lambda s, v: [f"t{s['n']}", "row"]
             ),
-            mock.patch.object(app.exit_ev, "wait") as wait,
+            mock.patch.object(ct.time, "monotonic", lambda: now[0]),
+            mock.patch.object(
+                app.exit_ev,
+                "wait",
+                side_effect=lambda t: now.__setitem__(0, now[0] + t),
+            ) as wait,
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
             app.run_batch(iterations)
-        self.assertTrue(all(c.args == (7,) for c in wait.call_args_list))
-        return out.getvalue(), err.getvalue(), wait.call_count
+        return out.getvalue(), err.getvalue(), [c.args[0] for c in wait.call_args_list]
+
+    NONE = "none"
 
     def test_tables_are_blank_line_separated_until_a_signal(self):
         out, err, waits = self.run_batch(1, 2, 3)
         self.assertEqual(out, "t1\nrow\n\nt2\nrow\n\nt3\nrow\n")
-        self.assertEqual((err, waits), ("", 3))
+        self.assertEqual((err, waits), ("", [7, 7, 7]))
 
     def test_stops_after_iterations_tables_without_waiting(self):
         out, _, waits = self.run_batch(1, 2, 3, iterations=2)
         self.assertEqual(out, "t1\nrow\n\nt2\nrow\n")
-        self.assertEqual(waits, 1)
+        self.assertEqual(waits, [7])
+
+    def test_first_sample_without_clients_is_asked_again_until_it_has_some(self):
+        out, _, waits = self.run_batch(self.NONE, self.NONE, 1, iterations=1)
+        self.assertEqual(out, "t1\nrow\n")
+        self.assertEqual(waits, [ct.EMPTY_FIRST_SAMPLE_RETRY] * 2)
+
+    def test_no_clients_prints_after_two_mgr_periods(self):
+        retries = int(2 * ct.DEFAULT_MGR_STATS_PERIOD / ct.EMPTY_FIRST_SAMPLE_RETRY)
+        out, _, waits = self.run_batch(*[self.NONE] * (retries + 2), iterations=1)
+        self.assertEqual(out, "tnone\nrow\n")
+        self.assertEqual(waits, [ct.EMPTY_FIRST_SAMPLE_RETRY] * retries)
+
+    def test_later_samples_without_clients_print_at_once(self):
+        out, _, waits = self.run_batch(1, self.NONE, iterations=2)
+        self.assertEqual(out, "t1\nrow\n\ntnone\nrow\n")
+        self.assertEqual(waits, [7])
 
     def test_later_query_errors_go_to_stderr_and_skip_the_table(self):
         out, err, _ = self.run_batch(

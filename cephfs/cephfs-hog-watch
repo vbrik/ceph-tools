@@ -61,6 +61,8 @@ MDS_META_FETCH_INTERVAL = 10
 MDS_META_FETCH_WAIT = 1
 # the same for --batch: no keys to keep responsive, and -b -n 1 prints only one table
 BATCH_MDS_META_FETCH_WAIT = COMMAND_TIMEOUT
+# seconds between --batch queries while the first sample has no clients (run_batch)
+EMPTY_FIRST_SAMPLE_RETRY = 1
 
 # metadata provided by mgr/stats
 COL_CLIENT_ID = "client_id"
@@ -1241,8 +1243,15 @@ class App:
 
         A failed query ends the tool only before the first table: later, it goes to
         stderr and that interval prints no table, so stdout holds only fresh samples.
+
+        mgr/stats drops its query after a minute without a request, and the request
+        that registers it again answers with no clients: the clients come with the next
+        mgr update, seen 5.4 s later with a 5 s mgr_stats_period. So while the first
+        sample has no clients it is asked again every EMPTY_FIRST_SAMPLE_RETRY seconds,
+        for up to two periods; a cluster with no clients then prints.
         """
         printed = 0
+        retry_until = None
         self.mds_meta_fetch_wait = BATCH_MDS_META_FETCH_WAIT
         while not self.exit_ev.is_set():
             try:
@@ -1252,6 +1261,12 @@ class App:
                     raise
                 print(e, file=sys.stderr, flush=True)
             else:
+                if not (printed or stats_json[GLOBAL_METRICS_KEY]):
+                    now = time.monotonic()
+                    retry_until = retry_until or now + 2 * self.mgr_stats_period
+                    if now < retry_until:
+                        self.exit_ev.wait(EMPTY_FIRST_SAMPLE_RETRY)
+                        continue
                 self.add_mds_client_metadata(stats_json)
                 lines = self.batch_table(stats_json, self.update_values(stats_json))
                 print(*([""] if printed else []), *lines, sep="\n", flush=True)
