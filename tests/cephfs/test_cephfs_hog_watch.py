@@ -53,9 +53,9 @@ def sample_values(m=None, **columns):
     return {**value_series(metrics() if m is None else m)[0], **columns}
 
 
-def make_app(id="admin", delay=1):
-    """An App for --id id and --delay delay, not connected to a cluster."""
-    return ct.App(argparse.Namespace(id=id, delay=delay))
+def make_app(id="admin", delay=1, sort="chit"):
+    """An App for --id id, --delay delay and --sort sort, not connected to a cluster."""
+    return ct.App(argparse.Namespace(id=id, delay=delay, sort=sort))
 
 
 def session_meta(bits="0x000000000080ffff", **extra):
@@ -785,6 +785,9 @@ class SortMenuKeysTest(unittest.TestCase):
         self.assertEqual(self.app.sort_column, "CAP_HIT")
         self.assertIsNone(self.app.sort_row)
 
+    def test_sort_option_picks_the_column_by_name(self):
+        self.assertEqual(make_app(sort="rsp").sort_column, "READ_IO_SPEED")
+
     def test_only_s_opens_the_menu_at_the_current_column(self):
         c = ct.curses
         self.press(c.KEY_DOWN, ord("q"), c.KEY_ENTER, -1)
@@ -875,6 +878,7 @@ class SortMenuKeysTest(unittest.TestCase):
 class ColumnsTest(unittest.TestCase):
     def test_keys_are_unique_and_needs_are_counters(self):
         self.assertEqual(len(set(ct.COLUMN_KEYS)), len(ct.COLUMNS))
+        self.assertEqual(len(ct.SORT_KEYS), len(ct.COLUMNS))  # names are unique too
         self.assertIn(ct.DEFAULT_SORT_COLUMN, ct.COLUMN_KEYS)
         for col in ct.COLUMNS:
             with self.subTest(col.key):
@@ -1361,11 +1365,17 @@ class CliTest(unittest.TestCase):
         )
 
     def test_options_require_a_value(self):
-        for option in ("-d", "--id"):
+        for option in ("-d", "--id", "--sort"):
             with self.subTest(option=option):
                 r = self.run_script(option)
                 self.assertEqual(r.returncode, 2)
                 self.assertIn("expected one argument", r.stderr)
+
+    def test_sort_must_name_a_column(self):
+        r = self.run_script("--sort", "CAP_HIT")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("invalid choice: 'CAP_HIT'", r.stderr)
+        self.assertIn("'rsp'", r.stderr)
 
     def test_error_exits_1_with_message(self):
         r = self.run_script(env={**os.environ, "CEPH_CONF": "/nonexistent/ceph.conf"})

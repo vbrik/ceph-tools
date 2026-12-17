@@ -331,6 +331,8 @@ COLUMNS = [
     ),
 ]
 COLUMN_KEYS = [c.key for c in COLUMNS]
+# --sort choices: {column name: key}
+SORT_KEYS = {c.name: c.key for c in COLUMNS}
 DEFAULT_SORT_COLUMN = "CAP_HIT"
 # the changes of an update in which nothing happened
 NO_CHANGE = dict.fromkeys((n for c in CUMULATIVE for n in NORMALISED[c][0]), 0)
@@ -686,7 +688,7 @@ class App:
         )
         # widest text seen per row_texts() column, in cells, so columns never shrink
         self.col_width = {}
-        self.sort_column = DEFAULT_SORT_COLUMN
+        self.sort_column = SORT_KEYS[args.sort]
         self.sort_row = (
             None  # selected COLUMNS row while the 's' menu is shown, else None
         )
@@ -1209,6 +1211,14 @@ if __name__ == "__main__":
         default=DEFAULT_REFRESH_INTERVAL,
         type=refresh_interval,
         help=f"Interval to refresh data (default: {DEFAULT_REFRESH_INTERVAL})",
+    )
+    parser.add_argument(
+        "--sort",
+        default=sort_column_name(DEFAULT_SORT_COLUMN),
+        choices=SORT_KEYS,
+        metavar="COLUMN",
+        help="Column to sort clients by, as the table heading names it, e.g. rsp; the s "
+        f"menu lists them (default: {sort_column_name(DEFAULT_SORT_COLUMN)})",
     )
 
     args = parser.parse_args()
