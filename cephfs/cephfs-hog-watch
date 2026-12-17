@@ -619,15 +619,16 @@ def table_heading(widths):
 
 
 def mount_point_host_addr(client_meta):
-    """Return the mount_point@host/addr column text for a client."""
+    """Return the mount_point@host/addr column text for a client, N/A for a part it lacks
+    (kernel clients send no mount_point), or N/A if it lacks all of them."""
     keys = (
         CLIENT_METADATA_MOUNT_POINT_KEY,
         CLIENT_METADATA_HOSTNAME_KEY,
         CLIENT_METADATA_IP_KEY,
     )
-    if not all(k in client_meta for k in keys):
+    if not any(k in client_meta for k in keys):
         return "N/A"
-    return "{}@{}/{}".format(*(client_meta[k] for k in keys))
+    return "{}@{}/{}".format(*(client_meta.get(k, "N/A") for k in keys))
 
 
 class App:

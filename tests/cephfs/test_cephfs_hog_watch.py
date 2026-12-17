@@ -878,12 +878,20 @@ class MountPointHostAddrTest(unittest.TestCase):
         meta = {"mount_point": "/mnt", "hostname": "h1", "IP": "10.0.0.1"}
         self.assertEqual(ct.mount_point_host_addr(meta), "/mnt@h1/10.0.0.1")
 
-    def test_any_missing_key_is_na(self):
+    def test_a_missing_part_is_na(self):
+        # kernel clients send no mount_point: their host and addr must still show
         meta = {"mount_point": "/mnt", "hostname": "h1", "IP": "10.0.0.1"}
-        for key in meta:
+        for key, shown in (
+            ("mount_point", "N/A@h1/10.0.0.1"),
+            ("hostname", "/mnt@N/A/10.0.0.1"),
+            ("IP", "/mnt@h1/N/A"),
+        ):
             with self.subTest(missing=key):
                 partial = {k: v for k, v in meta.items() if k != key}
-                self.assertEqual(ct.mount_point_host_addr(partial), "N/A")
+                self.assertEqual(ct.mount_point_host_addr(partial), shown)
+
+    def test_nothing_known_is_na(self):
+        self.assertEqual(ct.mount_point_host_addr({"valid_metrics": []}), "N/A")
 
 
 class ClientMetaFromSessionTest(unittest.TestCase):
