@@ -202,6 +202,8 @@ CLIENT_METADATA_MOUNT_ROOT_KEY = "root"
 CLIENT_METADATA_IP_KEY = "IP"
 CLIENT_METADATA_HOSTNAME_KEY = "hostname"
 CLIENT_METADATA_VALID_METRICS_KEY = "valid_metrics"
+# what mgr/stats writes for a missing optional metadata field (mount_point)
+MGR_STATS_MISSING = "N/A"
 
 GLOBAL_METRICS_KEY = "global_metrics"
 GLOBAL_COUNTERS_KEY = "global_counters"
@@ -490,14 +492,16 @@ def check_session_ls(sessions):
 
 
 def client_meta_from_session(meta):
-    """Return mgr/stats-style client metadata built from a 'session ls' client_metadata."""
+    """Return mgr/stats-style client metadata built from a 'session ls' client_metadata;
+    a field the client does not send is absent."""
     entry = {
-        k: meta.get(k, "N/A")
+        k: meta[k]
         for k in (
             CLIENT_METADATA_HOSTNAME_KEY,
             CLIENT_METADATA_MOUNT_ROOT_KEY,
             CLIENT_METADATA_MOUNT_POINT_KEY,
         )
+        if k in meta
     }
     if "kernel_version" in meta:
         entry["kernel_version"] = meta["kernel_version"]
@@ -769,7 +773,8 @@ class App:
         that send metric feature_bits "0x". A fetch starts when a client without
         fetched metadata appears, at most every MDS_META_FETCH_INTERVAL seconds. It
         runs in a daemon thread because MDS commands have no timeout, so a slow MDS
-        only delays metadata.
+        only delays metadata. Fields mgr/stats marks missing are dropped, so a missing
+        field is always an absent one.
         """
         clients = set(stats_json[GLOBAL_METRICS_KEY])
         now = time.monotonic()
@@ -796,10 +801,12 @@ class App:
                 )
         # mgr/stats can report a client's metrics before its metadata entry exists
         client_metadata = stats_json[CLIENT_METADATA_KEY]
-        for client_id in stats_json[GLOBAL_METRICS_KEY]:
-            client_metadata.setdefault(client_id, {}).update(
-                self.mds_client_meta.get(client_id, {})
-            )
+        for client_id in client_metadata.keys() | stats_json[GLOBAL_METRICS_KEY].keys():
+            client_metadata[client_id] = {
+                k: v
+                for k, v in client_metadata.get(client_id, {}).items()
+                if v != MGR_STATS_MISSING
+            } | self.mds_client_meta.get(client_id, {})
 
     def fetch_mds_client_metadata(self):
         """Return ({client_id: metadata}, error message or None) from fetch_mds_sessions()."""
@@ -959,8 +966,7 @@ class App:
         client_metadata = stats_json[CLIENT_METADATA_KEY]
         num_clients = len(client_metadata)
         num_mounts = sum(
-            m.get(CLIENT_METADATA_MOUNT_POINT_KEY, "N/A") != "N/A"
-            for m in client_metadata.values()
+            CLIENT_METADATA_MOUNT_POINT_KEY in m for m in client_metadata.values()
         )
         num_kclients = sum("kernel_version" in m for m in client_metadata.values())
         num_libs = num_clients - (num_mounts + num_kclients)

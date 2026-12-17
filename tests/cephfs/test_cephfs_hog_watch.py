@@ -407,12 +407,18 @@ class RefreshHeaderTest(unittest.TestCase):
         app.width, app.header = 80, mock.MagicMock()
         stats = {
             "version": ct.MGR_STATS_VERSION,
-            ct.CLIENT_METADATA_KEY: {"client.1": {"kernel_version": "4.19"}},
+            ct.CLIENT_METADATA_KEY: {
+                "client.1": {"kernel_version": "4.19"},
+                "client.2": {"mount_point": "/mnt"},
+                "client.3": {},
+            },
         }
         self.assertTrue(app.draw_header(stats))
         lines = [c.args[:3] for c in app.header.addnstr.call_args_list]
         self.assertEqual([y for y, _, _ in lines], list(range(ct.HEADER_LINES)))
-        self.assertTrue(lines[0][2].startswith("Client(s): 1 - 0 FUSE, 1 kclient"))
+        self.assertTrue(
+            lines[0][2].startswith("Client(s): 3 - 1 FUSE, 1 kclient, 1 libcephfs")
+        )
 
 
 class SortMenuKeysTest(unittest.TestCase):
@@ -700,10 +706,8 @@ class ClientMetaFromSessionTest(unittest.TestCase):
         entry = ct.client_meta_from_session(session_meta(kernel_version="5.14"))
         self.assertEqual(entry["valid_metrics"], ALL_METRICS)
         self.assertEqual(entry["kernel_version"], "5.14")
-        self.assertEqual(
-            (entry["hostname"], entry["root"], entry["mount_point"]),
-            ("h1", "/r", "N/A"),
-        )
+        self.assertEqual((entry["hostname"], entry["root"]), ("h1", "/r"))
+        self.assertNotIn("mount_point", entry)
 
     def test_bits_map_to_counters_in_order(self):
         entry = ct.client_meta_from_session(session_meta("0x00000000000003ff"))
@@ -720,10 +724,9 @@ class ClientMetaFromSessionTest(unittest.TestCase):
         self.assertNotIn("kernel_version", entry)
         self.assertEqual(entry["mount_point"], "/mnt")
 
-    def test_missing_keys_are_na(self):
+    def test_missing_keys_are_absent(self):
         entry = ct.client_meta_from_session({})
-        self.assertEqual(entry["hostname"], "N/A")
-        self.assertEqual(entry["root"], "N/A")
+        self.assertEqual(set(entry), {"valid_metrics"})
 
 
 class AddMdsClientMetadataTest(unittest.TestCase):
@@ -759,6 +762,20 @@ class AddMdsClientMetadataTest(unittest.TestCase):
         self.assertEqual(
             stats["client_metadata"]["client.1"],
             {"IP": "v1:1.2.3.4", "hostname": "h1", "valid_metrics": ["cap_hit"]},
+        )
+
+    def test_drops_fields_mgr_marks_missing(self):
+        stats = self.stats(
+            "client.1",
+            metadata={
+                "client.1": {"hostname": "h1", "mount_point": "N/A"},
+                "client.9": {"mount_point": "N/A"},
+            },
+        )
+        with mock.patch.object(self.app, "fetch_mds_client_metadata", self.fetch):
+            self.app.add_mds_client_metadata(stats)
+        self.assertEqual(
+            stats["client_metadata"], {"client.1": {"hostname": "h1"}, "client.9": {}}
         )
 
     def test_creates_entry_mgr_has_not_reported_yet(self):
