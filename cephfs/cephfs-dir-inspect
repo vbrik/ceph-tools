@@ -9,6 +9,7 @@ the directory, caps being revoked, transitional locks, and writers.
 Design: docs/superpowers/specs/2026-12-18-cephfs-dir-inspect-design.md
 """
 
+import argparse
 import json
 import re
 import subprocess
@@ -16,16 +17,22 @@ import sys
 import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 
 from mds_common import (
     DESC_RE,
     INTERNAL_RE,
     LOOKUP_TIMEOUT,
+    MDS_TELL_TIMEOUT,
     ROOT_INO,
+    _rados_inode_path,
     _run_lookup,
     fmt_dur,
+    get_active_ranks,
     mds_tell,
+    query_client_ls_live,
 )
 
 # ---------------------------------------------------------------- analysis
@@ -652,9 +659,196 @@ def path_to_ino(path, pool, rank_target):
     return ino
 
 
-def main():
-    pass
+# ------------------------------------------------------------ capture, CLI
+
+LIMITATIONS = """\
+limitations:
+  - One snapshot: "unexplained" pins may still be released.
+  - The entry estimate comes from committed metadata and lags the journal;
+    the dump shows only cached entries.
+  - Depth 0 can't see pins on child inodes.
+  - fragmentdir ops can't be tied to a directory.
+
+exit codes: 0 report printed, 1 error, 2 usage, 3 refused by the size check
+"""
+
+
+def fs_info(fs):
+    """(filesystem name, its metadata pool); `fs` None means the only filesystem."""
+    cmd = ["ceph", "fs", "ls", "--format=json"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=MDS_TELL_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _die(f"ceph fs ls failed: {e}")
+    if r.returncode != 0:
+        _die(f"ceph fs ls failed: {r.stderr.strip()}")
+    pools = {f["name"]: f["metadata_pool"] for f in json.loads(r.stdout)}
+    if fs is None:
+        if len(pools) != 1:
+            _die("several filesystems; pass --fs" if pools else "ceph fs ls: no filesystems")
+        fs = next(iter(pools))
+    if fs not in pools:
+        _die(f"no filesystem {fs} (there are: {', '.join(sorted(pools))})")
+    return fs, pools[fs]
+
+
+def resolve_dir(arg, meta_pool):
+    """(path, inode number or None) for DIR, an absolute path or an inode 0x..."""
+    if arg.startswith("0x"):
+        try:
+            ino = int(arg, 16)
+        except ValueError:
+            _die(f"{arg}: not an inode number")
+        path = _rados_inode_path(f"{ino:#x}", meta_pool)
+        if path is None or not path.startswith("/"):
+            why = "no backtrace" if path is None else f"its backtrace leads to {path}"
+            _die(f"{arg}: {why} in pool {meta_pool}; pass the path instead")
+        return path, ino
+    if not arg.startswith("/"):
+        _die(f"{arg}: give an absolute path from the filesystem root, or an inode number 0x...")
+    return normalize_path(arg) or "/", None
+
+
+def _shown_clients(report, sections):
+    """Ids of the clients `render` will show for `sections`."""
+    ids = set()
+    if "stuck" in sections and report.ops is not None:
+        ids |= {w.client for w in waiting_requests(report.ops, report.ino)}
+    if "caps" in sections:
+        ids |= {cid for cid, c in caps_by_client(report.tree).items() if c.revoking}
+    if "writers" in sections:
+        ids |= set(writers(report.tree))
+    if "clients" in sections:
+        ids |= set(caps_by_client(report.tree))
+    return sorted(ids)
+
+
+def lookup_hosts(target, ids):
+    """client id -> hostname, one `client ls id=N` each; ids that fail are left out."""
+
+    def one(cid):
+        found = query_client_ls_live(target, client_id=cid) or {}
+        return cid, found.get(cid, {}).get("hostname", "")
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return {cid: host for cid, host in ex.map(one, ids) if host}
+
+
+def capture(args):
+    """Fetch everything the report needs from the cluster (spec pipeline steps 1-7)."""
+    fs, pool = fs_info(args.fs)
+    path, ino = resolve_dir(args.dir, pool)
+    rank = args.rank
+    if rank is None:
+        subtrees = {r: mds_tell(f"{fs}:{r}", ["get", "subtrees"]) for r in get_active_ranks(fs)}
+        try:
+            rank = owning_rank(subtrees, path)
+        except ValueError as e:
+            _die(str(e))
+    target = f"{fs}:{rank}"
+    if ino is None:
+        ino = path_to_ino(path, pool, target)
+    est = check_size(target, path, ino, pool, args.depth, args.max_entries)
+    # Before the dump, so a stall in the dump doesn't lose them.
+    ops = mds_tell(target, ["ops"], fatal=False)
+    elements = mds_tell(target, ["dump", "tree", path, str(args.depth)])
+    try:
+        tree = load_tree(elements, path, ino)
+    except ValueError as e:
+        _die(f"{e} (not in rank {rank}'s cache?)")
+    report = Report(path, ino, target, args.depth, est, tree, ops, {})
+    report.hosts = lookup_hosts(target, _shown_clients(report, args.sections))
+    return report
+
+
+def save(report, d):
+    """Write what was fetched to directory `d`, for a later --from."""
+    d.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "path": report.path,
+        "ino": report.ino,
+        "rank": report.rank,
+        "depth": report.depth,
+        "fs": report.rank.split(":")[0],
+        "estimate": asdict(report.estimate) if report.estimate else None,
+        "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    # The dump at these depths is the directory and the inodes its dentries link.
+    elements = [*report.tree.children.values(), report.tree.dir]
+    for name, data in (
+        ("meta.json", meta),
+        ("tree.json", elements),
+        ("ops.json", report.ops),
+        ("clients.json", report.hosts),
+    ):
+        (d / name).write_text(json.dumps(data, indent=1) + "\n")
+
+
+def load(d):
+    """A report from a directory written by save(); runs no commands."""
+    try:
+        meta = json.loads((d / "meta.json").read_text())
+        elements = json.loads((d / "tree.json").read_text())
+        ops = json.loads((d / "ops.json").read_text())
+        hosts = {int(k): v for k, v in json.loads((d / "clients.json").read_text()).items()}
+        tree = load_tree(elements, meta["path"], meta["ino"])
+    except (OSError, ValueError, KeyError) as e:
+        _die(f"--from {d}: {e}")
+    est = Estimate(**meta["estimate"]) if meta.get("estimate") else None
+    return Report(meta["path"], meta["ino"], meta["rank"], meta["depth"], est, tree, ops, hosts)
+
+
+def _sections(arg):
+    chosen = tuple(s.strip() for s in arg.split(",") if s.strip())
+    bad = [s for s in chosen if s not in SECTIONS]
+    if bad or not chosen:
+        raise argparse.ArgumentTypeError(
+            f"unknown section {', '.join(bad) or '(none)'}; choose from {','.join(SECTIONS)}"
+        )
+    return chosen
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        description=__doc__.strip(),
+        epilog=LIMITATIONS,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument(
+        "dir", nargs="?", metavar="DIR",
+        help="absolute path from the filesystem root, or inode number 0x...",
+    )
+    src.add_argument(
+        "--from", dest="from_dir", type=Path, metavar="DIR",
+        help="analyse a capture written by --save; runs no ceph or rados commands",
+    )
+    p.add_argument(
+        "--depth", type=int, choices=(0, 1), default=1,
+        help="dump depth (default 1); 0 is cheaper but can't see pins on child inodes",
+    )
+    p.add_argument(
+        "--max-entries", type=int, default=20000, metavar="N",
+        help="refuse directories with more entries than this (default 20000, ~130 MB "
+        "and ~5 s of MDS lock at depth 1)",
+    )
+    p.add_argument("--rank", type=int, help="MDS rank to ask (default: the one that owns DIR)")
+    p.add_argument("--fs", help="filesystem name (default: the only one)")
+    p.add_argument("--save", type=Path, metavar="DIR", help="write what was fetched to DIR")
+    p.add_argument(
+        "--sections", type=_sections, default=SECTIONS, metavar="LIST",
+        help=f"comma list of {','.join(SECTIONS)} (default all)",
+    )
+    args = p.parse_args(argv)
+    if args.from_dir is not None:
+        report = load(args.from_dir)
+    else:
+        report = capture(args)
+        if args.save is not None:
+            save(report, args.save)
+    sys.stdout.write(render(report, args.sections))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

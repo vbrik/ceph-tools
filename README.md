@@ -165,6 +165,10 @@ always matches the installed version. `--print-completion` also takes `zsh`,
 - **`cephfs/mds-ops-pretty.py`**: Readable MDS ops (`dump_ops_in_flight`,
   `dump_blocked`, `dump_historic`), with inodes resolved to paths and clients
   to hosts and users.
+- **`cephfs/cephfs-dir-inspect`**: Why a directory is stuck: unexplained auth
+  pins blocking a dirfrag freeze, caps being revoked, transitional locks,
+  writers. Takes one `dump tree` on the owning rank, refusing directories
+  over `--max-entries` (default 20000): the dump runs under the MDS lock.
 - **`cephfs/client-inodes.py`**: Paths of the inodes a client session holds.
 - **`cephfs/client-id-to-host`**: Resolve a client session ID to hostname and
   IP.

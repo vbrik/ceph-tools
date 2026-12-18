@@ -4,10 +4,15 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import contextlib
+import io
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import mds_common
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(REPO_ROOT, "cephfs", "cephfs-dir-inspect")
@@ -460,3 +465,156 @@ class PathToInoTest(unittest.TestCase):
             self.assertEqual(di.path_to_ino("/", "meta", "default:0"), 0x1)
         t.assert_not_called()
         r.assert_not_called()
+
+
+INO_B = 0x100B4B36D8C
+
+
+class CliTest(unittest.TestCase):
+    """main() with every cluster call faked: what it asks the cluster, in what order, and what it prints."""
+
+    def setUp(self):
+        self.calls = []
+        self.tree = fixture("tree-depth1.json")
+
+    def tell(self, target, args, fatal=True):
+        self.calls.append(args)
+        if args[:2] == ["get", "subtrees"]:
+            return [subtree("", auth=target == "default:0")]  # rank 1 holds a replica of /
+        if args == ["ops"]:
+            return fixture("ops-in-flight.json")
+        if args[:2] == ["dump", "tree"]:
+            return self.tree
+        raise AssertionError(f"unexpected tell {args}")
+
+    @contextlib.contextmanager
+    def live(self, **over):
+        est = di.Estimate(1, 10069, False, 10069 * 6500)
+        with mock.patch.object(di, "fs_info", return_value=("default", "meta")), \
+                mock.patch.object(di, "get_active_ranks", return_value=[0, 1]), \
+                mock.patch.object(di, "mds_tell", side_effect=over.get("tell", self.tell)), \
+                mock.patch.object(di, "check_size", return_value=est) as cs, \
+                mock.patch.object(di, "path_to_ino", return_value=over.get("ino", INO_B)), \
+                mock.patch.object(di, "_rados_inode_path", return_value=over.get("backtrace", DIR_B)), \
+                mock.patch.object(di, "query_client_ls_live", return_value={1073945355: {"ip": "", "hostname": "n-gibyte-01"}}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            yield out, err, cs
+
+    def test_path_argument_report(self):
+        with self.live() as (out, err, cs):
+            self.assertEqual(di.main([DIR_B]), 0)
+        self.assertIn("unexplained: 4   f3454…f3455, f3507…f3508", out.getvalue())
+        self.assertIn("n-gibyte-01 (1073945355)", out.getvalue())
+        cs.assert_called_once_with("default:0", DIR_B, INO_B, "meta", 1, 20000)
+        # ops before the dump, so a stall in the dump does not lose them
+        self.assertLess(self.calls.index(["ops"]), self.calls.index(["dump", "tree", DIR_B, "1"]))
+
+    def test_dump_always_has_depth(self):
+        with self.live():
+            di.main([DIR_B + "/", "--depth", "0", "--rank", "2"])
+        self.assertIn(["dump", "tree", DIR_B, "0"], self.calls)
+        self.assertNotIn(["get", "subtrees"], self.calls)
+
+    def test_dump_timeout_exits_1(self):
+        def tell(target, args, fatal=True):
+            if args[:2] == ["dump", "tree"]:
+                with mock.patch.object(mds_common.subprocess, "run", side_effect=subprocess.TimeoutExpired("ceph", 30)):
+                    return mds_common.mds_tell(target, args, fatal=fatal)
+            return self.tell(target, args, fatal)
+
+        with self.live(tell=tell) as (out, err, _), self.assertRaises(SystemExit) as e:
+            di.main([DIR_B])
+        self.assertEqual(e.exception.code, 1)
+        self.assertIn(f"ceph tell mds.default:0 dump tree {DIR_B} 1 failed: no answer within 30s", err.getvalue())
+
+    def test_ops_failure_still_reports(self):
+        def tell(target, args, fatal=True):
+            return None if args == ["ops"] else self.tell(target, args, fatal)
+
+        with self.live(tell=tell) as (out, err, _):
+            self.assertEqual(di.main([DIR_B]), 0)
+        self.assertIn("ops unavailable", out.getvalue())
+
+    def test_inode_arg_resolves_and_verifies(self):
+        with self.live() as (out, err, cs):
+            self.assertEqual(di.main(["0x100b4b36d8c"]), 0)
+        cs.assert_called_once_with("default:0", DIR_B, INO_B, "meta", 1, 20000)
+        self.assertIn(f"{DIR_B} (0x100b4b36d8c)", out.getvalue())
+
+    def test_stale_backtrace_mismatch_exits_1(self):
+        with self.live() as (out, err, _), self.assertRaises(SystemExit) as e:
+            di.main(["0x100b4b36d8d"])  # backtrace (patched) leads to DIR_B, which is ...d8c
+        self.assertEqual(e.exception.code, 1)
+        self.assertIn("does not match", err.getvalue())
+
+    def test_inode_without_backtrace_exits_1(self):
+        for backtrace in (None, "~mds0/stray3/x"):
+            with self.live(backtrace=backtrace) as (out, err, _), self.assertRaises(SystemExit) as e:
+                di.main(["0x10"])
+            self.assertEqual(e.exception.code, 1)
+            self.assertIn("0x10", err.getvalue())
+
+    def test_relative_path_exits_1(self):
+        with self.live() as (out, err, _), self.assertRaises(SystemExit) as e:
+            di.main(["d1/d2"])
+        self.assertEqual(e.exception.code, 1)
+
+    def test_not_in_cache_exits_1(self):
+        self.tree = []
+        with self.live() as (out, err, _), self.assertRaises(SystemExit) as e:
+            di.main([DIR_B])
+        self.assertEqual(e.exception.code, 1)
+        self.assertIn("not in the dump", err.getvalue())
+
+    def test_host_lookups_only_for_shown_clients(self):
+        with self.live() as (out, err, _):
+            with mock.patch.object(di, "query_client_ls_live", return_value=None) as q:
+                di.main([DIR_B, "--sections", "writers"])
+        q.assert_called_once_with("default:0", client_id=1073945355)
+        self.assertIn("WRITERS  1073945355: f9959", out.getvalue())
+
+    def test_sections_flag_validated(self):
+        with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as e:
+            di.main([DIR_B, "--sections", "stuck,bogus"])
+        self.assertEqual(e.exception.code, 2)
+
+    def test_from_and_dir_mutually_exclusive(self):
+        with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as e:
+            di.main([DIR_B, "--from", "/tmp"])
+        self.assertEqual(e.exception.code, 2)
+
+    def test_save_then_from_same_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.live() as (live_out, _, _):
+                self.assertEqual(di.main([DIR_B, "--save", d]), 0)
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["clients.json", "meta.json", "ops.json", "tree.json"])
+            with mock.patch.object(di.subprocess, "run", side_effect=AssertionError("ran a command")), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as from_out:
+                self.assertEqual(di.main(["--from", d]), 0)
+        self.assertEqual(from_out.getvalue(), live_out.getvalue())
+
+
+class FsInfoTest(unittest.TestCase):
+    def fs_ls(self, names):
+        out = json.dumps([{"name": n, "metadata_pool": f"{n}_meta"} for n in names])
+        return mock.patch.object(di.subprocess, "run", return_value=completed(0, out, ""))
+
+    def test_only_filesystem(self):
+        with self.fs_ls(["default"]):
+            self.assertEqual(di.fs_info(None), ("default", "default_meta"))
+
+    def test_several_need_fs(self):
+        with self.fs_ls(["a", "b"]), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            with self.assertRaises(SystemExit) as e:
+                di.fs_info(None)
+            self.assertEqual(e.exception.code, 1)
+        self.assertIn("several filesystems; pass --fs", err.getvalue())
+        with self.fs_ls(["a", "b"]):
+            self.assertEqual(di.fs_info("b"), ("b", "b_meta"))
+
+    def test_unknown_fs_exits_1(self):
+        with self.fs_ls(["a"]), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            with self.assertRaises(SystemExit):
+                di.fs_info("z")
+        self.assertIn("z", err.getvalue())
