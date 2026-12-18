@@ -479,6 +479,8 @@ class ClientRow:
 
     client_id: int  # e.g. 4305 of client.4305
     host: str | None  # host_name()
+    hostname: str | None  # as the client sent it, domain included
+    ip: str | None
     mount_root: str | None
     values: dict  # client_values(): {column key: value, IDLE, or None (N/A)}
 
@@ -520,6 +522,8 @@ def build_snapshot(raw, values, interval):
             ClientRow(
                 client_id=int(client_id.split(".")[1]),
                 host=host_name(meta),
+                hostname=meta.get(CLIENT_METADATA_HOSTNAME_KEY),
+                ip=meta.get(CLIENT_METADATA_IP_KEY),
                 mount_root=meta.get(CLIENT_METADATA_MOUNT_ROOT_KEY),
                 values=client_values(meta, values[client_id]),
             )
@@ -529,8 +533,9 @@ def build_snapshot(raw, values, interval):
     )
 
 
-def json_line(snapshot, sort_column):
-    """Return the --json line of snapshot, rows sorted by sort_column (sort_rows()).
+def json_line(snapshot, sort_column, filter_text):
+    """Return the --json line of snapshot, rows shown_rows() by sort_column and
+    filter_text.
 
     A row has client_id, host, mount_root and a field per column named as the table
     heading names it. A field the client does not report or that is unknown is absent;
@@ -551,9 +556,12 @@ def json_line(snapshot, sort_column):
             "time": snapshot.time,
             "interval": snapshot.interval,
             "sort": sort_column_name(sort_column),
+            "filter": filter_text,
             "clients": asdict(snapshot.counts),
             "errors": list(snapshot.errors),
-            "rows": [row_json(r) for r in sort_rows(snapshot.clients, sort_column)],
+            "rows": [
+                row_json(r) for r in shown_rows(snapshot, sort_column, filter_text)
+            ],
         }
     )
 
@@ -572,6 +580,27 @@ def sort_rows(rows, column):
         return (value is None, value is IDLE, 0 if value in (None, IDLE) else -value)
 
     return sorted(rows, key=key)
+
+
+def row_matches(row, text):
+    """Return whether text is a case-insensitive substring of ClientRow row's hostname,
+    IP or client id."""
+    text = text.casefold()
+    fields = (row.hostname, row.ip, str(row.client_id))
+    return any(text in f.casefold() for f in fields if f)
+
+
+def matching_rows(snapshot, filter_text):
+    """Return the ClientRows of snapshot that row_matches() filter_text, all if None."""
+    if filter_text is None:
+        return snapshot.clients
+    return [r for r in snapshot.clients if row_matches(r, filter_text)]
+
+
+def shown_rows(snapshot, sort_column, filter_text):
+    """Return the matching_rows() of snapshot and filter_text by sort_column
+    (sort_rows())."""
+    return sort_rows(matching_rows(snapshot, filter_text), sort_column)
 
 
 def sort_column_name(column):
@@ -727,8 +756,12 @@ WHEEL_UP, WHEEL_DOWN = -2, -3
 WHEEL_ROWS = 3
 # Python < 3.10 lacks the constant; this is its value in ncurses 6 (5 bits per button)
 BUTTON5_PRESSED = getattr(curses, "BUTTON5_PRESSED", curses.BUTTON4_PRESSED << 5)
-# close the open menu, or quit if none is open; 27 is Esc
-QUIT_KEYS = (ord("q"), 27)
+ESC = 27
+# close the open menu, or quit if none is open
+QUIT_KEYS = (ord("q"), ESC)
+ENTER_KEYS = (curses.KEY_ENTER, ord("\n"), ord("\r"))
+# KEY_BACKSPACE, DEL or ^H, as terminals differ
+BACKSPACE_KEYS = (curses.KEY_BACKSPACE, 127, 8)
 
 
 def mouse_key():
@@ -849,10 +882,10 @@ def row_texts(row):
     }
 
 
-def table_texts(snapshot, sort_column, col_width):
-    """Return the row_texts() of snapshot's clients by sort_column, and widen
-    col_width ({column: cells}) to fit."""
-    texts = [row_texts(r) for r in sort_rows(snapshot.clients, sort_column)]
+def table_texts(snapshot, sort_column, filter_text, col_width):
+    """Return the row_texts() of the shown_rows() of snapshot, sort_column and
+    filter_text, and widen col_width ({column: cells}) to fit."""
+    texts = [row_texts(r) for r in shown_rows(snapshot, sort_column, filter_text)]
     for row in texts:
         for col, text in row.items():
             col_width[col] = max(col_width.get(col, 0), text_cells(text))
@@ -1417,6 +1450,8 @@ class Tui:
             None  # selected COLUMNS row while the 's' menu is shown, else None
         )
         self.menu_off = 0  # first COLUMNS row shown
+        self.filter = args.filter  # row_matches() text of the rows shown; None: all
+        self.filter_input = None  # text typed while the '/' prompt is shown, else None
 
     def run(self, win):
         """Set up curses on win, as curses.wrapper() calls it, and run_display()."""
@@ -1457,7 +1492,7 @@ class Tui:
         """Draw the client table heading and rows of snapshot whole into pads, for
         show_table(), and set self.table_size. Every column is as wide as its widest
         text so far, the heading too, so it sizes the pads."""
-        texts = table_texts(snapshot, self.sort_column, self.col_width)
+        texts = table_texts(snapshot, self.sort_column, self.filter, self.col_width)
         title, column_spans = table_heading(self.col_width)
         # the spare column keeps writes off a pad's bottom-right cell, which raises
         # curses.error
@@ -1494,10 +1529,27 @@ class Tui:
         else:
             line = clients_line(snapshot.counts, (self.query_error, *snapshot.errors))
         self.header.addnstr(0, 0, line, hlen)
+        if self.filter_input is not None:
+            self.header.addnstr(
+                1,
+                0,
+                "Filter by host, IP or client id (Enter - apply, empty clears; Esc - "
+                f"cancel): {escape_unprintable(self.filter_input)}_",
+                hlen,
+            )
+            return
+        status = f"Sort - {sort_column_name(self.sort_column)}"
+        if self.filter is not None:
+            shown = (
+                ""
+                if snapshot is None
+                else f" ({len(matching_rows(snapshot, self.filter))} shown)"
+            )
+            status += f" | Filter - {escape_unprintable(self.filter)}{shown}"
         self.header.addnstr(
             1,
             0,
-            f"Sort - {sort_column_name(self.sort_column)} | s - sort menu | q - quit",
+            f"{status} | s - sort menu | / - filter | q - quit",
             hlen,
             curses.A_DIM,
         )
@@ -1606,7 +1658,7 @@ class Tui:
         if self.sort_row is None:
             if key == ord("s"):
                 self.sort_row = COLUMN_KEYS.index(self.sort_column)
-        elif key in (curses.KEY_ENTER, ord("\n"), ord("\r")):
+        elif key in ENTER_KEYS:
             self.sort_column = COLUMN_KEYS[self.sort_row]
             self.sort_row = None
             self.voff = 0  # show the top clients by the new order
@@ -1616,6 +1668,22 @@ class Tui:
         else:
             drow = scroll_steps(key, len(COLUMNS))[0]
             self.sort_row = scroll(self.sort_row, drow, len(COLUMNS), 1)
+
+    def handle_filter_key(self, key):
+        """Edit the text of the open '/' prompt with key; close it on Enter, filtering by
+        the text (none if empty), or on Esc."""
+        if key in ENTER_KEYS:
+            self.filter = self.filter_input or None
+            self.filter_input = None
+            self.voff = 0  # show the top matching clients
+            self.table_size = None  # rows are of the old filter
+        elif key == ESC:
+            self.filter_input = None
+        elif key in BACKSPACE_KEYS:
+            self.filter_input = self.filter_input[:-1]
+        elif 32 <= key < 127:
+            # printable ASCII: all that hostnames, IPs and client ids hold
+            self.filter_input += chr(key)
 
     def draw_screen(self, snapshot, key):
         """Draw the header from snapshot, and build the client table pads for
@@ -1687,9 +1755,14 @@ class Tui:
             key = self.stdscr.getch()
             if key == curses.KEY_MOUSE:
                 key = mouse_key()
-            if key in QUIT_KEYS and self.sort_row is None:
+            if self.filter_input is not None:
+                self.handle_filter_key(key)
+            elif key in QUIT_KEYS and self.sort_row is None:
                 return
-            self.handle_sort_key(key)
+            elif key == ord("/") and self.sort_row is None:
+                self.filter_input = self.filter or ""
+            else:
+                self.handle_sort_key(key)
 
 
 class Batch:
@@ -1701,14 +1774,15 @@ class Batch:
         self.exit_ev = exit_ev
         self.refresh_interval_secs = args.delay
         self.sort_column = SORT_KEYS[args.sort]
+        self.filter = args.filter  # row_matches() text of the rows printed; None: all
         self.json = args.json  # print json_line()s
         # widest text seen per row_texts() column, so columns never shrink
         self.col_width = {}
 
     def batch_table(self, snapshot):
         """Return the lines --batch prints for snapshot: the clients line, the table
-        heading and a row per client by self.sort_column."""
-        texts = table_texts(snapshot, self.sort_column, self.col_width)
+        heading and a row per client that self.filter matches, by self.sort_column."""
+        texts = table_texts(snapshot, self.sort_column, self.filter, self.col_width)
         heading, column_spans = table_heading(self.col_width)
         return [
             clients_line(snapshot.counts, snapshot.errors),
@@ -1745,7 +1819,9 @@ class Batch:
                     continue
                 snapshot = self.deriver.snapshot(raw)
                 if self.json:
-                    print(json_line(snapshot, self.sort_column), flush=True)
+                    print(
+                        json_line(snapshot, self.sort_column, self.filter), flush=True
+                    )
                 else:
                     lines = self.batch_table(snapshot)
                     print(*([""] if printed else []), *lines, sep="\n", flush=True)
@@ -1777,12 +1853,14 @@ if __name__ == "__main__":
         epilog="Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; "
         "Home/End jump to its first/last column. Press s to choose the metric clients "
         "are sorted by (highest first); that menu says what each column is and how it "
-        "is computed. q or Esc closes the menu, or quits. Select text with Shift+drag. "
+        "is computed. Press / to show only the clients whose hostname, IP or client id "
+        "contains a string (case-insensitive). q or Esc closes the menu, or quits. Select text with Shift+drag. "
         "With -b, print the table to stdout every refresh instead, like top -b; its "
         "first table has no rates (they need two samples), so -b -n 2 is the shortest "
         "run with them if -d is at least the mgr_stats_period (5 s by default). "
         "With -b --json, print each sample as a JSON line (JSONL) instead: time (Unix "
-        "s), interval (s the rates are over, null on the first sample), sort, clients "
+        "s), interval (s the rates are over, null on the first sample), sort, filter "
+        "(null if none), clients "
         "(counts by kind), errors, and rows by the sort column, each with client_id, "
         "host, mount_root and a field per column named as in the table heading; a field "
         "the client does not report or that is unknown is absent, an idle one ('-' in "
@@ -1810,6 +1888,12 @@ if __name__ == "__main__":
         metavar="COLUMN",
         help="Column to sort clients by, as the table heading names it, e.g. rsp; the s "
         f"menu lists them (default: {sort_column_name(DEFAULT_SORT_COLUMN)})",
+    )
+    parser.add_argument(
+        "--filter",
+        metavar="TEXT",
+        help="Show only the clients whose hostname, IP or client id contains TEXT "
+        "(case-insensitive); in the interactive view, / changes it",
     )
     parser.add_argument(
         "-b",
@@ -1865,6 +1949,7 @@ if __name__ == "__main__":
         args.id = "admin"
     if args.delay is None:
         args.delay = DEFAULT_REFRESH_INTERVAL
+    args.filter = args.filter or None  # an empty one matches every client
     # Esc waits this long (ms) to tell itself from an arrow key's escape sequence; the
     # 1 s default makes Esc feel dead. Set before initscr; ESCDELAY in the env wins.
     os.environ.setdefault("ESCDELAY", "100")

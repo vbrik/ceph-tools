@@ -72,21 +72,22 @@ def mock_collector():
     return collector
 
 
-def make_tui(delay=1, sort="chit"):
-    """A Tui for --delay delay and --sort sort, over a mock Collector and a Deriver."""
+def make_tui(delay=1, sort="chit", filter_text=None):
+    """A Tui for --delay delay, --sort sort and --filter filter_text, over a mock
+    Collector and a Deriver."""
     return ct.Tui(
-        argparse.Namespace(delay=delay, sort=sort),
+        argparse.Namespace(delay=delay, sort=sort, filter=filter_text),
         mock_collector(),
         ct.Deriver(ct.DEFAULT_MGR_STATS_PERIOD),
         threading.Event(),
     )
 
 
-def make_batch(delay=1, sort="chit", json=False):
-    """A Batch for --delay delay, --sort sort and --json, over a mock Collector and a
-    Deriver."""
+def make_batch(delay=1, sort="chit", json=False, filter_text=None):
+    """A Batch for --delay delay, --sort sort, --json and --filter filter_text, over a
+    mock Collector and a Deriver."""
     return ct.Batch(
-        argparse.Namespace(delay=delay, sort=sort, json=json),
+        argparse.Namespace(delay=delay, sort=sort, json=json, filter=filter_text),
         mock_collector(),
         ct.Deriver(ct.DEFAULT_MGR_STATS_PERIOD),
         threading.Event(),
@@ -1078,7 +1079,7 @@ class RefreshClientsTest(unittest.TestCase):
                 app.sort_column = column
                 app.rows_pad = mock.Mock()
                 app.rows_pad.getyx.return_value = (0, 0)
-                texts = ct.table_texts(snap, app.sort_column, app.col_width)
+                texts = ct.table_texts(snap, app.sort_column, None, app.col_width)
                 app.draw_rows(column_spans, texts)
                 drawn = {
                     call.args[0]: call.args[2]
@@ -1093,7 +1094,7 @@ class RefreshClientsTest(unittest.TestCase):
         _, column_spans = ct.table_heading({})
         app.rows_pad = mock.Mock()
         app.rows_pad.getyx.return_value = (0, 0)
-        texts = ct.table_texts(snapshot({"client.1": meta}), app.sort_column, {})
+        texts = ct.table_texts(snapshot({"client.1": meta}), app.sort_column, None, {})
         app.draw_rows(column_spans, texts)
         drawn = {
             call.args[1]: call.args[2] for call in app.rows_pad.addnstr.call_args_list
@@ -1187,6 +1188,7 @@ class BuildSnapshotTest(unittest.TestCase):
         self.assertEqual(snap.errors, ("mds slow",))
         (row,) = snap.clients
         self.assertEqual((row.client_id, row.host, row.mount_root), (4305, None, None))
+        self.assertEqual((row.hostname, row.ip), (None, None))
         # IDLE: no cap lookups yet; None: not reported
         self.assertIs(row.values["CAP_HIT"], ct.IDLE)
         self.assertIsNone(row.values["READ_IO_SPEED"])
@@ -1208,7 +1210,7 @@ class JsonLineTest(unittest.TestCase):
             },
             errors=("mds slow",),
         )
-        return ct.json_line(snap, sort)
+        return ct.json_line(snap, sort, None)
 
     def test_one_line_of_the_sample_rows_by_the_sort_column(self):
         line = self.line()
@@ -1220,6 +1222,7 @@ class JsonLineTest(unittest.TestCase):
                 "time": 1000.0,
                 "interval": None,
                 "sort": "rsp",
+                "filter": None,
                 "clients": {"total": 3, "fuse": 0, "kclient": 0, "libcephfs": 3},
                 "errors": ["mds slow"],
             },
@@ -1276,7 +1279,7 @@ class RunBatchTest(unittest.TestCase):
                 app, "batch_table", side_effect=lambda s: [f"t{s['n']}", "row"]
             ),
             mock.patch.object(
-                ct, "json_line", side_effect=lambda s, _: f'{{"n": {s["n"]}}}'
+                ct, "json_line", side_effect=lambda s, *_: f'{{"n": {s["n"]}}}'
             ),
             mock.patch.object(ct.time, "monotonic", lambda: now[0]),
             mock.patch.object(
@@ -1341,7 +1344,8 @@ class SortRowsTest(unittest.TestCase):
     def test_highest_first_none_last_ties_in_order(self):
         hits = (10.0, None, 90.0, 0.0, 10.0, ct.IDLE)
         rows = [
-            ct.ClientRow(i, None, None, {"CAP_HIT": v}) for i, v in enumerate(hits, 1)
+            ct.ClientRow(i, None, None, None, None, {"CAP_HIT": v})
+            for i, v in enumerate(hits, 1)
         ]
         self.assertEqual(
             [r.client_id for r in ct.sort_rows(rows, "CAP_HIT")], [3, 1, 5, 4, 6, 2]
@@ -1353,6 +1357,131 @@ class SortRowsTest(unittest.TestCase):
     def test_column_name(self):
         self.assertEqual(ct.sort_column_name("CAP_HIT"), "chit")
         self.assertEqual(ct.sort_column_name("READ_IO_AVG"), "rsz")
+
+
+class FilterRowsTest(unittest.TestCase):
+    SNAP = snapshot(
+        {
+            "client.4305": {"hostname": "Node7.Example.org", "IP": "10.1.2.3"},
+            "client.12": {"hostname": "localhost", "IP": "10.9.9.9"},
+            "client.99": {},
+        }
+    )
+
+    def matches(self, text):
+        return [r.client_id for r in ct.matching_rows(self.SNAP, text)]
+
+    def test_matches_full_hostname_ip_or_client_id_case_insensitively(self):
+        for text, ids in (
+            ("node7", [4305]),
+            ("EXAMPLE.ORG", [4305]),  # the domain host_name() drops
+            ("10.1.2", [4305]),  # an IP the host column does not show
+            ("10.", [4305, 12]),
+            ("local", [12]),
+            ("43", [4305]),
+            ("9", [12, 99]),
+            ("nomatch", []),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.matches(text), ids)
+
+    def test_none_matches_all(self):
+        self.assertEqual(self.matches(None), [4305, 12, 99])
+
+    def test_json_line_has_the_matching_rows_and_the_filter(self):
+        doc = json.loads(ct.json_line(self.SNAP, "CAP_HIT", "10.1"))
+        self.assertEqual(doc["filter"], "10.1")
+        self.assertEqual([r["client_id"] for r in doc["rows"]], [4305])
+
+    def test_batch_table_has_the_matching_rows(self):
+        lines = make_batch(filter_text="node").batch_table(self.SNAP)
+        # counts stay of every client
+        self.assertTrue(lines[0].startswith("Client(s): 3 - "))
+        self.assertEqual(len(lines), 3)
+        self.assertIn("Node7", lines[2])
+
+
+class FilterKeysTest(unittest.TestCase):
+    def setUp(self):
+        self.app = make_tui(filter_text="old")
+
+    def press(self, *keys):
+        for key in keys:
+            self.app.handle_filter_key(key)
+
+    def test_prompt_edits_and_enter_applies_it_from_the_top(self):
+        self.app.filter_input, self.app.voff, self.app.table_size = "", 40, (10, 10)
+        self.press(*map(ord, "nOde7x"), ct.curses.KEY_BACKSPACE, 127, ord("\n"))
+        self.assertEqual(self.app.filter, "nOde")
+        self.assertIsNone(self.app.filter_input)
+        self.assertEqual((self.app.voff, self.app.table_size), (0, None))
+
+    def test_enter_on_empty_clears(self):
+        self.app.filter_input = ""
+        self.press(ct.curses.KEY_ENTER)
+        self.assertIsNone(self.app.filter)
+
+    def test_esc_cancels(self):
+        self.app.filter_input, self.app.table_size = "new", (10, 10)
+        self.press(ct.ESC)
+        self.assertEqual(self.app.filter, "old")
+        self.assertIsNone(self.app.filter_input)
+        self.assertEqual(self.app.table_size, (10, 10))
+
+    def test_ignores_non_printable_keys(self):
+        self.app.filter_input = "a"
+        self.press(ct.curses.KEY_DOWN, -1, 9, 200)
+        self.assertEqual(self.app.filter_input, "a")
+
+    def test_header_shows_the_filter_and_the_matches(self):
+        self.app.width, self.app.header = 200, mock.MagicMock()
+        self.app.filter = "node"
+        self.app.draw_header(FilterRowsTest.SNAP)
+        line = self.app.header.addnstr.call_args_list[1].args[2]
+        self.assertIn("| Filter - node (1 shown) |", line)
+        self.assertIn("/ - filter", line)
+
+    def test_header_shows_the_prompt(self):
+        self.app.width, self.app.header = 200, mock.MagicMock()
+        self.app.filter_input = "ab"
+        self.app.draw_header(None)
+        line = self.app.header.addnstr.call_args_list[1].args[2]
+        self.assertTrue(line.startswith("Filter by host"))
+        self.assertTrue(line.endswith(": ab_"))
+
+    def test_run_display_opens_the_prompt_with_the_filter_and_types_q(self):
+        keys = [ord("/"), ord("q"), ord("\r"), ord("q"), ord("s")]
+        app = self.app
+        app.stdscr = mock.Mock()
+        app.stdscr.getch.side_effect = lambda: (
+            keys.pop(0) if keys else app.exit_ev.set()
+        )
+        stats = {ct.GLOBAL_METRICS_KEY: {"client.1": []}}
+        with (
+            mock.patch.object(app.collector, "collect", return_value=raw_sample(stats)),
+            mock.patch.object(app.deriver, "snapshot", return_value={}),
+            mock.patch.object(app, "draw"),
+        ):
+            app.run_display()
+        # q is typed into the prompt; the q after Enter quits
+        self.assertEqual(app.filter, "oldq")
+        self.assertEqual(keys, [ord("s")])
+
+    def test_slash_in_the_sort_menu_does_not_open_the_prompt(self):
+        app = self.app
+        app.sort_row = 0
+        keys = [ord("/"), ord("q"), ord("q")]
+        app.stdscr = mock.Mock()
+        app.stdscr.getch.side_effect = lambda: keys.pop(0)
+        stats = {ct.GLOBAL_METRICS_KEY: {"client.1": []}}
+        with (
+            mock.patch.object(app.collector, "collect", return_value=raw_sample(stats)),
+            mock.patch.object(app.deriver, "snapshot", return_value={}),
+            mock.patch.object(app, "draw"),
+        ):
+            app.run_display()
+        self.assertIsNone(app.filter_input)
+        self.assertEqual(keys, [])
 
 
 class TextCellsTest(unittest.TestCase):
@@ -2207,6 +2336,22 @@ class CliTest(unittest.TestCase):
         lines = [json.loads(x) for x in r.stdout.splitlines()]
         self.assertEqual([x["interval"] for x in lines], [None, None])
         self.assertEqual([x["rows"][0]["host"] for x in lines], ["h1", "h1"])
+
+    def test_filter_option(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = ct.CaptureWriter(Path(tmp), 5)
+            stats = whole_stats(
+                {"client.1": metrics(), "client.2": metrics()},
+                {"client.1": {"hostname": "n1"}, "client.2": {"hostname": "n2"}},
+            )
+            writer.sample(raw_sample(stats))
+            r = self.run_script(
+                "--load-state", tmp, "-b", "--json", "--no-delay", "--filter", "2"
+            )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (line,) = [json.loads(x) for x in r.stdout.splitlines()]
+        self.assertEqual(line["filter"], "2")
+        self.assertEqual([x["client_id"] for x in line["rows"]], [2])
 
     def test_error_exits_1_with_message(self):
         r = self.run_script(env={**os.environ, "CEPH_CONF": "/nonexistent/ceph.conf"})
