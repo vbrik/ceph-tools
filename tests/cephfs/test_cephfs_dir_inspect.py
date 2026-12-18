@@ -4,8 +4,10 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(REPO_ROOT, "cephfs", "cephfs-dir-inspect")
@@ -262,3 +264,105 @@ class RenderTest(unittest.TestCase):
         r = fixture_report()
         r.ops = None
         self.assertIn("ops unavailable", di.render(r, ("stuck",)))
+
+
+def subtree(path, auth=True):
+    return {"is_auth": auth, "auth_first": 0, "dir": {"path": path}}
+
+
+def fnode(files, subdirs=0, rfiles=0, rsubdirs=0):
+    return {
+        "fragstat": {"num_files": files, "num_subdirs": subdirs},
+        "rstat": {"rfiles": rfiles, "rsubdirs": rsubdirs},
+    }
+
+
+class SizeCheckTest(unittest.TestCase):
+    def test_frag_object(self):
+        self.assertEqual(di.frag_object(0x100B4B143EA, {"value": 14680064, "bits": 3}), "100b4b143ea.03e00000")
+        self.assertEqual(di.frag_object(0x100B4B36D8C, {"value": 0, "bits": 0}), "100b4b36d8c.00000000")
+
+    def test_owning_rank_deepest_prefix(self):
+        st = {
+            0: [subtree(""), subtree("/a/b", auth=False)],
+            1: [subtree("/a/b")],
+            2: [subtree("/a/bc")],
+        }
+        self.assertEqual(di.owning_rank(st, "/a/b/x"), 1)
+        self.assertEqual(di.owning_rank(st, "/a/bc"), 2)
+        self.assertEqual(di.owning_rank(st, "/a/bc/"), 2)
+        self.assertEqual(di.owning_rank(st, "/z"), 0)
+        self.assertEqual(di.owning_rank(st, "/"), 0)
+
+    def test_owning_rank_split_dir_raises(self):
+        st = {0: [subtree("")], 1: [subtree("/a")], 2: [subtree("/a")]}
+        with self.assertRaisesRegex(ValueError, r"dirfrags of /a are auth on ranks \[1, 2\]; pass --rank"):
+            di.owning_rank(st, "/a")
+
+    def test_estimate_files_only(self):
+        self.assertEqual(di.estimate([fnode(9925)], 1), di.Estimate(1, 9925, False, 9925 * 6500))
+        self.assertEqual(di.estimate([fnode(10), fnode(5)], 0), di.Estimate(2, 15, False, 15 * 2000))
+
+    def test_estimate_subdirs_uses_bound(self):
+        e = di.estimate([fnode(100, subdirs=2, rfiles=50000, rsubdirs=10)], 1)
+        self.assertEqual((e.entries, e.bound), (50010, True))
+
+    def test_estimate_subdirs_at_depth0_is_exact(self):
+        e = di.estimate([fnode(100, subdirs=2, rfiles=50000, rsubdirs=10)], 0)
+        self.assertEqual((e.entries, e.bound), (102, False))
+
+    def test_over_limit_never_dumps(self):
+        with mock.patch.object(di, "mds_tell", return_value=[{"value": 0, "bits": 0}]) as tell, \
+                mock.patch.object(di, "read_fnodes", return_value=[fnode(30000)]), \
+                mock.patch("sys.stderr") as err:
+            with self.assertRaises(SystemExit) as e:
+                di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
+        self.assertEqual(e.exception.code, 3)
+        self.assertFalse(any(c.args[1][:2] == ["dump", "tree"] for c in tell.call_args_list))
+        msg = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertIn("refusing: /d has 30000 entries (~195 MB at depth 1), over --max-entries 20000", msg)
+
+    def test_under_limit_returns_estimate(self):
+        with mock.patch.object(di, "mds_tell", return_value=[{"value": 0, "bits": 0}]) as tell, \
+                mock.patch.object(di, "read_fnodes", return_value=[fnode(10)]) as rf:
+            e = di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
+        self.assertEqual(e.entries, 10)
+        tell.assert_called_once_with("default:0", ["dirfrag", "ls", "/d"], fatal=True)
+        rf.assert_called_once_with("meta", ["10.00000000"])
+
+    def test_dirfrag_ls_failure_aborts(self):
+        with mock.patch.object(di, "mds_tell", side_effect=SystemExit(1)), \
+                mock.patch.object(di, "read_fnodes") as rf:
+            with self.assertRaises(SystemExit):
+                di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
+        rf.assert_not_called()
+
+
+def completed(returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+class ReadFnodesTest(unittest.TestCase):
+    def test_reads_header_then_decodes(self):
+        def run(cmd, **kw):
+            if cmd[0] == "rados":
+                return completed()
+            return completed(stdout=json.dumps(fnode(7)))
+
+        with mock.patch.object(di.subprocess, "run", side_effect=run) as r:
+            self.assertEqual(di.read_fnodes("meta", ["10.00000000"]), [fnode(7)])
+        rados, dencoder = (c.args[0] for c in r.call_args_list)
+        self.assertEqual(rados[:5], ["rados", "-p", "meta", "getomapheader", "10.00000000"])
+        self.assertEqual(dencoder[:4], ["ceph-dencoder", "type", "fnode_t", "import"])
+        self.assertEqual(rados[5], dencoder[4])  # same temp file
+        self.assertTrue(all(c.kwargs["timeout"] == di.LOOKUP_TIMEOUT for c in r.call_args_list))
+
+    def test_failure_names_object(self):
+        with mock.patch.object(di.subprocess, "run", return_value=completed(2, stderr="ENOENT")):
+            with self.assertRaisesRegex(RuntimeError, "10.00000000.*ENOENT"):
+                di.read_fnodes("meta", ["10.00000000"])
+
+    def test_timeout_names_object(self):
+        with mock.patch.object(di.subprocess, "run", side_effect=subprocess.TimeoutExpired("rados", 10)):
+            with self.assertRaisesRegex(RuntimeError, "10.00000000"):
+                di.read_fnodes("meta", ["10.00000000"])

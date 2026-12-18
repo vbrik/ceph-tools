@@ -9,11 +9,16 @@ the directory, caps being revoked, transitional locks, and writers.
 Design: docs/superpowers/specs/2026-12-18-cephfs-dir-inspect-design.md
 """
 
+import json
 import re
+import subprocess
+import sys
+import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from mds_common import DESC_RE, INTERNAL_RE, fmt_dur
+from mds_common import DESC_RE, INTERNAL_RE, LOOKUP_TIMEOUT, fmt_dur, mds_tell
 
 # ---------------------------------------------------------------- analysis
 
@@ -479,6 +484,99 @@ def _block(lines):
 def render(report, sections):
     blocks = [_block(_RENDER[s](report)) for s in SECTIONS if s in sections]
     return "\n\n".join([_header(report)] + blocks) + "\n"
+
+
+# ------------------------------------------------- owning rank, size check
+
+# Rough `dump tree` output per cached entry, measured on 17.2.5: an inode with
+# its dentry; at depth 1 also each child directory's dirfrags and dentries.
+BYTES_PER_ENTRY = {0: 2000, 1: 6500}
+
+
+def _is_under(path, top):
+    """Component-wise prefix test on normalized paths; "" (root) is above everything."""
+    return top == "" or path == top or path.startswith(top + "/")
+
+
+def owning_rank(subtrees, path):
+    """The rank that is auth for `path`, from each rank's `get subtrees`.
+
+    That is the rank whose auth subtree root is the deepest one above the path."""
+    want = normalize_path(path)
+    auth = [
+        (e["dir"]["path"], rank)
+        for rank, entries in subtrees.items()
+        for e in entries
+        if e.get("is_auth") and _is_under(want, e["dir"]["path"])
+    ]
+    if not auth:
+        raise ValueError(f"no rank is auth for {path}")
+    deepest = max(len(p) for p, _ in auth)
+    ranks = sorted({r for p, r in auth if len(p) == deepest})
+    if len(ranks) > 1:
+        raise ValueError(f"dirfrags of {path} are auth on ranks {ranks}; pass --rank")
+    return ranks[0]
+
+
+def frag_object(ino, frag):
+    """RADOS object name of one dirfrag (`dirfrag ls` entry) of directory `ino`."""
+    return f"{ino:x}.{frag['bits']:02x}{frag['value']:06x}"
+
+
+def _read_fnode(pool, obj):
+    with tempfile.NamedTemporaryFile(prefix="fnode-") as tmp:
+        for cmd in (
+            ["rados", "-p", pool, "getomapheader", obj, tmp.name],
+            ["ceph-dencoder", "type", "fnode_t", "import", tmp.name, "decode", "dump_json"],
+        ):
+            try:
+                r = subprocess.run(
+                    cmd, capture_output=True, text=True, errors="replace",
+                    check=False, timeout=LOOKUP_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"{cmd[0]} on {obj}: no answer within {LOOKUP_TIMEOUT}s") from None
+            except OSError as e:
+                raise RuntimeError(f"{cmd[0]} on {obj}: {e}") from None
+            if r.returncode != 0:
+                raise RuntimeError(f"{cmd[0]} on {obj} failed: {r.stderr.strip()}")
+        return json.loads(r.stdout)
+
+
+def read_fnodes(pool, objects):
+    """Each dirfrag object's fnode_t (its omap header), decoded; in `objects` order."""
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return list(ex.map(lambda o: _read_fnode(pool, o), objects))
+
+
+def estimate(fnodes, depth):
+    """How many entries a `dump tree` at `depth` would print, and roughly how big.
+
+    At depth 1 the dump also holds the subdirectories' entries; their count
+    isn't stored, so the recursive count stands in as an upper bound."""
+    entries = sum(f["fragstat"]["num_files"] + f["fragstat"]["num_subdirs"] for f in fnodes)
+    bound = False
+    if depth == 1 and sum(f["fragstat"]["num_subdirs"] for f in fnodes) > 0:
+        entries = sum(f["rstat"]["rfiles"] + f["rstat"]["rsubdirs"] for f in fnodes)
+        bound = True
+    return Estimate(len(fnodes), entries, bound, entries * BYTES_PER_ENTRY[depth])
+
+
+def check_size(rank_target, path, ino, pool, depth, max_entries):
+    """Size up the dump from the directory's fnodes; exit 3 if it is over the limit.
+
+    Reads only the metadata pool and `dirfrag ls`: nothing here dumps the cache."""
+    frags = mds_tell(rank_target, ["dirfrag", "ls", path], fatal=True)
+    est = estimate(read_fnodes(pool, [frag_object(ino, f) for f in frags]), depth)
+    if est.entries > max_entries:
+        print(
+            f"refusing: {path} has {'≤' if est.bound else ''}{est.entries} entries "
+            f"(~{est.est_bytes / 1e6:.0f} MB at depth {depth}), over --max-entries "
+            f"{max_entries}; raise it to dump anyway",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+    return est
 
 
 def main():
