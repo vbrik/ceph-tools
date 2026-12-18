@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -842,7 +843,8 @@ limitations:
     judged from their last written-out records: an xattr emptied since is
     missed, and the root can't be checked at all.
   - Even so, a dump of a busy MDS, or one in a bad state, is suspected (not
-    confirmed) to be able to crash it: use the live mode sparingly.
+    confirmed) to be able to crash it: use the live mode sparingly. The tool
+    dumps only a rank the monitors show up:active.
 
 exit codes: 0 report printed, 1 error, 2 usage, 3 refused by the size check
 """
@@ -909,8 +911,62 @@ def lookup_hosts(target, ids):
         return {cid: host for cid, host in ex.map(one, ids) if host}
 
 
-def _dump(target, path, ino, depth):
-    elements = mds_tell(target, ["dump", "tree", path, str(depth)])
+def rank_daemon(fs, rank):
+    """(name, gid, state) of the daemon holding `rank`, from the monitors
+    (`ceph fs dump`: no MDS is asked); ("none", 0, "failed") if none holds it;
+    None if the monitors can't be asked."""
+    try:
+        r = subprocess.run(
+            ["ceph", "fs", "dump", "--format=json"],
+            capture_output=True, text=True, check=False, timeout=MDS_TELL_TIMEOUT,
+        )
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        data = None
+    if data is None:
+        return None
+    for f in data.get("filesystems", []):
+        if f.get("mdsmap", {}).get("fs_name") == fs:
+            for d in f["mdsmap"].get("info", {}).values():
+                if d.get("rank") == rank and d.get("state") != "up:standby-replay":
+                    return d.get("name"), d.get("gid"), d.get("state")
+            return "none", 0, "failed"
+    return None
+
+
+def _warn_failover(fs, rank, before, elapsed):
+    """After a failed dump: say if the rank failed over, which suggests the dump crashed it."""
+    after = rank_daemon(fs, rank)
+    if before is None or after is None:
+        print(
+            f"WARNING: couldn't check whether rank {rank} failed over during the dump "
+            "(ceph fs dump failed): check `ceph fs status` before retrying",
+            file=sys.stderr,
+        )
+    elif after != before:
+        was, now = (f"{n} gid {g} {st}" for n, g, st in (before, after))
+        print(
+            f"WARNING: rank {rank} failed over during the dump (was {was}, now {now}): "
+            "the dump may have crashed the MDS. Do not retry; look for it in "
+            "`ceph crash ls-new` (reports can take minutes to arrive) and the MDS log",
+            file=sys.stderr,
+        )
+    elif elapsed >= MDS_TELL_TIMEOUT:
+        print(
+            f"WARNING: the MDS didn't answer the dump within {MDS_TELL_TIMEOUT}s and "
+            f"still holds rank {rank}: it may be hung, or have crashed without the "
+            "monitors noticing yet (that takes ~15 s). Check `ceph fs status` before retrying",
+            file=sys.stderr,
+        )
+
+
+def _dump(fs, rank, path, ino, depth, before):
+    """`dump tree` on the rank; on failure, check whether the rank failed over, and exit 1."""
+    start = time.monotonic()
+    elements = mds_tell(f"{fs}:{rank}", ["dump", "tree", path, str(depth)], fatal=False)
+    if elements is None:
+        _warn_failover(fs, rank, before, time.monotonic() - start)
+        sys.exit(1)
     try:
         return load_tree(elements, path, ino)
     except ValueError as e:
@@ -946,7 +1002,13 @@ def capture(args):
     ops = mds_tell(target, ["ops"], fatal=False)
     # Depth 0 writes out only the directory's own inode (just checked); its
     # entries come as names, which shows which inodes depth 1 would write out.
-    tree = _dump(target, path, ino, 0)
+    before = rank_daemon(fs, rank)  # to tell, if a dump fails, whether it took the MDS down
+    if before is None:
+        _refuse(f"can't tell whether rank {rank} is up:active (ceph fs dump failed); not dumping")
+    if before[2] != "up:active":
+        # Suspected: a dump of an MDS in a bad state can crash it.
+        _refuse(f"rank {rank} is {before[2]} ({before[0]}), not up:active; not dumping it")
+    tree = _dump(fs, rank, path, ino, 0, before)
     depth, notes = 0, []
     if args.depth == 1:
         try:
@@ -962,7 +1024,7 @@ def capture(args):
                 xattr_hint(),
             ]
         elif problems == []:
-            tree, depth = _dump(target, path, ino, 1), 1
+            tree, depth = _dump(fs, rank, path, ino, 1, before), 1
     report = Report(path, ino, target, depth, est, tree, ops, {}, notes)
     report.hosts = lookup_hosts(target, _shown_clients(report, args.sections))
     return report

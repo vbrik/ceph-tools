@@ -673,6 +673,8 @@ class CliTest(unittest.TestCase):
                 mock.patch.object(di, "get_active_ranks", return_value=[0, 1]), \
                 mock.patch.object(di, "mds_tell", side_effect=over.get("tell", self.tell)), \
                 mock.patch.object(di, "check_size", return_value=est) as cs, \
+                mock.patch.object(di, "rank_daemon", side_effect=over.get(
+                    "daemon", lambda fs, rank: ("default.mds-a", 7, "up:active"))), \
                 mock.patch.object(di, "path_to_dentry", return_value=over.get("dentry", _entry(INO_B))), \
                 mock.patch.object(di, "read_omap", side_effect=over.get("omap", lambda pool, wanted: {
                     (o, k): _entry(1) for o, ks in wanted.items() for k in ks})), \
@@ -710,6 +712,55 @@ class CliTest(unittest.TestCase):
             di.main([DIR_B])
         self.assertEqual(e.exception.code, 1)
         self.assertIn(f"ceph tell mds.default:0 dump tree {DIR_B} 0 failed: no answer within 30s", err.getvalue())
+        self.assertNotIn("may have crashed", err.getvalue())
+
+    def failed_dump(self, daemons, elapsed):
+        """main() where the dump fails after `elapsed` s and rank_daemon answers `daemons` in turn."""
+        def tell(target, args, fatal=True):
+            return None if args[:2] == ["dump", "tree"] else self.tell(target, args, fatal)
+
+        seen = iter(daemons)
+        clock = iter([100.0, 100.0 + elapsed])
+        with self.live(tell=tell, daemon=lambda fs, rank: next(seen)) as (out, err, _), \
+                mock.patch.object(di.time, "monotonic", side_effect=lambda: next(clock)), \
+                self.assertRaises(SystemExit) as e:
+            di.main([DIR_B])
+        self.assertEqual(e.exception.code, 1)
+        return " ".join(err.getvalue().split())
+
+    def test_rank_not_active_refused_before_any_dump(self):
+        for daemon, expect in (
+            (("default.mds-a", 7, "up:rejoin"), "rank 0 is up:rejoin (default.mds-a), not up:active"),
+            (("none", 0, "failed"), "rank 0 is failed (none), not up:active"),
+            (None, "can't tell whether rank 0 is up:active"),
+        ):
+            self.calls = []
+            with self.live(daemon=lambda fs, rank: daemon) as (out, err, _), self.assertRaises(SystemExit) as e:
+                di.main([DIR_B])
+            self.assertEqual(e.exception.code, 3)
+            self.assertEqual(self.dumps(), [])
+            self.assertIn(expect, err.getvalue())
+
+    def test_failover_during_dump_warns(self):
+        msg = self.failed_dump([("default.mds-a", 7, "up:active"), ("default.mds-b", 9, "up:replay")], 31)
+        self.assertIn("WARNING: rank 0 failed over during the dump", msg)
+        self.assertIn("default.mds-a gid 7 up:active, now default.mds-b gid 9 up:replay", msg)
+        self.assertIn("the dump may have crashed the MDS. Do not retry", msg)
+        self.assertIn("ceph crash ls-new", msg)
+
+    def test_timeout_without_failover_warns_hung(self):
+        msg = self.failed_dump([("default.mds-a", 7, "up:active")] * 2, 30.5)
+        self.assertIn("WARNING: the MDS didn't answer the dump", msg)
+        self.assertIn("ceph fs status", msg)
+        self.assertNotIn("failed over", msg)
+
+    def test_quick_error_without_failover_no_warning(self):
+        msg = self.failed_dump([("default.mds-a", 7, "up:active")] * 2, 0.2)
+        self.assertNotIn("WARNING", msg)
+
+    def test_unknown_daemon_state_says_so(self):
+        msg = self.failed_dump([("default.mds-a", 7, "up:active"), None], 31)
+        self.assertIn("couldn't check whether rank 0 failed over", msg)
 
     def dumps(self):
         return [c for c in self.calls if c[:2] == ["dump", "tree"]]
@@ -821,6 +872,28 @@ class CliTest(unittest.TestCase):
                     mock.patch("sys.stdout", new_callable=io.StringIO) as from_out:
                 self.assertEqual(di.main(["--from", d]), 0)
         self.assertEqual(from_out.getvalue(), live_out.getvalue())
+
+
+class RankDaemonTest(unittest.TestCase):
+    def test_reads_fs_dump(self):
+        dump = {"filesystems": [
+            {"mdsmap": {"fs_name": "other", "info": {"gid_1": {"rank": 0, "name": "x", "gid": 1, "state": "up:active"}}}},
+            {"mdsmap": {"fs_name": "default", "info": {
+                "gid_5": {"rank": 0, "name": "m0", "gid": 5, "state": "up:active"},
+                "gid_6": {"rank": 1, "name": "m1", "gid": 6, "state": "up:replay"},
+                "gid_8": {"rank": 1, "name": "m1-sr", "gid": 8, "state": "up:standby-replay"},
+            }}},
+        ]}
+        with mock.patch.object(di.subprocess, "run", return_value=completed(0, json.dumps(dump), "")) as r:
+            self.assertEqual(di.rank_daemon("default", 1), ("m1", 6, "up:replay"))
+            self.assertEqual(di.rank_daemon("default", 2), ("none", 0, "failed"))  # no daemon holds it
+        self.assertEqual(r.call_args.args[0], ["ceph", "fs", "dump", "--format=json"])
+
+    def test_failure_is_none(self):
+        with mock.patch.object(di.subprocess, "run", side_effect=subprocess.TimeoutExpired("ceph", 30)):
+            self.assertIsNone(di.rank_daemon("default", 0))
+        with mock.patch.object(di.subprocess, "run", return_value=completed(1, "", "EPERM")):
+            self.assertIsNone(di.rank_daemon("default", 0))
 
 
 class FsInfoTest(unittest.TestCase):

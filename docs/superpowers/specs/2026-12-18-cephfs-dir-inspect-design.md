@@ -372,3 +372,11 @@ v20.0.0. The pipeline gains a check before any dump:
 
 The user also suspects that dumps of a busy MDS, or one in a bad state, can
 crash it even without such xattrs; `--help` says so.
+
+If a dump fails, the tool compares the rank's daemon, gid and state from the
+monitors (`ceph fs dump`, taken just before the first dump) and warns that the
+dump may have crashed the MDS if the rank failed over; after a timeout with no
+failover it warns that the MDS may be hung, since the monitors notice a crash
+only after ~15 s of missed beacons.
+The same check refuses (exit 3) to dump a rank that isn't up:active, or whose
+state the monitors can't give.
