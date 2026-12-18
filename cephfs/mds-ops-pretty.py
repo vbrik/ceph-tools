@@ -343,6 +343,9 @@ def load_client_ls_cached(files, mds_rank, cache_ttl, cache_file, cache_dir):
     return clients, None
 
 
+# Must accompany --mds-dump-inode: the acknowledgement that it can crash the MDS.
+ACK_DUMP_INODE = "--yes-i-know-mds-dump-inode-may-cause-mds-crashes"
+
 # Appended to a path from an expired cache entry that rados couldn't re-confirm.
 STALE_MARK = " (stale)"
 
@@ -353,7 +356,8 @@ def _mds_inode_path(inode_hex, rank):
     Sees inodes not yet flushed to rados, but only on the rank that has the
     inode cached; any other rank (or an evicted inode) answers with a non-JSON
     error. Last resort: admin commands contend with client requests for the
-    MDS lock, and `dump inode` is reputed to occasionally crash the MDS.
+    MDS lock, and before Ceph v20 `dump inode` crashes the MDS on an inode
+    with an empty-valued xattr (see ACK_DUMP_INODE).
 
     Returns the path the MDS reports, or None on any failure or timeout."""
     r = _run_lookup(["ceph", "tell", f"mds.{rank}", "dump", "inode", inode_hex])
@@ -757,7 +761,20 @@ def main():
         action="store_true",
         help="Ask the op's MDS rank (`dump inode`) for inodes whose backtrace "
         "isn't in rados yet (e.g. recently created). Off by default: it loads "
-        "busy MDSs and is reputed to occasionally crash them",
+        f"busy MDSs and can crash them; needs {ACK_DUMP_INODE}",
+    )
+    inode_group.add_argument(
+        ACK_DUMP_INODE,
+        action="store_true",
+        help="Required with --mds-dump-inode. Before Ceph v20.0.0 (no Quincy, "
+        "Reef or Squid release has the fix), the MDS crashes on an assert "
+        "(ceph_assert(_raw) in buffer.cc) when `dump inode` reaches an inode "
+        'with an xattr that has an empty value, such as security.selinux="", '
+        "which is common on some filesystems. The crashed rank fails over, and its "
+        "recovery can take other busy ranks down with it. Upstream fix: commit "
+        "706eb26f560, tracker 68243. Even without such xattrs, frequent "
+        "`dump inode` queries, or ones to a busy MDS or one in a bad state, are "
+        "suspected (not confirmed) to be able to crash it",
     )
     inode_group.add_argument(
         "--mds-dump-inode-interval",
@@ -833,6 +850,10 @@ def main():
         args.op_type = args.client_ls.pop()
     if args.mds_dump_inode and args.no_resolve_inodes:
         ap.error("--mds-dump-inode has no effect with --no-resolve-inodes")
+    if args.mds_dump_inode and not args.yes_i_know_mds_dump_inode_may_cause_mds_crashes:
+        ap.error(f"--mds-dump-inode needs {ACK_DUMP_INODE}: see its --help")
+    if args.yes_i_know_mds_dump_inode_may_cause_mds_crashes and not args.mds_dump_inode:
+        ap.error(f"{ACK_DUMP_INODE} has no effect without --mds-dump-inode")
     if args.mds_dump_inode_interval < 0:
         ap.error("--mds-dump-inode-interval must be non-negative")
 
@@ -1021,7 +1042,8 @@ def main():
                 if not dump_rank_known
                 else ""
             )
-            + ", but `dump inode` loads the MDS and may crash it: use it sparingly)",
+            + ", but before Ceph v20 `dump inode` crashes the MDS on inodes with an "
+            f"empty-valued xattr: see {ACK_DUMP_INODE})",
             file=sys.stderr,
         )
     if any_stale:

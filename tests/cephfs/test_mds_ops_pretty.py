@@ -618,16 +618,37 @@ class JsonFileRankTest(unittest.TestCase):
         return rc, out.getvalue().splitlines()[1:]
 
     def test_mds_dump_inode_needs_rank(self):
-        rc, _ = self.main("--mds-dump-inode", "--no-inode-cache")
+        rc, _ = self.main("--mds-dump-inode", "--yes-i-know-mds-dump-inode-may-cause-mds-crashes", "--no-inode-cache")
         self.assertEqual(rc, 2)
         self.assertIn("needs --mds-rank", self.err)
         self.res.assert_not_called()
 
     def test_given_rank_shown_and_used_for_lookups(self):
-        rc, lines = self.main("--mds-rank", "1", "--mds-dump-inode", "--no-inode-cache")
+        rc, lines = self.main("--mds-rank", "1", "--mds-dump-inode", "--yes-i-know-mds-dump-inode-may-cause-mds-crashes", "--no-inode-cache")
         self.assertEqual(rc, 0)
         self.assertEqual(lines[0].split()[0], "1")
         self.assertEqual(self.res.call_args.args[1], 1)
+
+    def test_mds_dump_inode_needs_acknowledgement(self):
+        rc, _ = self.main("--mds-rank", "1", "--mds-dump-inode", "--no-inode-cache")
+        self.assertEqual(rc, 2)
+        self.assertIn("--mds-dump-inode needs --yes-i-know-mds-dump-inode-may-cause-mds-crashes", self.err)
+        self.res.assert_not_called()
+
+    def test_acknowledgement_alone_rejected(self):
+        rc, _ = self.main("--yes-i-know-mds-dump-inode-may-cause-mds-crashes", "--no-inode-cache")
+        self.assertEqual(rc, 2)
+        self.assertIn("has no effect without --mds-dump-inode", self.err)
+
+    def test_acknowledgement_help_explains_the_crash(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with mock.patch.object(sys, "argv", ["mds-ops-pretty.py", "--help"]):
+                with self.assertRaises(SystemExit):
+                    mop.main()
+        text = " ".join(out.getvalue().split())
+        self.assertIn("empty value", text)
+        self.assertIn('security.selinux=""', text)
+        self.assertIn("v20.0.0", text)
 
     def test_mds_dump_inode_conflicts_with_no_resolve(self):
         rc, _ = self.main("--mds-dump-inode", "--no-resolve-inodes")
@@ -640,7 +661,8 @@ class JsonFileRankTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self.err.count("1 inode(s) unresolved"), 1)
         self.assertIn("--mds-dump-inode asks the MDS", self.err)
-        self.assertIn("may crash it", self.err)
+        self.assertIn("crashes the MDS on inodes with an empty-valued xattr", self.err)
+        self.assertIn("--yes-i-know-mds-dump-inode-may-cause-mds-crashes", self.err)
         self.assertIn("with --mds-rank", self.err)  # a --json-file dump of unknown rank
 
     def test_no_mds_hint_when_resolved_or_already_used(self):
@@ -655,6 +677,7 @@ class JsonFileRankTest(unittest.TestCase):
                 "--mds-rank",
                 "0",
                 "--mds-dump-inode",
+                "--yes-i-know-mds-dump-inode-may-cause-mds-crashes",
                 "--no-inode-cache",
                 real_resolve=True,
             )
