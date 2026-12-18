@@ -348,8 +348,9 @@ COLUMNS = [
         "tinodes",
         "",
         NOW,
-        "inodes in the client's cache",
-        "opened_inodes[1], sent as u64 but signed",
+        "inodes in the client's cache; unreliable on kernel clients",
+        "opened_inodes[1], sent as u64 but signed; kernel clients leak decrements "
+        "(O_CREAT of an existing file, failed creates), so it drifts low, even below 0",
         ("OPENED_INODES",),
         lambda c: c["total_inodes"],
     ),
