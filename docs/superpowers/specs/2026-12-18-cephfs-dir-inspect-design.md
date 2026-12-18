@@ -1,6 +1,7 @@
 # cephfs-dir-inspect — design
 
-Date: 2026-12-18. Status: approved 2026-12-18.
+Date: 2026-12-18. Status: approved 2026-12-18; amended 2026-12-18 during
+planning (path → inode lookup, see Pipeline step 3).
 
 ## Purpose
 
@@ -93,6 +94,23 @@ Anti-goals, which would make it a failure even if it works:
   158 MB on rank 1 during the incident.
 - `dump tree` needs the path to be in that rank's cache ("root inode is not in
   cache" otherwise).
+- **No cheap MDS command maps a path to an inode number** (full 17.2.5 admin
+  command list checked; `dirfrag ls` and `get subtrees` don't return one),
+  but the size check needs it to name the dirfrag objects. The metadata pool
+  has it: a directory's dentry in its parent's dirfrag object (omap key
+  `<name>_head`) holds its inode record. Value layout (`CDir::_load_dentry`):
+  8-byte snapid, then a marker byte. `i`: a versioned envelope (1-byte
+  version, 1-byte compat, u32 length) holding, if version ≥ 2, the
+  alternate name (u32 length + bytes), then `InodeStore` (its own 6-byte
+  envelope), then `inode_t` (6-byte envelope) whose first field is the
+  inode number (u64 LE). `I`: the older form, `inode_t`'s envelope right
+  after the marker. `l`/`L`: a hard link (remote dentry). Verified: `22775`'s
+  entry in its parent gave `0x100b4b143ea` at byte 31. The local
+  `ceph-dencoder` (20.2.5) fails on the full 17.2.5 record, so read the
+  number by offset, not by decoding.
+- Which dirfrag holds a name depends on the parent's dir hash type
+  (`dir_layout.dl_dir_hash`); rather than reproduce it, try each of the
+  parent's dirfrag objects until one has the key.
 
 ## Terms
 
@@ -151,13 +169,21 @@ cephfs-dir-inspect --from DIR [--sections LIST]
 
 1. **Resolve DIR.** Inode → path with the shared backtrace lookup on the
    metadata pool (directory backtraces live there). A backtrace can be stale
-   after a rename; step 5 checks the dumped inode number against the request
+   after a rename; step 6 checks the dumped inode number against the request
    and fails on a mismatch.
 2. **Owning rank** (unless `--rank`). `get subtrees` on every active rank;
    among entries with `is_auth`, take the deepest whose `dir.path` is a
    prefix of the path (by component; `""` is the root). If the directory's
    own dirfrags are auth on different ranks, say so and ask for `--rank`.
-3. **Size check.** `dirfrag ls <path>` on that rank; read each dirfrag's omap
+3. **Path → inode** (path argument only):
+   walk from the root (`0x1`). For each component, `dirfrag ls <parent>` on
+   the owning rank (cheap; ancestors of a cached directory are cached), then
+   `rados getomapval <parent ino>.<frag> <name>_head` on each dirfrag object
+   until one has the key; read the inode number from the value (Evidence).
+   A missing key (not yet written out) or a hard link exits 1, suggesting
+   the inode argument. The dump's inode number is then checked as for an
+   inode argument.
+4. **Size check.** `dirfrag ls <path>` on that rank; read each dirfrag's omap
    header from the metadata pool and decode it (`ceph-dencoder type fnode_t`,
    run in parallel). Entries = Σ(`num_files` + `num_subdirs`). At depth 1
    with subdirectories, add the headers' recursive count
@@ -165,16 +191,16 @@ cephfs-dir-inspect --from DIR [--sections LIST]
    "≤". Estimated size = entries × (2 KB at depth 0, 6.5 KB at depth 1).
    Over `--max-entries`: print the estimate and the override, exit 3, and
    send no dump.
-4. **Ops in flight** on that rank (`ops`): cheap, and taken before the dump
+5. **Ops in flight** on that rank (`ops`): cheap, and taken before the dump
    so a stall in the dump does not lose it.
-5. **Dump.** `dump tree <path> <depth>` on that rank, with a timeout. Check
+6. **Dump.** `dump tree <path> <depth>` on that rank, with a timeout. Check
    the directory's inode number.
-6. **Client names.** `client ls id=<id>` for each client the output will
+7. **Client names.** `client ls id=<id>` for each client the output will
    show (one call per id, with a timeout; on failure show the raw id). Skip
    in `--from` mode unless saved.
-7. **Save** (`--save`): `tree.json`, `ops.json`, `clients.json`, and
+8. **Save** (`--save`): `tree.json`, `ops.json`, `clients.json`, and
    `meta.json` (path, inode, rank, depth, fs, estimate, capture time).
-8. **Analyse and print** (below).
+9. **Analyse and print** (below).
 
 Every `ceph tell` has a timeout: a stuck MDS must not hang the tool.
 
