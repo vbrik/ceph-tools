@@ -425,6 +425,23 @@ class PrintOpRowTest(unittest.TestCase):
         self.assertIn(f"  {flag}  ", row)
 
 
+class FmtDurTest(unittest.TestCase):
+    def test_units(self):
+        self.assertEqual(mop.fmt_dur(0.5), "500ms")
+        self.assertEqual(mop.fmt_dur(1.5), "1.500s")
+        self.assertEqual(mop.fmt_dur(61.25), "1m1s")
+        self.assertEqual(mop.fmt_dur(3599.4), "59m59s")
+        self.assertEqual(mop.fmt_dur(3600), "1h0m")
+        self.assertEqual(mop.fmt_dur(155361.9), "43h9m")
+        self.assertEqual(mop.fmt_dur(4294967295), "?")
+
+    def test_rounding_carries_into_next_unit(self):
+        self.assertEqual(mop.fmt_dur(0.9996), "1.000s")
+        self.assertEqual(mop.fmt_dur(59.9996), "1m0s")
+        self.assertEqual(mop.fmt_dur(119.6), "2m0s")
+        self.assertEqual(mop.fmt_dur(3599.6), "1h0m")
+
+
 class DescRegexTest(unittest.TestCase):
     def test_flags_between_timestamp_and_caller(self):
         m = mop.DESC_RE.match(

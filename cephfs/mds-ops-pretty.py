@@ -709,11 +709,15 @@ def extract_ops(data):
 def fmt_dur(secs):
     if secs >= 4294967295:  # 0xFFFFFFFF: Ceph sentinel for uninitialized age
         return "?"
-    if secs < 1.0:
+    # Pick the unit after rounding, so 59.9996 shows as 1m0s, not 60.000s.
+    if round(secs * 1000) < 1000:
         return f"{secs * 1000:.0f}ms"
-    if secs < 60:
+    if round(secs, 3) < 60:
         return f"{secs:.3f}s"
-    return f"{int(secs // 60)}m{secs % 60:.1f}s"
+    mins, s = divmod(round(secs), 60)
+    if mins < 60:
+        return f"{mins}m{s}s"
+    return f"{mins // 60}h{mins % 60}m"
 
 
 def fmt_cache_age(secs):
