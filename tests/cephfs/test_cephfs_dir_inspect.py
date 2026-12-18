@@ -200,3 +200,65 @@ class PlacementTest(unittest.TestCase):
         self.assertEqual(
             p["dirfrags"], [{"dirfrag": "0x100b4b36d8c", "dir_auth": "", "replicas": [], "dentries": 8}]
         )
+
+
+def fixture_report(depth=1, hosts=None):
+    if depth == 1:
+        tree, path, ino = di.load_tree(fixture("tree-depth1.json"), DIR_B), DIR_B, 0x100B4B36D8C
+        est = di.Estimate(frags=1, entries=10069, bound=False, est_bytes=10069 * 6500)
+    else:
+        tree, path, ino = di.load_tree(fixture("tree-depth0.json"), DIR_A), DIR_A, 0x100B4B143EA
+        est = di.Estimate(frags=8, entries=80130, bound=False, est_bytes=80130 * 2000)
+    return di.Report(
+        path=path, ino=ino, rank="default:0", depth=depth, estimate=est,
+        tree=tree, ops=fixture("ops-in-flight.json"), hosts=hosts or {},
+    )
+
+
+class RenderTest(unittest.TestCase):
+    def test_compress_names(self):
+        self.assertEqual(di.compress_names(["f3455", "f3454", "f3508", "f3507"]), "f3454…f3455, f3507…f3508")
+        self.assertEqual(di.compress_names([".ignore"]), ".ignore")
+        self.assertEqual(di.compress_names(["f9", "f10", "a", "f12"]), "a, f9…f10, f12")
+
+    def test_render_header(self):
+        first = di.render(fixture_report(), di.SECTIONS).splitlines()[0]
+        self.assertEqual(
+            first, "/d1/d2/d8/d9/d10/d11/d12 (0x100b4b36d8c)  rank default:0  1 dirfrag  10069 entries  ~65 MB (depth 1)"
+        )
+
+    def test_render_fixture_stuck_section(self):
+        out = di.render(fixture_report(), di.SECTIONS)
+        self.assertIn("STUCK    dirfrag *  freezingdir\n", out)
+        self.assertIn("unexplained: 4", out)
+        self.assertIn("f3454…f3455, f3507…f3508", out)
+        self.assertIn("created 2026-12-16 21:16:05 – 21:16:20 UTC", out)
+        self.assertIn("fragmentdir ops on rank default:0: mds.0:2 43h9m, mds.0:3 40h0m", out)
+        self.assertIn("waiting on this dir: 4 requests, oldest", out)
+        self.assertNotIn("leaked", out.lower())
+
+    def test_render_uses_hostnames(self):
+        out = di.render(fixture_report(hosts={1073945355: "n-gibyte-01"}), ("writers",))
+        self.assertIn("n-gibyte-01 (1073945355): f9959", out)
+
+    def test_render_empty_sections_say_none(self):
+        out = di.render(fixture_report(), ("caps",))
+        self.assertIn("\nCAPS     revoking: none   transitional locks: none\n", out)
+        r = fixture_report()
+        r.tree.children.clear()  # drops f9959, the one writer
+        self.assertIn("\nWRITERS  none\n", di.render(r, ("writers",)))
+
+    def test_render_only_requested_sections(self):
+        out = di.render(fixture_report(), ("writers",))
+        self.assertNotIn("STUCK", out)
+        self.assertIn("WRITERS", out)
+
+    def test_render_depth0_partial_note(self):
+        out = di.render(fixture_report(depth=0), ("stuck",))
+        self.assertIn("STUCK    dirfrag 001*  freezingdir\n  (depth 0: pins on child inodes not visible)", out)
+        self.assertIn("8 dirfrags  80130 entries", out)
+
+    def test_render_without_ops(self):
+        r = fixture_report()
+        r.ops = None
+        self.assertIn("ops unavailable", di.render(r, ("stuck",)))

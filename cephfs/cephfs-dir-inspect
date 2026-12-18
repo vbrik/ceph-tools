@@ -9,9 +9,11 @@ the directory, caps being revoked, transitional locks, and writers.
 Design: docs/superpowers/specs/2026-12-18-cephfs-dir-inspect-design.md
 """
 
+import re
+from collections import Counter
 from dataclasses import dataclass, field
 
-from mds_common import DESC_RE, INTERNAL_RE
+from mds_common import DESC_RE, INTERNAL_RE, fmt_dur
 
 # ---------------------------------------------------------------- analysis
 
@@ -285,6 +287,198 @@ def placement(tree):
             for f in d.get("dirfrags", [])
         ],
     }
+
+
+# ------------------------------------------------------------------ report
+
+SECTIONS = ("stuck", "caps", "writers", "placement", "clients")
+
+
+@dataclass
+class Estimate:
+    frags: int
+    entries: int
+    bound: bool  # entries is an upper bound (recursive counts)
+    est_bytes: int
+
+
+@dataclass
+class Report:
+    path: str
+    ino: int
+    rank: str  # the `ceph tell mds.<rank>` target, e.g. "default:0"
+    depth: int
+    estimate: Estimate | None
+    tree: Tree
+    ops: dict | None  # None: the ops dump failed
+    hosts: dict[int, str]  # client id -> hostname, where looked up
+
+
+_NUMBERED = re.compile(r"^(.*?)(\d+)$")
+
+
+def compress_names(names):
+    """Names without a trailing number first, then numbered ones in numeric order,
+    with runs of consecutive numbers collapsed: f1, f2, f3 -> f1…f3."""
+    numbered, plain = [], []
+    for n in set(names):
+        m = _NUMBERED.match(n)
+        (numbered.append((m[1], int(m[2]), n)) if m else plain.append(n))
+    groups = [[n] for n in sorted(plain)]
+    run = []
+    for prefix, num, name in sorted(numbered):
+        if run and (run[-1][0], run[-1][1] + 1) == (prefix, num):
+            run.append((prefix, num, name))
+        else:
+            if run:
+                groups.append([r[2] for r in run])
+            run = [(prefix, num, name)]
+    if run:
+        groups.append([r[2] for r in run])
+    return ", ".join(g[0] if len(g) == 1 else f"{g[0]}…{g[-1]}" for g in groups)
+
+
+def _when(stamp):
+    """`dump tree` time (2026-12-16T21:16:05.97+0000) to the second."""
+    return stamp[:19].replace("T", " ")
+
+
+def _span(first, last):
+    """"2026-12-16 21:16:05 – 21:16:20": the end's date only if it differs."""
+    a, b = _when(first), _when(last)
+    return f"{a} – {b[11:] if a[:10] == b[:10] else b}"
+
+
+# Dirfrag states not worth a word in the report.
+_ROUTINE_STATES = frozenset({"auth", "dirty", "complete"})
+
+
+def _client(report, cid):
+    host = report.hosts.get(cid)
+    return f"{host} ({cid})" if host else str(cid)
+
+
+def _header(r):
+    n = len(r.tree.dir.get("dirfrags", []))
+    line = f"{r.path or '/'} ({r.ino:#x})  rank {r.rank}  {n} dirfrag{'' if n == 1 else 's'}"
+    if r.estimate:
+        e = r.estimate
+        line += f"  {'≤' if e.bound else ''}{e.entries} entries  ~{e.est_bytes / 1e6:.0f} MB"
+    return line + f" (depth {r.depth})"
+
+
+def _stuck(r):
+    out = ["STUCK"]
+    frags = stuck_frags(r.tree, r.depth)
+    if not frags:
+        out.append("  no freezing or frozen dirfrags")
+    for f in frags:
+        frag = f.dirfrag.partition(".")[2] or "*"  # the inode is in the header
+        out.append(f"  dirfrag {frag}  {' '.join(s for s in f.states if s not in _ROUTINE_STATES)}")
+        if f.partial:
+            out.append("  (depth 0: pins on child inodes not visible)")
+        line = f"  blocking pins: {f.inode_pins} on child inodes, {f.dentry_pins} on dentries"
+        if f.extra_own_pins > 0:
+            line += f", {f.extra_own_pins} on the dirfrag itself"
+        out.append(line)
+        unexplained = [p for p in f.pins if not p.owners]
+        out.append(f"  unexplained: {len(unexplained)}   {compress_names([p.name for p in unexplained])}".rstrip())
+        born = sorted(p.btime for p in unexplained if p.btime)
+        if born:
+            out.append(f"    created {_span(born[0], born[-1])} UTC")
+        for p in f.pins:
+            if p.owners:
+                out.append(f"  held: {p.name} ({p.kind}): {', '.join(p.owners)}")
+    if r.ops is None:
+        out.append("  ops unavailable: waiting requests not shown")
+        return out
+    waiting = waiting_requests(r.ops, r.ino)
+    if waiting:
+        oldest = max(w.age for w in waiting)
+        out.append(f"  waiting on this dir: {len(waiting)} requests, oldest {fmt_dur(oldest)}")
+        actions = Counter(w.action for w in waiting)
+        clients = sorted({_client(r, w.client) for w in waiting})
+        out.append(
+            "    " + ", ".join(f"{a} ×{n}" for a, n in actions.most_common()) + "   " + ", ".join(clients)
+        )
+    else:
+        out.append("  waiting on this dir: none")
+    frag_ops = fragmentdir_ops(r.ops)
+    if frag_ops:
+        out.append(
+            f"  fragmentdir ops on rank {r.rank}: "
+            + ", ".join(f"{reqid} {fmt_dur(age)}" for reqid, age in frag_ops)
+        )
+    return out
+
+
+def _caps(r):
+    out = ["CAPS"]
+    revoking = [
+        (cid, name, bits)
+        for cid, c in sorted(caps_by_client(r.tree).items())
+        for name, bits in c.revoking
+    ]
+    out.append("  revoking: " + ("none" if not revoking else ""))
+    for cid, name, bits in revoking:
+        out.append(f"    {_client(r, cid)}  {name}  {' '.join(sorted(bits))}")
+    locks = transitional_locks(r.tree)
+    if not revoking and not locks:
+        return ["CAPS", "  revoking: none   transitional locks: none"]
+    out.append("  transitional locks: " + ("none" if not locks else ""))
+    for name, lock, state, gather in locks:
+        out.append(f"    {name}  {lock} {state}" + (f"  waiting on ranks {gather}" if gather else ""))
+    return [line.rstrip() for line in out]
+
+
+def _writers(r):
+    w = writers(r.tree)
+    return ["WRITERS"] + (
+        [f"  {_client(r, cid)}: {compress_names(names)}" for cid, names in sorted(w.items())]
+        or ["  none"]
+    )
+
+
+def _placement(r):
+    p = placement(r.tree)
+    out = [
+        "PLACEMENT",
+        f"  export_pin {p['export_pin']}, ephemeral distributed {p['ephemeral_distributed']}, "
+        f"random {p['ephemeral_random']}",
+    ]
+    for f in p["dirfrags"]:
+        out.append(
+            f"  {f['dirfrag']}  dir_auth {f['dir_auth'] or 'inherited'}  "
+            f"replicas {f['replicas'] or 'none'}  {f['dentries']} cached dentries"
+        )
+    return out
+
+
+def _clients(r):
+    c = caps_by_client(r.tree)
+    return ["CLIENTS"] + (
+        [
+            f"  {_client(r, cid)}: caps on {cc.inodes} inodes, wants more on {cc.wanted}"
+            for cid, cc in sorted(c.items(), key=lambda kv: -kv[1].inodes)
+        ]
+        or ["  none"]
+    )
+
+
+_RENDER = {"stuck": _stuck, "caps": _caps, "writers": _writers, "placement": _placement, "clients": _clients}
+
+
+def _block(lines):
+    """A section: its first line of content goes on the header line."""
+    head, *body = lines
+    if body:
+        head = f"{head:<8} {body.pop(0).strip()}"
+    return "\n".join([head] + body)
+
+
+def render(report, sections):
+    blocks = [_block(_RENDER[s](report)) for s in SECTIONS if s in sections]
+    return "\n\n".join([_header(report)] + blocks) + "\n"
 
 
 def main():
