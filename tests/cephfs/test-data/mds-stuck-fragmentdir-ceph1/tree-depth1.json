@@ -1,0 +1,2102 @@
+[
+ {
+  "ino": 1102543791426,
+  "rdev": 0,
+  "ctime": "2026-12-16T21:16:11.116826+0000",
+  "btime": "2026-12-16T21:16:10.707827+0000",
+  "mode": 33188,
+  "uid": 1003,
+  "gid": 1004,
+  "nlink": 1,
+  "dir_layout": {
+   "dir_hash": 0,
+   "unused1": 0,
+   "unused2": 0,
+   "unused3": 0
+  },
+  "layout": {
+   "stripe_unit": 4194304,
+   "stripe_count": 1,
+   "object_size": 4194304,
+   "pool_id": 27,
+   "pool_ns": ""
+  },
+  "old_pools": [
+   20
+  ],
+  "size": 680440,
+  "truncate_seq": 1,
+  "truncate_size": 18446744073709551615,
+  "truncate_from": 0,
+  "truncate_pending": 0,
+  "mtime": "2026-12-16T21:16:11.116826+0000",
+  "atime": "2026-12-16T21:16:10.707827+0000",
+  "time_warp_seq": 0,
+  "change_attr": 85,
+  "export_pin": -1,
+  "export_ephemeral_random_pin": 0,
+  "export_ephemeral_distributed_pin": false,
+  "client_ranges": [],
+  "dirstat": {
+   "version": 0,
+   "mtime": "0.000000",
+   "num_files": 0,
+   "num_subdirs": 0,
+   "change_attr": 0
+  },
+  "rstat": {
+   "version": 0,
+   "rbytes": 680440,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:11.116826+0000"
+  },
+  "accounted_rstat": {
+   "version": 0,
+   "rbytes": 680440,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:11.116826+0000"
+  },
+  "version": 19082,
+  "file_data_version": 0,
+  "xattr_version": 1,
+  "backtrace_version": 18810,
+  "stray_prior_path": "",
+  "max_size_ever": 0,
+  "quota": {
+   "max_bytes": 0,
+   "max_files": 0
+  },
+  "last_scrub_stamp": "0.000000",
+  "last_scrub_version": 0,
+  "symlink": "",
+  "xattrs": [],
+  "dirfragtree": {
+   "splits": []
+  },
+  "old_inodes": [],
+  "oldest_snap": 18446744073709551614,
+  "damage_flags": 0,
+  "is_auth": true,
+  "auth_state": {
+   "replicas": {}
+  },
+  "replica_state": {
+   "authority": [
+    0,
+    -2
+   ],
+   "replica_nonce": 0
+  },
+  "auth_pins": 0,
+  "is_frozen": false,
+  "is_freezing": true,
+  "pins": {
+   "caps": 1,
+   "dirtyparent": 0,
+   "dirty": 0,
+   "authpin": 0
+  },
+  "nref": 1,
+  "versionlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "authlock": {},
+  "linklock": {},
+  "dirfragtreelock": {},
+  "filelock": {},
+  "xattrlock": {},
+  "snaplock": {},
+  "nestlock": {},
+  "flocklock": {},
+  "policylock": {},
+  "states": [
+   "auth"
+  ],
+  "client_caps": [
+   {
+    "client_id": 881111256,
+    "pending": "pAsLsXsFscr",
+    "issued": "pAsLsXsFscr",
+    "wanted": "-",
+    "last_sent": 4
+   },
+   {
+    "client_id": 903404585,
+    "pending": "pAsLsXsFscr",
+    "issued": "pAsLsXsFscr",
+    "wanted": "-",
+    "last_sent": 1
+   },
+   {
+    "client_id": 955284526,
+    "pending": "pAsLsXsFscr",
+    "issued": "pAsLsXsFscr",
+    "wanted": "-",
+    "last_sent": 3
+   }
+  ],
+  "loner": -1,
+  "want_loner": -1,
+  "mds_caps_wanted": [],
+  "dirfrags": []
+ },
+ {
+  "ino": 1102543791408,
+  "rdev": 0,
+  "ctime": "2026-12-16T21:16:06.222834+0000",
+  "btime": "2026-12-16T21:16:05.972835+0000",
+  "mode": 33188,
+  "uid": 1003,
+  "gid": 1004,
+  "nlink": 1,
+  "dir_layout": {
+   "dir_hash": 0,
+   "unused1": 0,
+   "unused2": 0,
+   "unused3": 0
+  },
+  "layout": {
+   "stripe_unit": 4194304,
+   "stripe_count": 1,
+   "object_size": 4194304,
+   "pool_id": 27,
+   "pool_ns": ""
+  },
+  "old_pools": [
+   20
+  ],
+  "size": 675780,
+  "truncate_seq": 1,
+  "truncate_size": 18446744073709551615,
+  "truncate_from": 0,
+  "truncate_pending": 0,
+  "mtime": "2026-12-16T21:16:06.222834+0000",
+  "atime": "2026-12-16T21:16:05.972835+0000",
+  "time_warp_seq": 0,
+  "change_attr": 84,
+  "export_pin": -1,
+  "export_ephemeral_random_pin": 0,
+  "export_ephemeral_distributed_pin": false,
+  "client_ranges": [],
+  "dirstat": {
+   "version": 0,
+   "mtime": "0.000000",
+   "num_files": 0,
+   "num_subdirs": 0,
+   "change_attr": 0
+  },
+  "rstat": {
+   "version": 0,
+   "rbytes": 675780,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:06.222834+0000"
+  },
+  "accounted_rstat": {
+   "version": 0,
+   "rbytes": 675780,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:06.222834+0000"
+  },
+  "version": 19300,
+  "file_data_version": 0,
+  "xattr_version": 1,
+  "backtrace_version": 18732,
+  "stray_prior_path": "",
+  "max_size_ever": 0,
+  "quota": {
+   "max_bytes": 0,
+   "max_files": 0
+  },
+  "last_scrub_stamp": "0.000000",
+  "last_scrub_version": 0,
+  "symlink": "",
+  "xattrs": [],
+  "dirfragtree": {
+   "splits": []
+  },
+  "old_inodes": [],
+  "oldest_snap": 18446744073709551614,
+  "damage_flags": 0,
+  "is_auth": true,
+  "auth_state": {
+   "replicas": {}
+  },
+  "replica_state": {
+   "authority": [
+    0,
+    -2
+   ],
+   "replica_nonce": 0
+  },
+  "auth_pins": 1,
+  "is_frozen": false,
+  "is_freezing": true,
+  "pins": {
+   "ptrwaiter": 0,
+   "lock": 0,
+   "caps": 0,
+   "dirtyrstat": 0,
+   "dirtyparent": 0,
+   "dirty": 0,
+   "authpin": 1
+  },
+  "nref": 1,
+  "versionlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "authlock": {},
+  "linklock": {},
+  "dirfragtreelock": {},
+  "filelock": {},
+  "xattrlock": {},
+  "snaplock": {},
+  "nestlock": {},
+  "flocklock": {},
+  "policylock": {},
+  "states": [
+   "auth"
+  ],
+  "client_caps": [],
+  "loner": -1,
+  "want_loner": -1,
+  "mds_caps_wanted": [],
+  "dirfrags": []
+ },
+ {
+  "ino": 1102543791461,
+  "rdev": 0,
+  "ctime": "2026-12-16T21:16:20.912811+0000",
+  "btime": "2026-12-16T21:16:20.479812+0000",
+  "mode": 33188,
+  "uid": 1003,
+  "gid": 1004,
+  "nlink": 1,
+  "dir_layout": {
+   "dir_hash": 0,
+   "unused1": 0,
+   "unused2": 0,
+   "unused3": 0
+  },
+  "layout": {
+   "stripe_unit": 4194304,
+   "stripe_count": 1,
+   "object_size": 4194304,
+   "pool_id": 27,
+   "pool_ns": ""
+  },
+  "old_pools": [
+   20
+  ],
+  "size": 686659,
+  "truncate_seq": 1,
+  "truncate_size": 18446744073709551615,
+  "truncate_from": 0,
+  "truncate_pending": 0,
+  "mtime": "2026-12-16T21:16:20.912811+0000",
+  "atime": "2026-12-16T21:16:20.479812+0000",
+  "time_warp_seq": 0,
+  "change_attr": 85,
+  "export_pin": -1,
+  "export_ephemeral_random_pin": 0,
+  "export_ephemeral_distributed_pin": false,
+  "client_ranges": [],
+  "dirstat": {
+   "version": 0,
+   "mtime": "0.000000",
+   "num_files": 0,
+   "num_subdirs": 0,
+   "change_attr": 0
+  },
+  "rstat": {
+   "version": 0,
+   "rbytes": 686659,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:20.912811+0000"
+  },
+  "accounted_rstat": {
+   "version": 0,
+   "rbytes": 686659,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:20.912811+0000"
+  },
+  "version": 19280,
+  "file_data_version": 0,
+  "xattr_version": 1,
+  "backtrace_version": 19000,
+  "stray_prior_path": "",
+  "max_size_ever": 0,
+  "quota": {
+   "max_bytes": 0,
+   "max_files": 0
+  },
+  "last_scrub_stamp": "0.000000",
+  "last_scrub_version": 0,
+  "symlink": "",
+  "xattrs": [],
+  "dirfragtree": {
+   "splits": []
+  },
+  "old_inodes": [],
+  "oldest_snap": 18446744073709551614,
+  "damage_flags": 0,
+  "is_auth": true,
+  "auth_state": {
+   "replicas": {}
+  },
+  "replica_state": {
+   "authority": [
+    0,
+    -2
+   ],
+   "replica_nonce": 0
+  },
+  "auth_pins": 1,
+  "is_frozen": false,
+  "is_freezing": true,
+  "pins": {
+   "ptrwaiter": 0,
+   "lock": 0,
+   "caps": 0,
+   "dirtyrstat": 0,
+   "dirtyparent": 0,
+   "dirty": 0,
+   "authpin": 1
+  },
+  "nref": 1,
+  "versionlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "authlock": {},
+  "linklock": {},
+  "dirfragtreelock": {},
+  "filelock": {},
+  "xattrlock": {},
+  "snaplock": {},
+  "nestlock": {},
+  "flocklock": {},
+  "policylock": {},
+  "states": [
+   "auth"
+  ],
+  "client_caps": [],
+  "loner": -1,
+  "want_loner": -1,
+  "mds_caps_wanted": [],
+  "dirfrags": []
+ },
+ {
+  "ino": 1102543791463,
+  "rdev": 0,
+  "ctime": "2026-12-16T21:16:21.348810+0000",
+  "btime": "2026-12-16T21:16:21.162810+0000",
+  "mode": 33188,
+  "uid": 1003,
+  "gid": 1004,
+  "nlink": 1,
+  "dir_layout": {
+   "dir_hash": 0,
+   "unused1": 0,
+   "unused2": 0,
+   "unused3": 0
+  },
+  "layout": {
+   "stripe_unit": 4194304,
+   "stripe_count": 1,
+   "object_size": 4194304,
+   "pool_id": 27,
+   "pool_ns": ""
+  },
+  "old_pools": [
+   20
+  ],
+  "size": 630024,
+  "truncate_seq": 1,
+  "truncate_size": 18446744073709551615,
+  "truncate_from": 0,
+  "truncate_pending": 0,
+  "mtime": "2026-12-16T21:16:21.348810+0000",
+  "atime": "2026-12-16T21:16:21.162810+0000",
+  "time_warp_seq": 0,
+  "change_attr": 78,
+  "export_pin": -1,
+  "export_ephemeral_random_pin": 0,
+  "export_ephemeral_distributed_pin": false,
+  "client_ranges": [],
+  "dirstat": {
+   "version": 0,
+   "mtime": "0.000000",
+   "num_files": 0,
+   "num_subdirs": 0,
+   "change_attr": 0
+  },
+  "rstat": {
+   "version": 0,
+   "rbytes": 630024,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:21.348810+0000"
+  },
+  "accounted_rstat": {
+   "version": 0,
+   "rbytes": 630024,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:21.348810+0000"
+  },
+  "version": 19148,
+  "file_data_version": 0,
+  "xattr_version": 1,
+  "backtrace_version": 19004,
+  "stray_prior_path": "",
+  "max_size_ever": 0,
+  "quota": {
+   "max_bytes": 0,
+   "max_files": 0
+  },
+  "last_scrub_stamp": "0.000000",
+  "last_scrub_version": 0,
+  "symlink": "",
+  "xattrs": [],
+  "dirfragtree": {
+   "splits": []
+  },
+  "old_inodes": [],
+  "oldest_snap": 18446744073709551614,
+  "damage_flags": 0,
+  "is_auth": true,
+  "auth_state": {
+   "replicas": {}
+  },
+  "replica_state": {
+   "authority": [
+    0,
+    -2
+   ],
+   "replica_nonce": 0
+  },
+  "auth_pins": 0,
+  "is_frozen": false,
+  "is_freezing": true,
+  "pins": {
+   "caps": 1,
+   "dirtyparent": 0,
+   "dirty": 0,
+   "authpin": 0
+  },
+  "nref": 1,
+  "versionlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "authlock": {},
+  "linklock": {},
+  "dirfragtreelock": {},
+  "filelock": {},
+  "xattrlock": {},
+  "snaplock": {},
+  "nestlock": {},
+  "flocklock": {},
+  "policylock": {},
+  "states": [
+   "auth"
+  ],
+  "client_caps": [
+   {
+    "client_id": 881111256,
+    "pending": "pAsLsXsFscr",
+    "issued": "pAsLsXsFscr",
+    "wanted": "-",
+    "last_sent": 4
+   },
+   {
+    "client_id": 903404585,
+    "pending": "pAsLsXsFscr",
+    "issued": "pAsLsXsFscr",
+    "wanted": "-",
+    "last_sent": 1
+   },
+   {
+    "client_id": 955284526,
+    "pending": "pAsLsXsFscr",
+    "issued": "pAsLsXsFscr",
+    "wanted": "-",
+    "last_sent": 3
+   }
+  ],
+  "loner": -1,
+  "want_loner": -1,
+  "mds_caps_wanted": [],
+  "dirfrags": []
+ },
+ {
+  "ino": 1102543791407,
+  "rdev": 0,
+  "ctime": "2026-12-16T21:16:05.972835+0000",
+  "btime": "2026-12-16T21:16:05.699835+0000",
+  "mode": 33188,
+  "uid": 1003,
+  "gid": 1004,
+  "nlink": 1,
+  "dir_layout": {
+   "dir_hash": 0,
+   "unused1": 0,
+   "unused2": 0,
+   "unused3": 0
+  },
+  "layout": {
+   "stripe_unit": 4194304,
+   "stripe_count": 1,
+   "object_size": 4194304,
+   "pool_id": 27,
+   "pool_ns": ""
+  },
+  "old_pools": [
+   20
+  ],
+  "size": 681053,
+  "truncate_seq": 1,
+  "truncate_size": 18446744073709551615,
+  "truncate_from": 0,
+  "truncate_pending": 0,
+  "mtime": "2026-12-16T21:16:05.972835+0000",
+  "atime": "2026-12-16T21:16:05.699835+0000",
+  "time_warp_seq": 0,
+  "change_attr": 85,
+  "export_pin": -1,
+  "export_ephemeral_random_pin": 0,
+  "export_ephemeral_distributed_pin": false,
+  "client_ranges": [],
+  "dirstat": {
+   "version": 0,
+   "mtime": "0.000000",
+   "num_files": 0,
+   "num_subdirs": 0,
+   "change_attr": 0
+  },
+  "rstat": {
+   "version": 0,
+   "rbytes": 681053,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:05.972835+0000"
+  },
+  "accounted_rstat": {
+   "version": 0,
+   "rbytes": 681053,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:05.972835+0000"
+  },
+  "version": 18822,
+  "file_data_version": 0,
+  "xattr_version": 1,
+  "backtrace_version": 18730,
+  "stray_prior_path": "",
+  "max_size_ever": 0,
+  "quota": {
+   "max_bytes": 0,
+   "max_files": 0
+  },
+  "last_scrub_stamp": "0.000000",
+  "last_scrub_version": 0,
+  "symlink": "",
+  "xattrs": [],
+  "dirfragtree": {
+   "splits": []
+  },
+  "old_inodes": [],
+  "oldest_snap": 18446744073709551614,
+  "damage_flags": 0,
+  "is_auth": true,
+  "auth_state": {
+   "replicas": {}
+  },
+  "replica_state": {
+   "authority": [
+    0,
+    -2
+   ],
+   "replica_nonce": 0
+  },
+  "auth_pins": 0,
+  "is_frozen": false,
+  "is_freezing": true,
+  "pins": {
+   "caps": 1,
+   "dirtyparent": 0,
+   "dirty": 0,
+   "authpin": 0
+  },
+  "nref": 1,
+  "versionlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "authlock": {},
+  "linklock": {},
+  "dirfragtreelock": {},
+  "filelock": {},
+  "xattrlock": {},
+  "snaplock": {},
+  "nestlock": {},
+  "flocklock": {},
+  "policylock": {},
+  "states": [
+   "auth"
+  ],
+  "client_caps": [
+   {
+    "client_id": 881111256,
+    "pending": "pAsLsXsFscr",
+    "issued": "pAsLsXsFscr",
+    "wanted": "-",
+    "last_sent": 4
+   },
+   {
+    "client_id": 903404585,
+    "pending": "pAsLsXsFscr",
+    "issued": "pAsLsXsFscr",
+    "wanted": "-",
+    "last_sent": 1
+   },
+   {
+    "client_id": 955284526,
+    "pending": "pAsLsXsFscr",
+    "issued": "pAsLsXsFscr",
+    "wanted": "-",
+    "last_sent": 3
+   }
+  ],
+  "loner": -1,
+  "want_loner": -1,
+  "mds_caps_wanted": [],
+  "dirfrags": []
+ },
+ {
+  "ino": 1102543791462,
+  "rdev": 0,
+  "ctime": "2026-12-16T21:16:21.161810+0000",
+  "btime": "2026-12-16T21:16:20.912811+0000",
+  "mode": 33188,
+  "uid": 1003,
+  "gid": 1004,
+  "nlink": 1,
+  "dir_layout": {
+   "dir_hash": 0,
+   "unused1": 0,
+   "unused2": 0,
+   "unused3": 0
+  },
+  "layout": {
+   "stripe_unit": 4194304,
+   "stripe_count": 1,
+   "object_size": 4194304,
+   "pool_id": 27,
+   "pool_ns": ""
+  },
+  "old_pools": [
+   20
+  ],
+  "size": 681184,
+  "truncate_seq": 1,
+  "truncate_size": 18446744073709551615,
+  "truncate_from": 0,
+  "truncate_pending": 0,
+  "mtime": "2026-12-16T21:16:21.161810+0000",
+  "atime": "2026-12-16T21:16:20.912811+0000",
+  "time_warp_seq": 0,
+  "change_attr": 85,
+  "export_pin": -1,
+  "export_ephemeral_random_pin": 0,
+  "export_ephemeral_distributed_pin": false,
+  "client_ranges": [],
+  "dirstat": {
+   "version": 0,
+   "mtime": "0.000000",
+   "num_files": 0,
+   "num_subdirs": 0,
+   "change_attr": 0
+  },
+  "rstat": {
+   "version": 0,
+   "rbytes": 681184,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:21.161810+0000"
+  },
+  "accounted_rstat": {
+   "version": 0,
+   "rbytes": 681184,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:21.161810+0000"
+  },
+  "version": 19282,
+  "file_data_version": 0,
+  "xattr_version": 1,
+  "backtrace_version": 19002,
+  "stray_prior_path": "",
+  "max_size_ever": 0,
+  "quota": {
+   "max_bytes": 0,
+   "max_files": 0
+  },
+  "last_scrub_stamp": "0.000000",
+  "last_scrub_version": 0,
+  "symlink": "",
+  "xattrs": [],
+  "dirfragtree": {
+   "splits": []
+  },
+  "old_inodes": [],
+  "oldest_snap": 18446744073709551614,
+  "damage_flags": 0,
+  "is_auth": true,
+  "auth_state": {
+   "replicas": {}
+  },
+  "replica_state": {
+   "authority": [
+    0,
+    -2
+   ],
+   "replica_nonce": 0
+  },
+  "auth_pins": 1,
+  "is_frozen": false,
+  "is_freezing": true,
+  "pins": {
+   "ptrwaiter": 0,
+   "lock": 0,
+   "caps": 0,
+   "dirtyrstat": 0,
+   "dirtyparent": 0,
+   "dirty": 0,
+   "authpin": 1
+  },
+  "nref": 1,
+  "versionlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "authlock": {},
+  "linklock": {},
+  "dirfragtreelock": {},
+  "filelock": {},
+  "xattrlock": {},
+  "snaplock": {},
+  "nestlock": {},
+  "flocklock": {},
+  "policylock": {},
+  "states": [
+   "auth"
+  ],
+  "client_caps": [],
+  "loner": -1,
+  "want_loner": -1,
+  "mds_caps_wanted": [],
+  "dirfrags": []
+ },
+ {
+  "ino": 1102543911909,
+  "rdev": 0,
+  "ctime": "2026-12-17T01:14:58.179193+0000",
+  "btime": "2026-12-17T01:14:58.085193+0000",
+  "mode": 33188,
+  "uid": 1003,
+  "gid": 1004,
+  "nlink": 1,
+  "dir_layout": {
+   "dir_hash": 0,
+   "unused1": 0,
+   "unused2": 0,
+   "unused3": 0
+  },
+  "layout": {
+   "stripe_unit": 4194304,
+   "stripe_count": 1,
+   "object_size": 4194304,
+   "pool_id": 27,
+   "pool_ns": ""
+  },
+  "old_pools": [
+   20
+  ],
+  "size": 314845,
+  "truncate_seq": 1,
+  "truncate_size": 18446744073709551615,
+  "truncate_from": 0,
+  "truncate_pending": 0,
+  "mtime": "2026-12-17T01:14:58.179193+0000",
+  "atime": "2026-12-17T01:14:58.085193+0000",
+  "time_warp_seq": 0,
+  "change_attr": 40,
+  "export_pin": -1,
+  "export_ephemeral_random_pin": 0,
+  "export_ephemeral_distributed_pin": false,
+  "client_ranges": [
+   {
+    "client": 1073945355,
+    "byte range": {
+     "first": 0,
+     "last": 4194304
+    },
+    "follows": 21110
+   }
+  ],
+  "dirstat": {
+   "version": 0,
+   "mtime": "0.000000",
+   "num_files": 0,
+   "num_subdirs": 0,
+   "change_attr": 0
+  },
+  "rstat": {
+   "version": 0,
+   "rbytes": 314845,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-17T01:14:58.179193+0000"
+  },
+  "accounted_rstat": {
+   "version": 0,
+   "rbytes": 314845,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-17T01:14:58.179193+0000"
+  },
+  "version": 55980,
+  "file_data_version": 0,
+  "xattr_version": 1,
+  "backtrace_version": 55836,
+  "stray_prior_path": "",
+  "max_size_ever": 0,
+  "quota": {
+   "max_bytes": 0,
+   "max_files": 0
+  },
+  "last_scrub_stamp": "0.000000",
+  "last_scrub_version": 0,
+  "symlink": "",
+  "xattrs": [],
+  "dirfragtree": {
+   "splits": []
+  },
+  "old_inodes": [],
+  "oldest_snap": 18446744073709551614,
+  "damage_flags": 0,
+  "is_auth": true,
+  "auth_state": {
+   "replicas": {}
+  },
+  "replica_state": {
+   "authority": [
+    0,
+    -2
+   ],
+   "replica_nonce": 0
+  },
+  "auth_pins": 0,
+  "is_frozen": false,
+  "is_freezing": true,
+  "pins": {
+   "ptrwaiter": 0,
+   "request": 0,
+   "lock": 0,
+   "caps": 1,
+   "dirtyparent": 1,
+   "dirty": 1,
+   "authpin": 0
+  },
+  "nref": 3,
+  "versionlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "authlock": {
+   "gather_set": [],
+   "state": "excl",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "linklock": {},
+  "dirfragtreelock": {},
+  "filelock": {
+   "gather_set": [],
+   "state": "excl",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "xattrlock": {
+   "gather_set": [],
+   "state": "excl",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "snaplock": {},
+  "nestlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "flocklock": {},
+  "policylock": {},
+  "states": [
+   "auth",
+   "dirty",
+   "dirtyparent",
+   "dirtypool"
+  ],
+  "client_caps": [
+   {
+    "client_id": 881111256,
+    "pending": "pLs",
+    "issued": "pLs",
+    "wanted": "-",
+    "last_sent": 4
+   },
+   {
+    "client_id": 903404585,
+    "pending": "pLs",
+    "issued": "pLs",
+    "wanted": "-",
+    "last_sent": 1
+   },
+   {
+    "client_id": 955284526,
+    "pending": "pLs",
+    "issued": "pLs",
+    "wanted": "-",
+    "last_sent": 3
+   },
+   {
+    "client_id": 1073945355,
+    "pending": "pAsxLsXsxFsxcrwb",
+    "issued": "pAsxLsXsxFsxcrwb",
+    "wanted": "pAsxXsxFxwb",
+    "last_sent": 2
+   }
+  ],
+  "loner": 1073945355,
+  "want_loner": 1073945355,
+  "mds_caps_wanted": [],
+  "dirfrags": []
+ },
+ {
+  "ino": 1102543791409,
+  "rdev": 0,
+  "ctime": "2026-12-16T21:16:06.441834+0000",
+  "btime": "2026-12-16T21:16:06.222834+0000",
+  "mode": 33188,
+  "uid": 1003,
+  "gid": 1004,
+  "nlink": 1,
+  "dir_layout": {
+   "dir_hash": 0,
+   "unused1": 0,
+   "unused2": 0,
+   "unused3": 0
+  },
+  "layout": {
+   "stripe_unit": 4194304,
+   "stripe_count": 1,
+   "object_size": 4194304,
+   "pool_id": 27,
+   "pool_ns": ""
+  },
+  "old_pools": [
+   20
+  ],
+  "size": 677236,
+  "truncate_seq": 1,
+  "truncate_size": 18446744073709551615,
+  "truncate_from": 0,
+  "truncate_pending": 0,
+  "mtime": "2026-12-16T21:16:06.441834+0000",
+  "atime": "2026-12-16T21:16:06.222834+0000",
+  "time_warp_seq": 0,
+  "change_attr": 84,
+  "export_pin": -1,
+  "export_ephemeral_random_pin": 0,
+  "export_ephemeral_distributed_pin": false,
+  "client_ranges": [],
+  "dirstat": {
+   "version": 0,
+   "mtime": "0.000000",
+   "num_files": 0,
+   "num_subdirs": 0,
+   "change_attr": 0
+  },
+  "rstat": {
+   "version": 0,
+   "rbytes": 677236,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:06.441834+0000"
+  },
+  "accounted_rstat": {
+   "version": 0,
+   "rbytes": 677236,
+   "rfiles": 1,
+   "rsubdirs": 0,
+   "rsnaps": 0,
+   "rctime": "2026-12-16T21:16:06.441834+0000"
+  },
+  "version": 19295,
+  "file_data_version": 0,
+  "xattr_version": 1,
+  "backtrace_version": 18734,
+  "stray_prior_path": "",
+  "max_size_ever": 0,
+  "quota": {
+   "max_bytes": 0,
+   "max_files": 0
+  },
+  "last_scrub_stamp": "0.000000",
+  "last_scrub_version": 0,
+  "symlink": "",
+  "xattrs": [],
+  "dirfragtree": {
+   "splits": []
+  },
+  "old_inodes": [],
+  "oldest_snap": 18446744073709551614,
+  "damage_flags": 0,
+  "is_auth": true,
+  "auth_state": {
+   "replicas": {}
+  },
+  "replica_state": {
+   "authority": [
+    0,
+    -2
+   ],
+   "replica_nonce": 0
+  },
+  "auth_pins": 1,
+  "is_frozen": false,
+  "is_freezing": true,
+  "pins": {
+   "ptrwaiter": 0,
+   "lock": 0,
+   "caps": 0,
+   "dirtyrstat": 0,
+   "dirtyparent": 0,
+   "dirty": 0,
+   "authpin": 1
+  },
+  "nref": 1,
+  "versionlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "authlock": {},
+  "linklock": {},
+  "dirfragtreelock": {},
+  "filelock": {},
+  "xattrlock": {},
+  "snaplock": {},
+  "nestlock": {},
+  "flocklock": {},
+  "policylock": {},
+  "states": [
+   "auth"
+  ],
+  "client_caps": [],
+  "loner": -1,
+  "want_loner": -1,
+  "mds_caps_wanted": [],
+  "dirfrags": []
+ },
+ {
+  "ino": 1102543285644,
+  "rdev": 0,
+  "ctime": "2026-12-17T01:15:06.271185+0000",
+  "btime": "2026-12-16T12:24:10.684702+0000",
+  "mode": 17901,
+  "uid": 1003,
+  "gid": 1004,
+  "nlink": 1,
+  "dir_layout": {
+   "dir_hash": 2,
+   "unused1": 0,
+   "unused2": 0,
+   "unused3": 0
+  },
+  "layout": {
+   "stripe_unit": 0,
+   "stripe_count": 0,
+   "object_size": 0,
+   "pool_id": -1,
+   "pool_ns": ""
+  },
+  "old_pools": [],
+  "size": 0,
+  "truncate_seq": 1,
+  "truncate_size": 18446744073709551615,
+  "truncate_from": 0,
+  "truncate_pending": 0,
+  "mtime": "2026-12-17T01:15:06.271185+0000",
+  "atime": "2026-12-16T12:24:10.684702+0000",
+  "time_warp_seq": 0,
+  "change_attr": 10069,
+  "export_pin": -1,
+  "export_ephemeral_random_pin": 0,
+  "export_ephemeral_distributed_pin": false,
+  "client_ranges": [],
+  "dirstat": {
+   "version": 0,
+   "mtime": "2026-12-17T01:15:06.271185+0000",
+   "num_files": 10069,
+   "num_subdirs": 0,
+   "change_attr": 10069
+  },
+  "rstat": {
+   "version": 2,
+   "rbytes": 2342195521,
+   "rfiles": 10069,
+   "rsubdirs": 1,
+   "rsnaps": 0,
+   "rctime": "2026-12-17T01:15:06.271185+0000"
+  },
+  "accounted_rstat": {
+   "version": 2,
+   "rbytes": 2342195521,
+   "rfiles": 10069,
+   "rsubdirs": 1,
+   "rsnaps": 0,
+   "rctime": "2026-12-17T01:15:06.271185+0000"
+  },
+  "version": 58824,
+  "file_data_version": 0,
+  "xattr_version": 1,
+  "backtrace_version": 1090,
+  "stray_prior_path": "",
+  "max_size_ever": 0,
+  "quota": {
+   "max_bytes": 0,
+   "max_files": 0
+  },
+  "last_scrub_stamp": "0.000000",
+  "last_scrub_version": 0,
+  "symlink": "",
+  "xattrs": [],
+  "dirfragtree": {
+   "splits": []
+  },
+  "old_inodes": [
+   {
+    "last": 21104,
+    "first": 21103,
+    "ino": 1102543285644,
+    "rdev": 0,
+    "ctime": "2026-12-16T21:16:23.561807+0000",
+    "btime": "2026-12-16T12:24:10.684702+0000",
+    "mode": 17901,
+    "uid": 1003,
+    "gid": 1004,
+    "nlink": 1,
+    "dir_layout": {
+     "dir_hash": 2,
+     "unused1": 0,
+     "unused2": 0,
+     "unused3": 0
+    },
+    "layout": {
+     "stripe_unit": 0,
+     "stripe_count": 0,
+     "object_size": 0,
+     "pool_id": -1,
+     "pool_ns": ""
+    },
+    "old_pools": [],
+    "size": 0,
+    "truncate_seq": 1,
+    "truncate_size": 18446744073709551615,
+    "truncate_from": 0,
+    "truncate_pending": 0,
+    "mtime": "2026-12-16T21:16:23.561807+0000",
+    "atime": "2026-12-16T12:24:10.684702+0000",
+    "time_warp_seq": 0,
+    "change_attr": 3520,
+    "export_pin": -1,
+    "export_ephemeral_random_pin": 0,
+    "export_ephemeral_distributed_pin": false,
+    "client_ranges": [],
+    "dirstat": {
+     "version": 0,
+     "mtime": "2026-12-16T21:16:23.561807+0000",
+     "num_files": 3520,
+     "num_subdirs": 0,
+     "change_attr": 3520
+    },
+    "rstat": {
+     "version": 2,
+     "rbytes": 2342195521,
+     "rfiles": 10069,
+     "rsubdirs": 1,
+     "rsnaps": 0,
+     "rctime": "2026-12-17T01:15:06.271185+0000"
+    },
+    "accounted_rstat": {
+     "version": 2,
+     "rbytes": 1375222255,
+     "rfiles": 3520,
+     "rsubdirs": 1,
+     "rsnaps": 0,
+     "rctime": "2026-12-16T21:16:23.725806+0000"
+    },
+    "version": 21577,
+    "file_data_version": 0,
+    "xattr_version": 1,
+    "backtrace_version": 1090,
+    "stray_prior_path": "",
+    "max_size_ever": 0,
+    "quota": {
+     "max_bytes": 0,
+     "max_files": 0
+    },
+    "last_scrub_stamp": "0.000000",
+    "last_scrub_version": 0,
+    "xattrs": {}
+   },
+   {
+    "last": 21106,
+    "first": 21105,
+    "ino": 1102543285644,
+    "rdev": 0,
+    "ctime": "2026-12-16T22:07:55.565382+0000",
+    "btime": "2026-12-16T12:24:10.684702+0000",
+    "mode": 17901,
+    "uid": 1003,
+    "gid": 1004,
+    "nlink": 1,
+    "dir_layout": {
+     "dir_hash": 2,
+     "unused1": 0,
+     "unused2": 0,
+     "unused3": 0
+    },
+    "layout": {
+     "stripe_unit": 0,
+     "stripe_count": 0,
+     "object_size": 0,
+     "pool_id": -1,
+     "pool_ns": ""
+    },
+    "old_pools": [],
+    "size": 0,
+    "truncate_seq": 1,
+    "truncate_size": 18446744073709551615,
+    "truncate_from": 0,
+    "truncate_pending": 0,
+    "mtime": "2026-12-16T22:07:55.565382+0000",
+    "atime": "2026-12-16T12:24:10.684702+0000",
+    "time_warp_seq": 0,
+    "change_attr": 3953,
+    "export_pin": -1,
+    "export_ephemeral_random_pin": 0,
+    "export_ephemeral_distributed_pin": false,
+    "client_ranges": [],
+    "dirstat": {
+     "version": 0,
+     "mtime": "2026-12-16T22:07:55.565382+0000",
+     "num_files": 3953,
+     "num_subdirs": 0,
+     "change_attr": 3953
+    },
+    "rstat": {
+     "version": 2,
+     "rbytes": 2342195521,
+     "rfiles": 10069,
+     "rsubdirs": 1,
+     "rsnaps": 0,
+     "rctime": "2026-12-17T01:15:06.271185+0000"
+    },
+    "accounted_rstat": {
+     "version": 2,
+     "rbytes": 1649606873,
+     "rfiles": 3953,
+     "rsubdirs": 1,
+     "rsnaps": 0,
+     "rctime": "2026-12-16T22:07:55.745381+0000"
+    },
+    "version": 23887,
+    "file_data_version": 0,
+    "xattr_version": 1,
+    "backtrace_version": 1090,
+    "stray_prior_path": "",
+    "max_size_ever": 0,
+    "quota": {
+     "max_bytes": 0,
+     "max_files": 0
+    },
+    "last_scrub_stamp": "0.000000",
+    "last_scrub_version": 0,
+    "xattrs": {}
+   },
+   {
+    "last": 21108,
+    "first": 21107,
+    "ino": 1102543285644,
+    "rdev": 0,
+    "ctime": "2026-12-16T23:41:51.171124+0000",
+    "btime": "2026-12-16T12:24:10.684702+0000",
+    "mode": 17901,
+    "uid": 1003,
+    "gid": 1004,
+    "nlink": 1,
+    "dir_layout": {
+     "dir_hash": 2,
+     "unused1": 0,
+     "unused2": 0,
+     "unused3": 0
+    },
+    "layout": {
+     "stripe_unit": 0,
+     "stripe_count": 0,
+     "object_size": 0,
+     "pool_id": -1,
+     "pool_ns": ""
+    },
+    "old_pools": [],
+    "size": 0,
+    "truncate_seq": 1,
+    "truncate_size": 18446744073709551615,
+    "truncate_from": 0,
+    "truncate_pending": 0,
+    "mtime": "2026-12-16T23:41:51.171124+0000",
+    "atime": "2026-12-16T12:24:10.684702+0000",
+    "time_warp_seq": 0,
+    "change_attr": 4817,
+    "export_pin": -1,
+    "export_ephemeral_random_pin": 0,
+    "export_ephemeral_distributed_pin": false,
+    "client_ranges": [],
+    "dirstat": {
+     "version": 0,
+     "mtime": "2026-12-16T23:41:51.171124+0000",
+     "num_files": 4817,
+     "num_subdirs": 0,
+     "change_attr": 4817
+    },
+    "rstat": {
+     "version": 2,
+     "rbytes": 2342195521,
+     "rfiles": 10069,
+     "rsubdirs": 1,
+     "rsnaps": 0,
+     "rctime": "2026-12-17T01:15:06.271185+0000"
+    },
+    "accounted_rstat": {
+     "version": 2,
+     "rbytes": 2105526661,
+     "rfiles": 4817,
+     "rsubdirs": 1,
+     "rsnaps": 0,
+     "rctime": "2026-12-16T23:41:51.326124+0000"
+    },
+    "version": 28419,
+    "file_data_version": 0,
+    "xattr_version": 1,
+    "backtrace_version": 1090,
+    "stray_prior_path": "",
+    "max_size_ever": 0,
+    "quota": {
+     "max_bytes": 0,
+     "max_files": 0
+    },
+    "last_scrub_stamp": "0.000000",
+    "last_scrub_version": 0,
+    "xattrs": {}
+   },
+   {
+    "last": 21110,
+    "first": 21109,
+    "ino": 1102543285644,
+    "rdev": 0,
+    "ctime": "2026-12-17T00:47:49.276409+0000",
+    "btime": "2026-12-16T12:24:10.684702+0000",
+    "mode": 17901,
+    "uid": 1003,
+    "gid": 1004,
+    "nlink": 1,
+    "dir_layout": {
+     "dir_hash": 2,
+     "unused1": 0,
+     "unused2": 0,
+     "unused3": 0
+    },
+    "layout": {
+     "stripe_unit": 0,
+     "stripe_count": 0,
+     "object_size": 0,
+     "pool_id": -1,
+     "pool_ns": ""
+    },
+    "old_pools": [],
+    "size": 0,
+    "truncate_seq": 1,
+    "truncate_size": 18446744073709551615,
+    "truncate_from": 0,
+    "truncate_pending": 0,
+    "mtime": "2026-12-17T00:47:49.276409+0000",
+    "atime": "2026-12-16T12:24:10.684702+0000",
+    "time_warp_seq": 0,
+    "change_attr": 9955,
+    "export_pin": -1,
+    "export_ephemeral_random_pin": 0,
+    "export_ephemeral_distributed_pin": false,
+    "client_ranges": [],
+    "dirstat": {
+     "version": 0,
+     "mtime": "2026-12-17T00:47:49.276409+0000",
+     "num_files": 9955,
+     "num_subdirs": 0,
+     "change_attr": 9955
+    },
+    "rstat": {
+     "version": 2,
+     "rbytes": 2342195521,
+     "rfiles": 10069,
+     "rsubdirs": 1,
+     "rsnaps": 0,
+     "rctime": "2026-12-17T01:15:06.271185+0000"
+    },
+    "accounted_rstat": {
+     "version": 2,
+     "rbytes": 2327391693,
+     "rfiles": 9955,
+     "rsubdirs": 1,
+     "rsnaps": 0,
+     "rctime": "2026-12-17T00:47:49.383409+0000"
+    },
+    "version": 58442,
+    "file_data_version": 0,
+    "xattr_version": 1,
+    "backtrace_version": 1090,
+    "stray_prior_path": "",
+    "max_size_ever": 0,
+    "quota": {
+     "max_bytes": 0,
+     "max_files": 0
+    },
+    "last_scrub_stamp": "0.000000",
+    "last_scrub_version": 0,
+    "xattrs": {}
+   }
+  ],
+  "oldest_snap": 21085,
+  "damage_flags": 0,
+  "is_auth": true,
+  "auth_state": {
+   "replicas": {}
+  },
+  "replica_state": {
+   "authority": [
+    0,
+    -2
+   ],
+   "replica_nonce": 0
+  },
+  "auth_pins": 0,
+  "is_frozen": false,
+  "is_freezing": false,
+  "pins": {
+   "dirtyscattered": 0,
+   "request": 0,
+   "lock": 0,
+   "dirfrag": 1,
+   "caps": 1,
+   "dirtyrstat": 0,
+   "dirty": 0,
+   "waiter": 0,
+   "authpin": 0
+  },
+  "nref": 2,
+  "versionlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "authlock": {},
+  "linklock": {},
+  "dirfragtreelock": {},
+  "filelock": {},
+  "xattrlock": {},
+  "snaplock": {},
+  "nestlock": {
+   "gather_set": [],
+   "state": "lock",
+   "is_leased": false,
+   "num_rdlocks": 0,
+   "num_wrlocks": 0,
+   "num_xlocks": 0,
+   "xlock_by": {}
+  },
+  "flocklock": {},
+  "policylock": {},
+  "states": [
+   "auth"
+  ],
+  "client_caps": [
+   {
+    "client_id": 881111256,
+    "pending": "pAsLsXsFs",
+    "issued": "pAsLsXsFs",
+    "wanted": "pAsLsXsFsxcral",
+    "last_sent": 41
+   },
+   {
+    "client_id": 955284526,
+    "pending": "pAsLsXsFs",
+    "issued": "pAsLsXsFs",
+    "wanted": "-",
+    "last_sent": 43
+   },
+   {
+    "client_id": 1009960680,
+    "pending": "pAsLsXsFs",
+    "issued": "pAsLsXsFs",
+    "wanted": "-",
+    "last_sent": 53
+   },
+   {
+    "client_id": 1045242126,
+    "pending": "pAsLsXsFs",
+    "issued": "pAsLsXsFs",
+    "wanted": "-",
+    "last_sent": 2
+   },
+   {
+    "client_id": 1054131085,
+    "pending": "pAsLsXs",
+    "issued": "pAsLsXs",
+    "wanted": "pAsLsXsFsxcral",
+    "last_sent": 1
+   },
+   {
+    "client_id": 1073945355,
+    "pending": "pAsLsXs",
+    "issued": "pAsLsXs",
+    "wanted": "pAsLsXsFsxcral",
+    "last_sent": 6557
+   }
+  ],
+  "loner": -1,
+  "want_loner": -1,
+  "mds_caps_wanted": [],
+  "dirfrags": [
+   {
+    "path": "/d1/d2/d8/d9/d10/d11/d12",
+    "dirfrag": "0x100b4b36d8c",
+    "snapid_first": 2,
+    "projected_version": "56191",
+    "version": "56191",
+    "committing_version": "55825",
+    "committed_version": "55825",
+    "is_rep": false,
+    "dir_auth": "",
+    "states": [
+     "auth",
+     "dirty",
+     "complete",
+     "freezingdir"
+    ],
+    "is_auth": true,
+    "auth_state": {
+     "replicas": {}
+    },
+    "replica_state": {
+     "authority": [
+      0,
+      -2
+     ],
+     "replica_nonce": 0
+    },
+    "auth_pins": 1,
+    "is_frozen": false,
+    "is_freezing": true,
+    "pins": {
+     "child": 1,
+     "dirty": 1,
+     "waiter": 1,
+     "authpin": 1
+    },
+    "nref": 4,
+    "dentries": [
+     {
+      "path": "d1/d2/d8/d9/d10/d11/d12/f3472",
+      "path_ino": 1,
+      "snap_first": 21103,
+      "snap_last": 18446744073709551614,
+      "is_primary": true,
+      "is_remote": false,
+      "is_null": false,
+      "is_new": false,
+      "inode": 1102543791426,
+      "remote_type": "",
+      "version": 19082,
+      "projected_version": 19082,
+      "auth_pins": 0,
+      "is_auth": true,
+      "auth_state": {
+       "replicas": {}
+      },
+      "replica_state": {
+       "authority": [
+        0,
+        -2
+       ],
+       "replica_nonce": 0
+      },
+      "is_frozen": false,
+      "is_freezing": true,
+      "pins": {
+       "fragmenting": 1,
+       "inodepin": 1,
+       "dirty": 0
+      },
+      "nref": 2,
+      "lock": {},
+      "versionlock": {
+       "gather_set": [],
+       "state": "lock",
+       "is_leased": false,
+       "num_rdlocks": 0,
+       "num_wrlocks": 0,
+       "num_xlocks": 0,
+       "xlock_by": {}
+      },
+      "states": [
+       "auth",
+       "fragmenting"
+      ]
+     },
+     {
+      "path": "d1/d2/d8/d9/d10/d11/d12/f3454",
+      "path_ino": 1,
+      "snap_first": 21103,
+      "snap_last": 18446744073709551614,
+      "is_primary": true,
+      "is_remote": false,
+      "is_null": false,
+      "is_new": false,
+      "inode": 1102543791408,
+      "remote_type": "",
+      "version": 19300,
+      "projected_version": 19300,
+      "auth_pins": 0,
+      "is_auth": true,
+      "auth_state": {
+       "replicas": {}
+      },
+      "replica_state": {
+       "authority": [
+        0,
+        -2
+       ],
+       "replica_nonce": 0
+      },
+      "is_frozen": false,
+      "is_freezing": true,
+      "pins": {
+       "fragmenting": 1,
+       "inodepin": 1,
+       "dirty": 0
+      },
+      "nref": 2,
+      "lock": {},
+      "versionlock": {
+       "gather_set": [],
+       "state": "lock",
+       "is_leased": false,
+       "num_rdlocks": 0,
+       "num_wrlocks": 0,
+       "num_xlocks": 0,
+       "xlock_by": {}
+      },
+      "states": [
+       "auth",
+       "fragmenting"
+      ]
+     },
+     {
+      "path": "d1/d2/d8/d9/d10/d11/d12/f3507",
+      "path_ino": 1,
+      "snap_first": 21103,
+      "snap_last": 18446744073709551614,
+      "is_primary": true,
+      "is_remote": false,
+      "is_null": false,
+      "is_new": false,
+      "inode": 1102543791461,
+      "remote_type": "",
+      "version": 19280,
+      "projected_version": 19280,
+      "auth_pins": 0,
+      "is_auth": true,
+      "auth_state": {
+       "replicas": {}
+      },
+      "replica_state": {
+       "authority": [
+        0,
+        -2
+       ],
+       "replica_nonce": 0
+      },
+      "is_frozen": false,
+      "is_freezing": true,
+      "pins": {
+       "fragmenting": 1,
+       "inodepin": 1,
+       "dirty": 0
+      },
+      "nref": 2,
+      "lock": {},
+      "versionlock": {
+       "gather_set": [],
+       "state": "lock",
+       "is_leased": false,
+       "num_rdlocks": 0,
+       "num_wrlocks": 0,
+       "num_xlocks": 0,
+       "xlock_by": {}
+      },
+      "states": [
+       "auth",
+       "fragmenting"
+      ]
+     },
+     {
+      "path": "d1/d2/d8/d9/d10/d11/d12/f3509",
+      "path_ino": 1,
+      "snap_first": 21103,
+      "snap_last": 18446744073709551614,
+      "is_primary": true,
+      "is_remote": false,
+      "is_null": false,
+      "is_new": false,
+      "inode": 1102543791463,
+      "remote_type": "",
+      "version": 19148,
+      "projected_version": 19148,
+      "auth_pins": 0,
+      "is_auth": true,
+      "auth_state": {
+       "replicas": {}
+      },
+      "replica_state": {
+       "authority": [
+        0,
+        -2
+       ],
+       "replica_nonce": 0
+      },
+      "is_frozen": false,
+      "is_freezing": true,
+      "pins": {
+       "fragmenting": 1,
+       "inodepin": 1,
+       "dirty": 0
+      },
+      "nref": 2,
+      "lock": {},
+      "versionlock": {
+       "gather_set": [],
+       "state": "lock",
+       "is_leased": false,
+       "num_rdlocks": 0,
+       "num_wrlocks": 0,
+       "num_xlocks": 0,
+       "xlock_by": {}
+      },
+      "states": [
+       "auth",
+       "fragmenting"
+      ]
+     },
+     {
+      "path": "d1/d2/d8/d9/d10/d11/d12/f3453",
+      "path_ino": 1,
+      "snap_first": 21103,
+      "snap_last": 18446744073709551614,
+      "is_primary": true,
+      "is_remote": false,
+      "is_null": false,
+      "is_new": false,
+      "inode": 1102543791407,
+      "remote_type": "",
+      "version": 18822,
+      "projected_version": 18822,
+      "auth_pins": 0,
+      "is_auth": true,
+      "auth_state": {
+       "replicas": {}
+      },
+      "replica_state": {
+       "authority": [
+        0,
+        -2
+       ],
+       "replica_nonce": 0
+      },
+      "is_frozen": false,
+      "is_freezing": true,
+      "pins": {
+       "fragmenting": 1,
+       "inodepin": 1,
+       "dirty": 0
+      },
+      "nref": 2,
+      "lock": {},
+      "versionlock": {
+       "gather_set": [],
+       "state": "lock",
+       "is_leased": false,
+       "num_rdlocks": 0,
+       "num_wrlocks": 0,
+       "num_xlocks": 0,
+       "xlock_by": {}
+      },
+      "states": [
+       "auth",
+       "fragmenting"
+      ]
+     },
+     {
+      "path": "d1/d2/d8/d9/d10/d11/d12/f3508",
+      "path_ino": 1,
+      "snap_first": 21103,
+      "snap_last": 18446744073709551614,
+      "is_primary": true,
+      "is_remote": false,
+      "is_null": false,
+      "is_new": false,
+      "inode": 1102543791462,
+      "remote_type": "",
+      "version": 19282,
+      "projected_version": 19282,
+      "auth_pins": 0,
+      "is_auth": true,
+      "auth_state": {
+       "replicas": {}
+      },
+      "replica_state": {
+       "authority": [
+        0,
+        -2
+       ],
+       "replica_nonce": 0
+      },
+      "is_frozen": false,
+      "is_freezing": true,
+      "pins": {
+       "fragmenting": 1,
+       "inodepin": 1,
+       "dirty": 0
+      },
+      "nref": 2,
+      "lock": {},
+      "versionlock": {
+       "gather_set": [],
+       "state": "lock",
+       "is_leased": false,
+       "num_rdlocks": 0,
+       "num_wrlocks": 0,
+       "num_xlocks": 0,
+       "xlock_by": {}
+      },
+      "states": [
+       "auth",
+       "fragmenting"
+      ]
+     },
+     {
+      "path": "d1/d2/d8/d9/d10/d11/d12/f9959",
+      "path_ino": 1,
+      "snap_first": 21111,
+      "snap_last": 18446744073709551614,
+      "is_primary": true,
+      "is_remote": false,
+      "is_null": false,
+      "is_new": false,
+      "inode": 1102543911909,
+      "remote_type": "",
+      "version": 55980,
+      "projected_version": 55980,
+      "auth_pins": 0,
+      "is_auth": true,
+      "auth_state": {
+       "replicas": {}
+      },
+      "replica_state": {
+       "authority": [
+        0,
+        -2
+       ],
+       "replica_nonce": 0
+      },
+      "is_frozen": false,
+      "is_freezing": true,
+      "pins": {
+       "request": 2,
+       "lock": 0,
+       "fragmenting": 1,
+       "inodepin": 1,
+       "dirty": 1,
+       "authpin": 0,
+       "clientlease": 0
+      },
+      "nref": 5,
+      "lock": {},
+      "versionlock": {
+       "gather_set": [],
+       "state": "lock",
+       "is_leased": false,
+       "num_rdlocks": 0,
+       "num_wrlocks": 0,
+       "num_xlocks": 0,
+       "xlock_by": {}
+      },
+      "states": [
+       "auth",
+       "dirty",
+       "fragmenting"
+      ]
+     },
+     {
+      "path": "d1/d2/d8/d9/d10/d11/d12/f3455",
+      "path_ino": 1,
+      "snap_first": 21103,
+      "snap_last": 18446744073709551614,
+      "is_primary": true,
+      "is_remote": false,
+      "is_null": false,
+      "is_new": false,
+      "inode": 1102543791409,
+      "remote_type": "",
+      "version": 19295,
+      "projected_version": 19295,
+      "auth_pins": 0,
+      "is_auth": true,
+      "auth_state": {
+       "replicas": {}
+      },
+      "replica_state": {
+       "authority": [
+        0,
+        -2
+       ],
+       "replica_nonce": 0
+      },
+      "is_frozen": false,
+      "is_freezing": true,
+      "pins": {
+       "fragmenting": 1,
+       "inodepin": 1,
+       "dirty": 0
+      },
+      "nref": 2,
+      "lock": {},
+      "versionlock": {
+       "gather_set": [],
+       "state": "lock",
+       "is_leased": false,
+       "num_rdlocks": 0,
+       "num_wrlocks": 0,
+       "num_xlocks": 0,
+       "xlock_by": {}
+      },
+      "states": [
+       "auth",
+       "fragmenting"
+      ]
+     }
+    ]
+   }
+  ]
+ }
+]

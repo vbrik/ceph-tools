@@ -1,0 +1,764 @@
+{
+ "ops": [
+  {
+   "description": "client_request(client.881111256:6179894549 lookup #0x100b4b36d8c/f9959 2026-12-17T12:46:59.349294+0000 caller_uid=1003, caller_gid=1003{1003,})",
+   "initiated_at": "2026-12-17T12:46:59.350841+0000",
+   "age": 102492.387037433,
+   "duration": 102492.387058787,
+   "type_data": {
+    "flag_point": "dispatched",
+    "reqid": "client.881111256:6179894549",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.881111256",
+     "tid": 6179894549
+    },
+    "events": [
+     {
+      "time": "2026-12-17T12:46:59.350841+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T12:46:59.350841+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T12:46:59.350841+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T12:46:59.350846+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T12:46:59.350853+0000",
+      "event": "dispatched"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.982009215:40959374 lookup #0x100b4b143ea/f079209 2026-12-16T22:05:53.549278+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-16T22:05:53.549899+0000",
+   "age": 155358.187978812,
+   "duration": 155358.188023132,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.982009215:40959374",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.982009215",
+     "tid": 40959374
+    },
+    "events": [
+     {
+      "time": "2026-12-16T22:05:53.549899+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-16T22:05:53.549899+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-16T22:05:53.549899+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-16T22:05:53.549905+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-16T22:05:55.839311+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-16T22:05:55.839330+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.881114105:286640564 lookup #0x100b4b143ea/.ignore 2026-12-17T05:24:35.608684+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-17T05:24:35.613906+0000",
+   "age": 129036.123972205,
+   "duration": 129036.124047244,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.881114105:286640564",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.881114105",
+     "tid": 286640564
+    },
+    "events": [
+     {
+      "time": "2026-12-17T05:24:35.613906+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T05:24:35.613906+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T05:24:35.613906+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T05:24:35.613908+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T05:24:35.616573+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-17T05:24:35.616628+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.881111605:364076229 lookup #0x100b4b143ea/f079219 2026-12-17T20:41:07.161018+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-17T20:41:07.162743+0000",
+   "age": 74044.575134913,
+   "duration": 74044.575235891,
+   "type_data": {
+    "flag_point": "dispatched",
+    "reqid": "client.881111605:364076229",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.881111605",
+     "tid": 364076229
+    },
+    "events": [
+     {
+      "time": "2026-12-17T20:41:07.162743+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T20:41:07.162744+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T20:41:07.162743+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T20:41:07.162747+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T20:41:07.162754+0000",
+      "event": "dispatched"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.982014097:33219646 lookup #0x100b4b143ea/f079237 2026-12-16T22:06:10.715121+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-16T22:06:10.716357+0000",
+   "age": 155341.021521075,
+   "duration": 155341.021642889,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.982014097:33219646",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.982014097",
+     "tid": 33219646
+    },
+    "events": [
+     {
+      "time": "2026-12-16T22:06:10.716357+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-16T22:06:10.716357+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-16T22:06:10.716357+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-16T22:06:10.716360+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-16T22:06:10.716367+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-16T22:06:10.716392+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.1073945355:526671 create #0x100b4b36d8c/f10069 2026-12-17T01:15:06.346185+0000 caller_uid=1003, caller_gid=1003{1003,})",
+   "initiated_at": "2026-12-17T01:15:06.347909+0000",
+   "age": 144005.389968644,
+   "duration": 144005.390115768,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.1073945355:526671",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.1073945355",
+     "tid": 526671
+    },
+    "events": [
+     {
+      "time": "2026-12-17T01:15:06.347909+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T01:15:06.347910+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T01:15:06.347909+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T01:15:06.347913+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T01:15:06.347920+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-17T01:15:06.347939+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.881111605:364046296 lookup #0x100b4b143ea/.ignore 2026-12-17T19:35:16.644043+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-17T19:35:16.666054+0000",
+   "age": 77995.071824267,
+   "duration": 77995.071996318,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.881111605:364046296",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.881111605",
+     "tid": 364046296
+    },
+    "events": [
+     {
+      "time": "2026-12-17T19:35:16.666054+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T19:35:16.666054+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T19:35:16.666054+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T19:35:16.666055+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T19:35:16.666132+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-17T19:35:16.666190+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.1054131085:1810171 create #0x100b4b36d8c/f0000 2026-12-18T14:26:06.290512+0000 caller_uid=1003, caller_gid=1003{1003,})",
+   "initiated_at": "2026-12-18T14:26:06.291597+0000",
+   "age": 10145.446280642,
+   "duration": 10145.44647683,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.1054131085:1810171",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.1054131085",
+     "tid": 1810171
+    },
+    "events": [
+     {
+      "time": "2026-12-18T14:26:06.291597+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-18T14:26:06.291598+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-18T14:26:06.291597+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-18T14:26:06.291600+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-18T14:26:06.291605+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-18T14:26:06.291659+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.1065427591:25828180 lookup #0x100b4b143ea/.ignore 2026-12-17T03:20:43.436455+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-17T03:20:43.437288+0000",
+   "age": 136468.300589601,
+   "duration": 136468.300810026,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.1065427591:25828180",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.1065427591",
+     "tid": 25828180
+    },
+    "events": [
+     {
+      "time": "2026-12-17T03:20:43.437288+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T03:20:43.437289+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T03:20:43.437288+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T03:20:43.437291+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T03:20:43.437295+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-17T03:20:43.437348+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.933769986:9371678823 lookup #0x100b4b143ea/f043508 2026-12-16T23:07:16.273328+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-16T23:07:16.273666+0000",
+   "age": 151675.464211673,
+   "duration": 151675.464457432,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.933769986:9371678823",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.933769986",
+     "tid": 9371678823
+    },
+    "events": [
+     {
+      "time": "2026-12-16T23:07:16.273666+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-16T23:07:16.273667+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-16T23:07:16.273666+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-16T23:07:16.273670+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-16T23:07:16.273676+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-16T23:07:16.273695+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.982009215:40959376 lookup #0x100b4b143ea/f079235 2026-12-16T22:05:55.323281+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-16T22:05:55.324030+0000",
+   "age": 155356.413847712,
+   "duration": 155356.414116829,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.982009215:40959376",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.982009215",
+     "tid": 40959376
+    },
+    "events": [
+     {
+      "time": "2026-12-16T22:05:55.324030+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-16T22:05:55.324031+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-16T22:05:55.324030+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-16T22:05:55.324038+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-16T22:05:55.841367+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-16T22:05:55.841388+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.1065427591:25852282 lookup #0x100b4b143ea/f079219 2026-12-17T03:45:29.257772+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-17T03:45:29.259766+0000",
+   "age": 134982.478112224,
+   "duration": 134982.478406409,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.1065427591:25852282",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.1065427591",
+     "tid": 25852282
+    },
+    "events": [
+     {
+      "time": "2026-12-17T03:45:29.259766+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T03:45:29.259766+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T03:45:29.259766+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T03:45:29.259770+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T03:45:29.259778+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-17T03:45:29.259832+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.981999431:42415316 lookup #0x100b4b143ea/f079188 2026-12-16T22:05:50.578790+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-16T22:05:50.580467+0000",
+   "age": 155361.157410877,
+   "duration": 155361.157729898,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.981999431:42415316",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.981999431",
+     "tid": 42415316
+    },
+    "events": [
+     {
+      "time": "2026-12-16T22:05:50.580467+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-16T22:05:50.580469+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-16T22:05:50.580467+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-16T22:05:50.580481+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-16T22:05:55.842014+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-16T22:05:55.842030+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "internal op fragmentdir:mds.0:2",
+   "initiated_at": "2026-12-16T22:05:55.808613+0000",
+   "age": 155355.929264994,
+   "duration": 155355.929604841,
+   "type_data": {
+    "flag_point": "dispatched",
+    "reqid": "mds.0:2",
+    "op_type": "internal_op",
+    "internal_op": 5376,
+    "op_name": "fragmentdir",
+    "events": [
+     {
+      "time": "2026-12-16T22:05:55.808613+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-16T22:05:55.808613+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-16T22:05:55.808613+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-16T22:05:55.808613+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-16T22:05:55.808613+0000",
+      "event": "dispatched"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.1065677095:22071985 lookup #0x100b4b143ea/.ignore 2026-12-17T00:24:56.314657+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-17T00:24:56.316649+0000",
+   "age": 147015.4212294,
+   "duration": 147015.421589343,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.1065677095:22071985",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.1065677095",
+     "tid": 22071985
+    },
+    "events": [
+     {
+      "time": "2026-12-17T00:24:56.316649+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T00:24:56.316649+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T00:24:56.316649+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T00:24:56.316650+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T00:24:56.316679+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-17T00:24:56.316716+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.955284526:194874266 lookup #0x100b4b36d8c/f9959 2026-12-17T10:27:55.215066+0000 caller_uid=1003, caller_gid=1003{1003,})",
+   "initiated_at": "2026-12-17T10:27:55.216251+0000",
+   "age": 110836.521626625,
+   "duration": 110836.522012315,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.955284526:194874266",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.955284526",
+     "tid": 194874266
+    },
+    "events": [
+     {
+      "time": "2026-12-17T10:27:55.216251+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T10:27:55.216252+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T10:27:55.216251+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T10:27:55.216254+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T10:27:55.216261+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-17T10:27:55.216285+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "internal op fragmentdir:mds.0:3",
+   "initiated_at": "2026-12-17T01:15:06.288199+0000",
+   "age": 144005.449679451,
+   "duration": 144005.450085401,
+   "type_data": {
+    "flag_point": "dispatched",
+    "reqid": "mds.0:3",
+    "op_type": "internal_op",
+    "internal_op": 5376,
+    "op_name": "fragmentdir",
+    "events": [
+     {
+      "time": "2026-12-17T01:15:06.288199+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-17T01:15:06.288199+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-17T01:15:06.288199+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-17T01:15:06.288199+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-17T01:15:06.288199+0000",
+      "event": "dispatched"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.981999431:42415343 lookup #0x100b4b143ea/f079218 2026-12-16T22:05:55.217804+0000 caller_uid=1001, caller_gid=1001{1002,1001,1005,})",
+   "initiated_at": "2026-12-16T22:05:55.219143+0000",
+   "age": 155356.518734582,
+   "duration": 155356.519160458,
+   "type_data": {
+    "flag_point": "failed to authpin, dir is being fragmented",
+    "reqid": "client.981999431:42415343",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.981999431",
+     "tid": 42415343
+    },
+    "events": [
+     {
+      "time": "2026-12-16T22:05:55.219143+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-16T22:05:55.219144+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-16T22:05:55.219143+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-16T22:05:55.219148+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-16T22:05:55.844135+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-16T22:05:55.844159+0000",
+      "event": "failed to authpin, dir is being fragmented"
+     }
+    ]
+   }
+  },
+  {
+   "description": "client_request(client.1054126935:4051949 create #0x100b4c91c66/f0000-2 2026-12-18T17:15:11.712639+0000 caller_uid=1008, caller_gid=1006{1002,1006,1007,})",
+   "initiated_at": "2026-12-18T17:15:11.713329+0000",
+   "age": 0.024548642,
+   "duration": 0.025003658,
+   "type_data": {
+    "flag_point": "failed to wrlock, waiting",
+    "reqid": "client.1054126935:4051949",
+    "op_type": "client_request",
+    "client_info": {
+     "client": "client.1054126935",
+     "tid": 4051949
+    },
+    "events": [
+     {
+      "time": "2026-12-18T17:15:11.713329+0000",
+      "event": "initiated"
+     },
+     {
+      "time": "2026-12-18T17:15:11.713330+0000",
+      "event": "throttled"
+     },
+     {
+      "time": "2026-12-18T17:15:11.713329+0000",
+      "event": "header_read"
+     },
+     {
+      "time": "2026-12-18T17:15:11.713331+0000",
+      "event": "all_read"
+     },
+     {
+      "time": "2026-12-18T17:15:11.713338+0000",
+      "event": "dispatched"
+     },
+     {
+      "time": "2026-12-18T17:15:11.713398+0000",
+      "event": "failed to wrlock, waiting"
+     }
+    ]
+   }
+  }
+ ],
+ "num_ops": 19
+}
