@@ -396,6 +396,35 @@ class PrintOpPathTest(unittest.TestCase):
         self.assertIsNone(self.res.call_args.args[1])
 
 
+class PrintOpRowTest(unittest.TestCase):
+    def row_for(self, description, flag):
+        op = {
+            "description": description,
+            "type_data": {"flag_point": flag, "op_type": "internal_op"},
+        }
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            mop.print_op(op, 0, {}, {}, make_cfg(), None, make_stats())
+        return out.getvalue()
+
+    def test_internal_op_gets_action_and_reqid(self):
+        row = self.row_for("internal op fragmentdir:mds.0:2", "dispatched")
+        self.assertNotIn("unparseable", row)
+        self.assertEqual(
+            row.split(),
+            ["0", "?", "0ms", "0ms", "internal_op", "fragmentdir", "dispatched",
+             "-", "-", "mds.0:2", "-", "-"],
+        )
+
+    def test_long_flag_point_not_truncated(self):
+        flag = "failed to authpin, dir is being fragmented"
+        row = self.row_for(
+            "client_request(client.7:1 lookup #0x10/f "
+            "2026-12-02T19:16:15.048+0000 caller_uid=1, caller_gid=2{})",
+            flag,
+        )
+        self.assertIn(f"  {flag}  ", row)
+
+
 class DescRegexTest(unittest.TestCase):
     def test_flags_between_timestamp_and_caller(self):
         m = mop.DESC_RE.match(

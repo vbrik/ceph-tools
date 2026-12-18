@@ -62,6 +62,10 @@ INODE_ARGS_RE = re.compile(r"#(0x[0-9a-f]+)(?:/(.+?)(?= #0x|$))?")
 #   client_request(client.X:N setxattr #0x20178cb0dd9 user.XrdCks.adler32 ...)
 XATTR_ACTIONS = frozenset({"setxattr", "rmxattr", "getvxattr"})
 
+# MDS-internal ops, e.g. "internal op fragmentdir:mds.0:2"; reqid is the
+# issuing rank and its op number.
+INTERNAL_RE = re.compile(r"^internal op (?P<action>\S+):(?P<reqid>mds\.\d+:\d+)$")
+
 # Column widths for fixed-width fields.
 _W_RANK = 4  # MDS rank, or "?" when the source dump's rank is unknown
 _W_TIME = 12  # HH:MM:SS.mmm
@@ -69,7 +73,7 @@ _W_DUR = 7  # e.g. 1.685s, 559ms
 _W_AGE = 7
 _W_TYPE = 14  # client_request
 _W_ACT = 10  # create, lookup, ...
-_W_FLAG = 20  # after stripping "submit entry: " prefix
+_W_FLAG = 20  # minimum; longer flag points are shown whole and push the row right
 _W_ID = 12  # uid/gid: wide enough for a username or group name
 _W_CLIENT = 40  # client_id (ip, short-hostname)
 _W_INODE = 14  # 0x + up to 12 hex digits
@@ -727,8 +731,7 @@ def fmt_cache_age(secs):
 
 
 def fmt_flag(flag):
-    flag = flag.removeprefix("submit entry: ")
-    return flag[:_W_FLAG]
+    return flag.removeprefix("submit entry: ")
 
 
 _rdns_cache = {}
@@ -753,7 +756,9 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     The path column is the op's inode resolved to a path (or "(unresolved)"),
     followed by "/name" for an entry in that directory, or " [xattr name]" for
     an xattr op; STALE_MARK follows a path from an expired cache entry. Ops
-    whose description doesn't parse get a raw fallback row."""
+    whose description doesn't parse get a raw fallback row. Internal ops have
+    no client, ids or inode: "-" fills those, and the client column shows the
+    issuing MDS's reqid."""
     rank_str = str(rank)
     desc = op.get("description", "")
     m = DESC_RE.match(desc)
@@ -769,6 +774,14 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     flag = td.get("flag_point", "?")
     op_type = td.get("op_type", "?")
 
+    if not m and (im := INTERNAL_RE.match(desc)):
+        print(
+            _row(
+                rank_str, time_str, dur_str, age_str, op_type, im["action"],
+                flag, "-", "-", im["reqid"], "-", "-",
+            )
+        )
+        return
     if not m:
         print(
             f"{rank_str:<{_W_RANK}}  {time_str:<{_W_TIME}}  {dur_str:>{_W_DUR}}  {age_str:>{_W_AGE}}"
@@ -819,17 +832,27 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
         path = args
 
     print(
-        f"{rank_str:<{_W_RANK}}"
-        f"  {time_str:<{_W_TIME}}"
-        f"  {dur_str:>{_W_DUR}}"
-        f"  {age_str:>{_W_AGE}}"
+        _row(
+            rank_str, time_str, dur_str, age_str, op_type, action, flag,
+            uid_str, gid_str, f"{client_id} ({ip}, {hostname})", inode_str, path,
+        )
+    )
+
+
+def _row(rank, time, dur, age, op_type, action, flag, uid, gid, client, inode, path):
+    """One op row, aligned under HEADER."""
+    return (
+        f"{rank:<{_W_RANK}}"
+        f"  {time:<{_W_TIME}}"
+        f"  {dur:>{_W_DUR}}"
+        f"  {age:>{_W_AGE}}"
         f"  {op_type:<{_W_TYPE}}"
         f"  {action:<{_W_ACT}}"
         f"  {fmt_flag(flag):<{_W_FLAG}}"
-        f"  {uid_str:<{_W_ID}}"
-        f"  {gid_str:<{_W_ID}}"
-        f"  {f'{client_id} ({ip}, {hostname})':<{_W_CLIENT}}"
-        f"  {inode_str:<{_W_INODE}}"
+        f"  {uid:<{_W_ID}}"
+        f"  {gid:<{_W_ID}}"
+        f"  {client:<{_W_CLIENT}}"
+        f"  {inode:<{_W_INODE}}"
         f"  {path}"
     )
 
