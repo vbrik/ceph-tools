@@ -332,6 +332,7 @@ class Report:
     tree: Tree
     ops: dict | None  # None: the ops dump failed
     hosts: dict[int, str]  # client id -> hostname, where looked up
+    notes: list[str] = field(default_factory=list)  # e.g. why depth 1 wasn't dumped
 
 
 _NUMBERED = re.compile(r"^(.*?)(\d+)$")
@@ -504,7 +505,8 @@ def _block(lines):
 
 def render(report, sections):
     blocks = [_block(_RENDER[s](report)) for s in SECTIONS if s in sections]
-    return "\n\n".join([_printable(_header(report))] + blocks) + "\n"
+    head = "\n".join(_printable(line) for line in [_header(report)] + [f"NOTE: {n}" for n in report.notes])
+    return "\n\n".join([head] + blocks) + "\n"
 
 
 # ------------------------------------------------- owning rank, size check
@@ -594,35 +596,91 @@ def check_size(rank_target, path, ino, pool, depth, max_entries):
         _die(f"size check of {path}: {e}")
     est = estimate(fnodes, depth)
     if est.entries > max_entries:
-        print(
-            f"refusing: {path} has {'≤' if est.bound else ''}{est.entries} entries "
+        _refuse(
+            f"{path} has {'≤' if est.bound else ''}{est.entries} entries "
             f"(~{est.est_bytes / 1e6:.0f} MB at depth {depth}), over --max-entries "
-            f"{max_entries}; raise it to dump anyway",
-            file=sys.stderr,
+            f"{max_entries}; raise it to dump anyway"
         )
-        sys.exit(3)
     return est
 
 
 # --------------------------------------------------------- path -> inode
 
 
-def dentry_ino(value):
-    """The inode number in a dentry's omap value (`<name>_head` in its parent's
-    dirfrag object), read by offset: the local ceph-dencoder can't decode
-    17.2.5 dentry records whole."""
+def _u32(value, o):
+    if o + 4 > len(value):
+        raise ValueError("record ends early")
+    return int.from_bytes(value[o : o + 4], "little")
+
+
+def _inode_at(value):
+    """Offset of the stored inode (its inode_t envelope) in a dentry's omap
+    value (`<name>_head` in its parent's dirfrag object). Read by offset: the
+    local ceph-dencoder can't decode 17.2.5 dentry records whole."""
     marker = value[8]  # after the 8-byte snapid
     o = 9
     if marker == ord("i"):
         version = value[o]
         o += 6  # dentry envelope: version, compat, u32 length
         if version >= 2:
-            o += 4 + int.from_bytes(value[o : o + 4], "little")  # alternate_name
-        o += 6  # InodeStore envelope
-    elif marker != ord("I"):
-        raise ValueError(f"not a primary dentry (marker {chr(marker)!r}): a hard link?")
-    o += 6  # inode_t envelope
+            o += 4 + _u32(value, o)  # alternate_name
+        return o + 6  # InodeStore envelope
+    if marker == ord("I"):
+        return o
+    raise ValueError(f"not a primary dentry (marker {chr(marker)!r}): a hard link?")
+
+
+def dentry_ino(value):
+    """The inode number in a dentry's omap value."""
+    o = _inode_at(value) + 6  # inode_t envelope
     return int.from_bytes(value[o : o + 8], "little")
+
+
+def _xattr_map(value, o):
+    """(xattrs, offset after them) for an encoded map<string, bufferptr> at `o`."""
+    xattrs = {}
+    count = _u32(value, o)
+    o += 4
+    for _ in range(count):
+        key_len = _u32(value, o)
+        key = value[o + 4 : o + 4 + key_len].decode(errors="replace")
+        o += 4 + key_len
+        val_len = _u32(value, o)
+        xattrs[key] = value[o + 4 : o + 4 + val_len]
+        o += 4 + val_len
+    if o > len(value):
+        raise ValueError("record ends early")
+    return xattrs, o
+
+
+def empty_xattrs(value):
+    """Descriptions of the empty-valued xattrs in a dentry's stored inode and
+    its snapshot copies (old_inodes), e.g. 'security.selinux=""'. Before Ceph
+    v20 the MDS asserts when it dumps one (InodeStoreBase/old_inode_t::dump)."""
+    o = _inode_at(value)
+    inode = o + 6
+    mode = _u32(value, inode + 20)  # after ino, rdev, ctime
+    o = inode + _u32(value, o + 2)
+    if mode & 0o170000 == 0o120000:
+        o += 4 + _u32(value, o)  # symlink target
+    o += 4 + 8 * _u32(value, o)  # dirfragtree splits
+    head, o = _xattr_map(value, o)
+    o += 4 + _u32(value, o)  # snap blob
+    snapshots = Counter()
+    count = _u32(value, o)
+    o += 4
+    for _ in range(count):
+        o += 8  # snapid
+        end = o + 6 + _u32(value, o + 2)  # old_inode_t envelope
+        p = o + 6 + 8  # after `first`
+        p += 6 + _u32(value, p + 2)  # inode_t
+        xattrs, _ = _xattr_map(value, p)
+        snapshots.update(k for k, v in xattrs.items() if not v)
+        o = end
+    found = [f'{k}=""' for k, v in sorted(head.items()) if not v]
+    for k, n in sorted(snapshots.items()):
+        found.append(f'{k}="" in {n} snapshot cop{"y" if n == 1 else "ies"}')
+    return found
 
 
 def _die(msg):
@@ -630,14 +688,16 @@ def _die(msg):
     sys.exit(1)
 
 
-def path_to_ino(path, pool, rank_target):
-    """Walk `path` from the root through the dentries in the metadata pool.
+def path_to_dentry(path, pool, rank_target):
+    """The omap value of `path`'s own dentry, walking from the root through
+    the dentries in the metadata pool (not for "/", which has none).
 
     Needs no mount and no cache dump. Each parent's `dirfrag ls` gives its
     frag objects; the entry is in one of them. An entry the MDS hasn't
     written out yet isn't there."""
     ino = ROOT_INO
     parent = ""
+    value = None
     for name in normalize_path(path).split("/")[1:]:
         frags = mds_tell(rank_target, ["dirfrag", "ls", parent or "/"], fatal=True)
         value = None
@@ -651,16 +711,120 @@ def path_to_ino(path, pool, rank_target):
                     value = open(tmp.name, "rb").read()
                     break
         if value is None:
-            _die(
-                f"{path}: no entry for {name} in the metadata pool "
-                "(not written out yet?); pass the inode number instead"
-            )
+            _die(f"{path}: no entry for {name} in the metadata pool (not written out yet?)")
         try:
             ino = dentry_ino(value)
         except ValueError as e:
             _die(f"{path}: {name}: {e}")
         parent += "/" + name
-    return ino
+    return value
+
+
+def path_to_ino(path, pool, rank_target):
+    """`path`'s inode number, from its dentry in the metadata pool."""
+    if normalize_path(path) == "":
+        return ROOT_INO
+    return dentry_ino(path_to_dentry(path, pool, rank_target))
+
+
+# ------------------------------------------- vetting what a dump will touch
+
+CEPH_NOSNAP = 0xFFFFFFFFFFFFFFFE
+
+def xattr_hint(path="<path>", descriptions=()):
+    """How to get past an empty-valued xattr; `descriptions` as empty_xattrs gives them."""
+    names = sorted({d.split("=", 1)[0] for d in descriptions}) or ["<name>"]
+    commands = "; ".join(f"setfattr -x {name} {path}" for name in names)
+    return (
+        "Before Ceph v20 the MDS crashes when it dumps an inode with an "
+        f"empty-valued xattr. Removing the xattr on a client mount ({commands}) "
+        "may fix this once the MDS has written the change out; copies kept by "
+        "snapshots keep it until those snapshots are deleted."
+    )
+
+
+def dirfrag_object(dirfrag):
+    """RADOS object of a dirfrag as `dump tree` names it ("0x10.001*", or "0x10" for the whole dir)."""
+    ino, _, frag = dirfrag.partition(".")
+    bits = len(frag) - 1 if frag else 0
+    value = int(frag[:-1], 2) << (24 - bits) if bits else 0
+    return frag_object(int(ino, 16), {"bits": bits, "value": value})
+
+
+def dentry_key(dn):
+    """A dentry's omap key in its dirfrag object: <name>_head, or <name>_<last snapid> for a snapshot's."""
+    name = dn["path"].rsplit("/", 1)[-1]
+    last = dn.get("snap_last", CEPH_NOSNAP)
+    return f"{name}_{'head' if last == CEPH_NOSNAP else f'{last:x}'}"
+
+
+def read_omap(pool, wanted):
+    """{(object, key): value} for the keys in `wanted` ({object: [keys]}) that exist.
+
+    One librados read per object, instead of a `rados getomapval` per key."""
+    import rados  # only the depth-1 check needs librados
+
+    try:
+        cluster = rados.Rados(conffile="")  # "": ceph's default config search
+        cluster.conf_parse_env()  # honor CEPH_ARGS, like the ceph CLI
+        cluster.conf_set("rados_osd_op_timeout", str(LOOKUP_TIMEOUT))
+        cluster.connect(timeout=LOOKUP_TIMEOUT)
+    except rados.Error as e:
+        raise RuntimeError(f"rados: {e}") from None
+    found = {}
+    try:
+        ioctx = cluster.open_ioctx(pool)
+        for obj, keys in wanted.items():
+            with rados.ReadOpCtx() as op:
+                values, _ = ioctx.get_omap_vals_by_keys(op, tuple(keys))
+                try:
+                    ioctx.operate_read_op(op, obj)
+                except rados.ObjectNotFound:
+                    continue  # a dirfrag never written out
+                found.update(((obj, k), v) for k, v in values)
+    except rados.Error as e:
+        raise RuntimeError(f"rados: {e}") from None
+    finally:
+        cluster.shutdown()
+    return found
+
+
+def unsafe_entries(tree, pool):
+    """(name, reason) for each cached entry whose inode a depth-1 dump would
+    write out but whose record doesn't show it safe to dump: an empty-valued
+    xattr, no record yet (created since its dirfrag was last written out), a
+    hard link, or an unreadable record. A record that is there is trusted even
+    if the entry changed since: an xattr emptied since then is missed."""
+    problems = []
+    wanted = {}  # object -> {key: name}
+    for f in tree.dir.get("dirfrags", []):
+        obj = dirfrag_object(f["dirfrag"])
+        for dn in f.get("dentries", []):
+            name = dn["path"].rsplit("/", 1)[-1]
+            if dn.get("is_remote"):
+                problems.append((name, "hard link: its inode record is elsewhere"))
+            elif dn.get("inode"):
+                wanted.setdefault(obj, {})[dentry_key(dn)] = name
+    found = read_omap(pool, {o: list(keys) for o, keys in wanted.items()})
+    for obj, keys in wanted.items():
+        for key, name in keys.items():
+            value = found.get((obj, key))
+            if value is None:
+                problems.append((name, "not written out yet"))
+                continue
+            try:
+                empty = empty_xattrs(value)
+            except (ValueError, IndexError) as e:
+                problems.append((name, f"unreadable record: {e}"))
+                continue
+            if empty:
+                problems.append((name, ", ".join(empty)))
+    return sorted(problems)
+
+
+def _refuse(msg):
+    print(f"refusing: {msg}", file=sys.stderr)
+    sys.exit(3)
 
 
 # ------------------------------------------------------------ capture, CLI
@@ -672,6 +836,13 @@ limitations:
     the dump shows only cached entries.
   - Depth 0 can't see pins on child inodes.
   - fragmentdir ops can't be tied to a directory.
+  - Before Ceph v20 the MDS crashes dumping an inode with an empty-valued
+    xattr (e.g. security.selinux=""). The tool refuses to dump such a
+    directory, and drops to depth 0 when its entries can't be shown safe,
+    judged from their last written-out records: an xattr emptied since is
+    missed, and the root can't be checked at all.
+  - Even so, a dump of a busy MDS, or one in a bad state, is suspected (not
+    confirmed) to be able to crash it: use the live mode sparingly.
 
 exit codes: 0 report printed, 1 error, 2 usage, 3 refused by the size check
 """
@@ -738,6 +909,14 @@ def lookup_hosts(target, ids):
         return {cid: host for cid, host in ex.map(one, ids) if host}
 
 
+def _dump(target, path, ino, depth):
+    elements = mds_tell(target, ["dump", "tree", path, str(depth)])
+    try:
+        return load_tree(elements, path, ino)
+    except ValueError as e:
+        _die(f"{e} (not in this rank's cache?)")
+
+
 def capture(args):
     """Fetch everything the report needs from the cluster (spec pipeline steps 1-7)."""
     fs, pool = fs_info(args.fs)
@@ -750,17 +929,41 @@ def capture(args):
         except ValueError as e:
             _die(str(e))
     target = f"{fs}:{rank}"
-    if ino is None:
-        ino = path_to_ino(path, pool, target)
-    est = check_size(target, path, ino, pool, args.depth, args.max_entries)
-    # Before the dump, so a stall in the dump doesn't lose them.
-    ops = mds_tell(target, ["ops"], fatal=False)
-    elements = mds_tell(target, ["dump", "tree", path, str(args.depth)])
+    if path == "/":
+        _refuse("the root's inode record isn't stored as an entry, so its xattrs can't be checked")
+    value = path_to_dentry(path, pool, target)
+    if ino is not None and dentry_ino(value) != ino:
+        _die(f"{path} is inode {dentry_ino(value):#x} in the metadata pool, which does not match {ino:#x}")
+    ino = dentry_ino(value)
     try:
-        tree = load_tree(elements, path, ino)
-    except ValueError as e:
-        _die(f"{e} (not in rank {rank}'s cache?)")
-    report = Report(path, ino, target, args.depth, est, tree, ops, {})
+        empty = empty_xattrs(value)
+    except (ValueError, IndexError) as e:
+        _die(f"{path}: can't read its inode record: {e}")
+    if empty:
+        _refuse(f"{path} has {', '.join(empty)}: dumping it would crash the MDS. {xattr_hint(path, empty)}")
+    est = check_size(target, path, ino, pool, args.depth, args.max_entries)
+    # Before the dumps, so a stall in a dump doesn't lose them.
+    ops = mds_tell(target, ["ops"], fatal=False)
+    # Depth 0 writes out only the directory's own inode (just checked); its
+    # entries come as names, which shows which inodes depth 1 would write out.
+    tree = _dump(target, path, ino, 0)
+    depth, notes = 0, []
+    if args.depth == 1:
+        try:
+            problems = unsafe_entries(tree, pool)
+        except (ImportError, RuntimeError) as e:
+            problems = None
+            notes = [f"depth 1 not dumped: its entries couldn't be checked ({e})"]
+        if problems:
+            shown = ", ".join(f"{name} ({why})" for name, why in problems[:10])
+            more = f" and {len(problems) - 10} more" if len(problems) > 10 else ""
+            notes = [
+                f"depth 1 not dumped: {len(problems)} entries can't be shown safe to dump: {shown}{more}",
+                xattr_hint(),
+            ]
+        elif problems == []:
+            tree, depth = _dump(target, path, ino, 1), 1
+    report = Report(path, ino, target, depth, est, tree, ops, {}, notes)
     report.hosts = lookup_hosts(target, _shown_clients(report, args.sections))
     return report
 
@@ -776,6 +979,7 @@ def save(report, d):
         "fs": report.rank.split(":")[0],
         "estimate": asdict(report.estimate) if report.estimate else None,
         "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "notes": report.notes,
     }
     # The dump at these depths is the directory and the inodes its dentries link.
     elements = [*report.tree.children.values(), report.tree.dir]
@@ -799,7 +1003,9 @@ def load(d):
     except (OSError, ValueError, KeyError) as e:
         _die(f"--from {d}: {e}")
     est = Estimate(**meta["estimate"]) if meta.get("estimate") else None
-    return Report(meta["path"], meta["ino"], meta["rank"], meta["depth"], est, tree, ops, hosts)
+    return Report(
+        meta["path"], meta["ino"], meta["rank"], meta["depth"], est, tree, ops, hosts, meta.get("notes", [])
+    )
 
 
 def _sections(arg):

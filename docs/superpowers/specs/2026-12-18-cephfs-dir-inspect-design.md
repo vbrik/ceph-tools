@@ -346,3 +346,29 @@ factors from one measurement; module name `mds_common.py`.
 Discovering stuck directories; two-snapshot comparison to prove a leak;
 depth > 1; JSON output; acting on findings (evicting clients, failing
 ranks).
+
+## Amendment (2026-12-18): empty-valued xattrs crash the MDS
+
+The live check crashed rank 1: before Ceph v20, `InodeStoreBase::dump` and
+`old_inode_t::dump` assert (`ceph_assert(_raw)`, buffer.cc) on an xattr with an
+empty value, and `security.selinux=""` is common on ceph1 (head inodes and
+their snapshot copies). Upstream fix 706eb26f560 (tracker 68243), first in
+v20.0.0. The pipeline gains a check before any dump:
+
+1. The directory's own dentry record (read while resolving the path; an inode
+   argument now walks its backtrace path too) is parsed for empty-valued
+   xattrs, head and snapshot copies. Any → refuse (exit 3) with a hint to
+   remove the xattr on a client mount. `/` is refused: its record isn't an
+   entry.
+2. A depth-0 dump, which writes out only the directory's inode; its entries
+   appear by name.
+3. For depth 1, every cached entry's record is read from its dirfrag object
+   (librados, one read per object). An empty-valued xattr, no record (not
+   written out yet), a hard link or an unreadable record → no depth-1 dump;
+   the depth-0 report gets a NOTE naming them and the same hint. Lenient by
+   the user's choice: a record that exists is trusted even if the entry is
+   dirty, so an xattr emptied since the last write-out is missed.
+4. Otherwise the depth-1 dump.
+
+The user also suspects that dumps of a busy MDS, or one in a bad state, can
+crash it even without such xattrs; `--help` says so.

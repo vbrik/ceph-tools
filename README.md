@@ -167,8 +167,11 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   to hosts and users.
 - **`cephfs/cephfs-dir-inspect`**: Why a directory is stuck: unexplained auth
   pins blocking a dirfrag freeze, caps being revoked, transitional locks,
-  writers. Takes one `dump tree` on the owning rank, refusing directories
-  over `--max-entries` (default 20000): the dump runs under the MDS lock.
+  writers. Dumps the directory (`dump tree`) on the owning rank, refusing
+  directories over `--max-entries` (default 20000): the dump runs under the
+  MDS lock. Before Ceph v20 a dump crashes the MDS if it reaches an inode with
+  an empty-valued xattr, such as `security.selinux=""`; the tool checks for
+  those in the metadata pool first and refuses, or stays at depth 0.
 - **`cephfs/client-inodes.py`**: Paths of the inodes a client session holds.
 - **`cephfs/client-id-to-host`**: Resolve a client session ID to hostname and
   IP.

@@ -7,6 +7,7 @@ import os
 import contextlib
 import io
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -409,14 +410,167 @@ class ReadFnodesTest(unittest.TestCase):
                 di.read_fnodes("meta", ["10.00000000"])
 
 
-def _entry(ino, marker=b"i", alt=b"", version=2):
-    """A dentry's omap value as 17.2.5 writes it (only the bytes up to the inode number matter)."""
-    inode = bytes([17, 6]) + (100).to_bytes(4, "little") + ino.to_bytes(8, "little") + b"\0" * 92
-    store = bytes([6, 4]) + len(inode).to_bytes(4, "little") + inode
+def _xmap(xattrs):
+    out = len(xattrs).to_bytes(4, "little")
+    for k, v in xattrs.items():
+        out += len(k).to_bytes(4, "little") + k.encode() + len(v).to_bytes(4, "little") + v
+    return out
+
+
+def _inode(ino, mode):
+    body = ino.to_bytes(8, "little") + bytes(4 + 8) + mode.to_bytes(4, "little")
+    body += bytes(100 - len(body))
+    return bytes([17, 6]) + len(body).to_bytes(4, "little") + body
+
+
+def _entry(ino, marker=b"i", alt=b"", version=2, mode=0o100644, xattrs=None, snapshots=()):
+    """A dentry's omap value as 17.2.5 writes it: snapid, marker, dentry and
+    InodeStore envelopes, inode, dirfragtree, xattrs, snap blob, snapshot copies."""
+    inode = _inode(ino, mode)
+    tail = (0).to_bytes(4, "little") + _xmap(xattrs or {}) + (0).to_bytes(4, "little")
+    tail += len(snapshots).to_bytes(4, "little")
+    for i, x in enumerate(snapshots):
+        old = (i + 1).to_bytes(8, "little") + inode + _xmap(x)
+        tail += (0x100 + i).to_bytes(8, "little") + bytes([2, 2]) + len(old).to_bytes(4, "little") + old
+    tail += bytes(12)  # oldest_snap, damage_flags
     if marker == b"I":
-        return (5).to_bytes(8, "little") + b"I" + inode
+        return (5).to_bytes(8, "little") + b"I" + inode + tail
+    store = bytes([6, 4]) + (len(inode) + len(tail)).to_bytes(4, "little") + inode + tail
     body = (len(alt).to_bytes(4, "little") + alt if version >= 2 else b"") + store
     return (5).to_bytes(8, "little") + marker + bytes([version, 1]) + len(body).to_bytes(4, "little") + body
+
+
+REAL_DIR = (FIX / "dentry-dir-empty-selinux.bin").read_bytes()  # a real 17.2.5 record, uid/gid replaced
+
+
+class XattrGuardTest(unittest.TestCase):
+    def test_empty_xattrs_real_record(self):
+        self.assertEqual(
+            di.empty_xattrs(REAL_DIR), ['security.selinux=""', 'security.selinux="" in 1 snapshot copy']
+        )
+        self.assertEqual(di.dentry_ino(REAL_DIR), 0x1004F499225)
+
+    def test_empty_xattrs_synthetic(self):
+        self.assertEqual(di.empty_xattrs(_entry(0x10, xattrs={"user.a": b"x"})), [])
+        self.assertEqual(di.empty_xattrs(_entry(0x10, xattrs={"user.a": b"", "user.b": b"y"})), ['user.a=""'])
+        self.assertEqual(
+            di.empty_xattrs(_entry(0x10, xattrs={"user.a": b"x"}, snapshots=[{"user.a": b""}, {"user.a": b""}])),
+            ['user.a="" in 2 snapshot copies'],
+        )
+        self.assertEqual(di.empty_xattrs(_entry(0x10, marker=b"I", xattrs={"user.a": b""})), ['user.a=""'])
+        self.assertEqual(di.empty_xattrs(_symlink()), ['user.a=""'])
+
+    def test_truncated_record_raises(self):
+        with self.assertRaises(ValueError):
+            di.empty_xattrs(REAL_DIR[:200])
+
+    def test_dirfrag_object(self):
+        self.assertEqual(di.dirfrag_object("0x100b4b143ea.001*"), "100b4b143ea.03200000")
+        self.assertEqual(di.dirfrag_object("0x100b4b143ea.111*"), "100b4b143ea.03e00000")
+        self.assertEqual(di.dirfrag_object("0x100b4b36d8c"), "100b4b36d8c.00000000")
+
+    def test_dentry_key(self):
+        self.assertEqual(di.dentry_key({"path": "a/b/f1", "snap_last": 18446744073709551614}), "f1_head")
+        self.assertEqual(di.dentry_key({"path": "a/b/f1", "snap_last": 0x52CC}), "f1_52cc")
+
+    def entries(self, records, tree=None):
+        tree = tree or di.load_tree(fixture("tree-depth1.json"), DIR_B)
+        def read(pool, wanted):
+            self.wanted = wanted
+            return {(o, k): records(k) for o, ks in wanted.items() for k in ks if records(k) is not None}
+        with mock.patch.object(di, "read_omap", side_effect=read):
+            return di.unsafe_entries(tree, "meta")
+
+    def test_clean_fixture_passes(self):
+        # f9959 is dirty (being written) but its record is there: lenient, checked as written.
+        self.assertEqual(self.entries(lambda k: _entry(0x10)), [])
+        self.assertEqual(list(self.wanted), ["100b4b36d8c.00000000"])
+        self.assertEqual(len(self.wanted["100b4b36d8c.00000000"]), 8)
+
+    def test_empty_xattr_and_unwritten_entries_block(self):
+        def rec(k):
+            return {"f3453_head": _entry(0x10, xattrs={"security.selinux": b""}), "f3454_head": None}.get(k, _entry(0x10))
+        self.assertEqual(
+            self.entries(rec),
+            [("f3453", 'security.selinux=""'), ("f3454", "not written out yet")],
+        )
+
+    def test_hard_link_blocks(self):
+        elements = fixture("tree-depth1.json")
+        dn = elements[-1]["dirfrags"][0]["dentries"][0]
+        dn.update(is_primary=False, is_remote=True)
+        name = dn["path"].rsplit("/", 1)[-1]
+        tree = di.load_tree(elements, DIR_B)
+        self.assertEqual(self.entries(lambda k: _entry(0x10), tree), [(name, "hard link: its inode record is elsewhere")])
+
+    def test_unreadable_record_blocks(self):
+        problems = self.entries(lambda k: b"\0" * 12 if k == "f3453_head" else _entry(0x10))
+        self.assertEqual([p[0] for p in problems], ["f3453"])
+        self.assertIn("unreadable record", problems[0][1])
+
+
+def _symlink():
+    """A symlink's record: its target sits between the inode and the dirfragtree."""
+    v = _entry(0x10, mode=0o120777, xattrs={"user.a": b""})
+    store = 9 + 6 + 4 + 6  # snapid, marker, dentry envelope, alternate_name, InodeStore envelope
+    at = store + 106  # after the inode
+    target = (3).to_bytes(4, "little") + b"abc"
+    return v[:at] + target + v[at:]
+
+
+class ReadOmapTest(unittest.TestCase):
+    def fake_rados(self, objects):
+        class ObjectNotFound(Exception):
+            pass
+
+        class Error(Exception):
+            pass
+
+        class ReadOpCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class Values:
+            """Like librados: filled in by operate_read_op, read when iterated."""
+
+            def __init__(self, op):
+                self.op = op
+
+            def __iter__(self):
+                return iter(self.op.result)
+
+        class Ioctx:
+            def get_omap_vals_by_keys(self, op, keys):
+                op.keys, op.result = keys, []
+                return Values(op), 0
+
+            def operate_read_op(self, op, obj):
+                if obj not in objects:
+                    raise ObjectNotFound(obj)
+                op.result = [(k, objects[obj][k]) for k in op.keys if k in objects[obj]]
+
+        cluster = mock.MagicMock()
+        cluster.open_ioctx.return_value = Ioctx()
+        mod = mock.MagicMock(ObjectNotFound=ObjectNotFound, Error=Error, ReadOpCtx=ReadOpCtx)
+        mod.Rados.return_value = cluster
+        return mod, cluster
+
+    def test_reads_requested_keys_and_skips_missing_objects(self):
+        mod, cluster = self.fake_rados({"o1": {"a_head": b"1", "b_head": b"2"}})
+        with mock.patch.dict(sys.modules, {"rados": mod}):
+            got = di.read_omap("meta", {"o1": ["a_head", "c_head"], "o2": ["x_head"]})
+        self.assertEqual(got, {("o1", "a_head"): b"1"})
+        cluster.conf_set.assert_any_call("rados_osd_op_timeout", str(di.LOOKUP_TIMEOUT))
+        cluster.shutdown.assert_called_once()
+
+    def test_rados_error_becomes_runtime_error(self):
+        mod, cluster = self.fake_rados({})
+        cluster.connect.side_effect = mod.Error("no cluster")
+        with mock.patch.dict(sys.modules, {"rados": mod}), self.assertRaisesRegex(RuntimeError, "no cluster"):
+            di.read_omap("meta", {"o1": ["a_head"]})
 
 
 class PathToInoTest(unittest.TestCase):
@@ -464,7 +618,7 @@ class PathToInoTest(unittest.TestCase):
                 di.path_to_ino("/a", "meta", "default:0")
         self.assertEqual(e.exception.code, 1)
         msg = "".join(c.args[0] for c in err.write.call_args_list)
-        self.assertIn("/a: no entry for a in the metadata pool (not written out yet?); pass the inode number instead", msg)
+        self.assertIn("/a: no entry for a in the metadata pool (not written out yet?)", msg)
 
     def test_path_to_ino_hard_link_exits_1(self):
         tell, rados = self.fake({("1.00000000", "a_head"): _entry(0x20, marker=b"l")}, {"/": [{"value": 0, "bits": 0}]})
@@ -519,7 +673,9 @@ class CliTest(unittest.TestCase):
                 mock.patch.object(di, "get_active_ranks", return_value=[0, 1]), \
                 mock.patch.object(di, "mds_tell", side_effect=over.get("tell", self.tell)), \
                 mock.patch.object(di, "check_size", return_value=est) as cs, \
-                mock.patch.object(di, "path_to_ino", return_value=over.get("ino", INO_B)), \
+                mock.patch.object(di, "path_to_dentry", return_value=over.get("dentry", _entry(INO_B))), \
+                mock.patch.object(di, "read_omap", side_effect=over.get("omap", lambda pool, wanted: {
+                    (o, k): _entry(1) for o, ks in wanted.items() for k in ks})), \
                 mock.patch.object(di, "_rados_inode_path", return_value=over.get("backtrace", DIR_B)), \
                 mock.patch.object(di, "query_client_ls_live", return_value={1073945355: {"ip": "", "hostname": "n-gibyte-01"}}), \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
@@ -532,13 +688,15 @@ class CliTest(unittest.TestCase):
         self.assertIn("unexplained: 4   f3454…f3455, f3507…f3508", out.getvalue())
         self.assertIn("n-gibyte-01 (1073945355)", out.getvalue())
         cs.assert_called_once_with("default:0", DIR_B, INO_B, "meta", 1, 20000)
-        # ops before the dump, so a stall in the dump does not lose them
-        self.assertLess(self.calls.index(["ops"]), self.calls.index(["dump", "tree", DIR_B, "1"]))
+        # ops before the dumps, so a stall in a dump does not lose them; depth 0 first, to vet the entries
+        dumps = [c for c in self.calls if c[:2] == ["dump", "tree"]]
+        self.assertEqual(dumps, [["dump", "tree", DIR_B, "0"], ["dump", "tree", DIR_B, "1"]])
+        self.assertLess(self.calls.index(["ops"]), self.calls.index(dumps[0]))
 
     def test_dump_always_has_depth(self):
         with self.live():
             di.main([DIR_B + "/", "--depth", "0", "--rank", "2"])
-        self.assertIn(["dump", "tree", DIR_B, "0"], self.calls)
+        self.assertEqual([c for c in self.calls if c[:2] == ["dump", "tree"]], [["dump", "tree", DIR_B, "0"]])
         self.assertNotIn(["get", "subtrees"], self.calls)
 
     def test_dump_timeout_exits_1(self):
@@ -551,7 +709,52 @@ class CliTest(unittest.TestCase):
         with self.live(tell=tell) as (out, err, _), self.assertRaises(SystemExit) as e:
             di.main([DIR_B])
         self.assertEqual(e.exception.code, 1)
-        self.assertIn(f"ceph tell mds.default:0 dump tree {DIR_B} 1 failed: no answer within 30s", err.getvalue())
+        self.assertIn(f"ceph tell mds.default:0 dump tree {DIR_B} 0 failed: no answer within 30s", err.getvalue())
+
+    def dumps(self):
+        return [c for c in self.calls if c[:2] == ["dump", "tree"]]
+
+    def test_dir_with_empty_xattr_refused_before_any_dump(self):
+        with self.live(dentry=REAL_DIR) as (out, err, cs), self.assertRaises(SystemExit) as e:
+            di.main([DIR_B])
+        self.assertEqual(e.exception.code, 3)
+        self.assertEqual(self.dumps(), [])
+        cs.assert_not_called()
+        msg = " ".join(err.getvalue().split())
+        self.assertIn(f'refusing: {DIR_B} has security.selinux=""', msg)
+        self.assertIn(f"setfattr -x security.selinux {DIR_B}", msg)
+        self.assertIn("snapshot", msg)
+
+    def test_root_refused(self):
+        with self.live() as (out, err, _), self.assertRaises(SystemExit) as e:
+            di.main(["/"])
+        self.assertEqual(e.exception.code, 3)
+        self.assertEqual(self.dumps(), [])
+        self.assertIn("root", err.getvalue())
+
+    def test_unsafe_entries_fall_back_to_depth0(self):
+        def omap(pool, wanted):
+            return {(o, k): _entry(1, xattrs={"security.selinux": b""} if k == "f3453_head" else {})
+                    for o, ks in wanted.items() for k in ks if k != "f3454_head"}
+
+        with self.live(omap=omap) as (out, err, _):
+            self.assertEqual(di.main([DIR_B]), 0)
+        self.assertEqual(self.dumps(), [["dump", "tree", DIR_B, "0"]])
+        text = " ".join(out.getvalue().split())
+        self.assertIn("(depth 0)", text)
+        self.assertIn("NOTE: depth 1 not dumped", text)
+        self.assertIn('f3453 (security.selinux="")', text)
+        self.assertIn("f3454 (not written out yet)", text)
+        self.assertIn("setfattr -x", text)
+
+    def test_entry_check_failure_falls_back_to_depth0(self):
+        def omap(pool, wanted):
+            raise RuntimeError("rados: no cluster")
+
+        with self.live(omap=omap) as (out, err, _):
+            self.assertEqual(di.main([DIR_B]), 0)
+        self.assertEqual(self.dumps(), [["dump", "tree", DIR_B, "0"]])
+        self.assertIn("rados: no cluster", out.getvalue())
 
     def test_ops_failure_still_reports(self):
         def tell(target, args, fatal=True):
