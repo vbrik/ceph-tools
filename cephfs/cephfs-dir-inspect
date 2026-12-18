@@ -23,6 +23,7 @@ from pathlib import Path
 
 from mds_common import (
     DESC_RE,
+    INODE_ARGS_RE,
     INTERNAL_RE,
     LOOKUP_TIMEOUT,
     MDS_TELL_TIMEOUT,
@@ -191,12 +192,11 @@ class Waiting:
 
 
 def waiting_requests(ops, ino):
-    """Client requests in `ops` (an `ops` dump) on an entry of directory `ino`."""
-    want = f"#{ino:#x}/"
+    """Client requests in `ops` (an `ops` dump) on directory `ino` or an entry in it."""
     found = []
     for op in ops.get("ops", []):
         m = DESC_RE.match(op.get("description", ""))
-        if m and want in m["args"]:
+        if m and any(int(a[1], 16) == ino for a in INODE_ARGS_RE.finditer(m["args"])):
             td = op.get("type_data", {})
             found.append(
                 Waiting(m["action"], td.get("flag_point", "?"), int(m["client_id"]), op.get("age", 0))
@@ -236,7 +236,7 @@ def cap_bits(caps):
 class ClientCaps:
     inodes: int = 0
     revoking: list = field(default_factory=list)  # (name, bits issued, no longer pending)
-    wanted: int = 0  # inodes where the client wants caps
+    wanted: int = 0  # inodes where the client wants caps it hasn't been issued
 
 
 def _named_inodes(tree):
@@ -260,7 +260,7 @@ def caps_by_client(tree):
             revoking = cap_bits(cap.get("issued", "-")) - cap_bits(cap.get("pending", "-"))
             if revoking:
                 c.revoking.append((name, revoking))
-            if cap.get("wanted", "-") != "-":
+            if cap_bits(cap.get("wanted", "-")) - cap_bits(cap.get("issued", "-")):
                 c.wanted += 1
     return by_client
 
@@ -588,7 +588,11 @@ def check_size(rank_target, path, ino, pool, depth, max_entries):
 
     Reads only the metadata pool and `dirfrag ls`: nothing here dumps the cache."""
     frags = mds_tell(rank_target, ["dirfrag", "ls", path], fatal=True)
-    est = estimate(read_fnodes(pool, [frag_object(ino, f) for f in frags]), depth)
+    try:
+        fnodes = read_fnodes(pool, [frag_object(ino, f) for f in frags])
+    except RuntimeError as e:
+        _die(f"size check of {path}: {e}")
+    est = estimate(fnodes, depth)
     if est.entries > max_entries:
         print(
             f"refusing: {path} has {'≤' if est.bound else ''}{est.entries} entries "

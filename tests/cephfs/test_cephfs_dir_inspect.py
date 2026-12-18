@@ -151,6 +151,17 @@ class OpsTest(unittest.TestCase):
         # 0x100b4b36d8 is a prefix of 0x100b4b36d8c: must not match it.
         self.assertEqual(di.waiting_requests(self.ops, 0x100B4B36D8), [])
 
+    def test_waiting_requests_on_the_dir_itself(self):
+        ops = {"ops": [{
+            "description": "client_request(client.5:1 readdir #0x100b4b36d8c 2026-12-17T01:15:06.346185+0000 caller_uid=1003, caller_gid=1003)",
+            "age": 5.0,
+            "type_data": {"flag_point": "failed to authpin, dir is being fragmented"},
+        }]}
+        self.assertEqual(
+            di.waiting_requests(ops, 0x100B4B36D8C),
+            [di.Waiting("readdir", "failed to authpin, dir is being fragmented", 5, 5.0)],
+        )
+
     def test_fragmentdir_ops(self):
         frag = di.fragmentdir_ops(self.ops)
         self.assertEqual([r for r, _ in frag], ["mds.0:2", "mds.0:3"])
@@ -181,6 +192,11 @@ class CapsTest(unittest.TestCase):
         # client 881111256: caps on the dir, f3453, f3472, f3509 and f9959; wants more on the dir
         self.assertEqual((caps[881111256].inodes, caps[881111256].wanted), (5, 1))
         self.assertTrue(all(c.revoking == [] for c in caps.values()))
+
+    def test_wanted_counts_only_caps_not_yet_issued(self):
+        caps = di.caps_by_client(di.load_tree(self.elements, DIR_B))
+        # n-gibyte-01: the dir wants Fsxcral beyond pAsLsXs; f9959 wants nothing it lacks
+        self.assertEqual(caps[1073945355].wanted, 1)
 
     def test_writers_from_ranges_and_caps(self):
         a = next(e for e in self.elements if e["ino"] == 1102543791407)  # f3453
@@ -345,6 +361,15 @@ class SizeCheckTest(unittest.TestCase):
         self.assertEqual(e.entries, 10)
         tell.assert_called_once_with("default:0", ["dirfrag", "ls", "/d"], fatal=True)
         rf.assert_called_once_with("meta", ["10.00000000"])
+
+    def test_fnode_read_failure_exits_1(self):
+        with mock.patch.object(di, "mds_tell", return_value=[{"value": 0, "bits": 0}]), \
+                mock.patch.object(di, "read_fnodes", side_effect=RuntimeError("rados on 10.00000000 failed: ENOENT")), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            with self.assertRaises(SystemExit) as e:
+                di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
+        self.assertEqual(e.exception.code, 1)
+        self.assertIn("rados on 10.00000000 failed: ENOENT", err.getvalue())
 
     def test_dirfrag_ls_failure_aborts(self):
         with mock.patch.object(di, "mds_tell", side_effect=SystemExit(1)), \

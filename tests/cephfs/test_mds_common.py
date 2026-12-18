@@ -47,6 +47,18 @@ class MdsTellTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 1)
         self.assertIn("error: ceph tell mds.default:0 dirfrag ls /d failed: ENOENT", err.getvalue())
 
+    def test_mds_tell_empty_answer_is_a_failure(self):
+        # 17.2.5 dump tree / dirfrag ls on an uncached dir: exit 0, no JSON, the reason on stderr.
+        err = io.StringIO()
+        with mock.patch.object(mc.subprocess, "run", return_value=completed(0, "", "directory inode not in cache")), \
+                mock.patch("sys.stderr", err):
+            with self.assertRaises(SystemExit) as e:
+                mc.mds_tell("default:0", ["dirfrag", "ls", "/d"])
+            self.assertEqual(e.exception.code, 1)
+            self.assertIsNone(mc.mds_tell("default:0", ["dump", "tree", "/d", "1"], fatal=False))
+        self.assertIn("error: ceph tell mds.default:0 dirfrag ls /d failed: directory inode not in cache", err.getvalue())
+        self.assertIn("warning: ceph tell mds.default:0 dump tree /d 1 failed: directory inode not in cache", err.getvalue())
+
 
 class ClientLsTest(unittest.TestCase):
     def test_client_ls_id_filter(self):

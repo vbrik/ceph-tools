@@ -64,13 +64,21 @@ def mds_tell(target, args, fatal=True, timeout=MDS_TELL_TIMEOUT):
         )
     except subprocess.TimeoutExpired:
         r = None
-    if r is None or r.returncode != 0:
-        err = r.stderr.strip() if r else f"no answer within {timeout}s"
-        print(f"{'error' if fatal else 'warning'}: {what} failed: {err}", file=sys.stderr)
-        if fatal:
-            sys.exit(1)
-        return None
-    return json.loads(r.stdout)
+    if r is None:
+        err = f"no answer within {timeout}s"
+    elif r.returncode != 0:
+        err = r.stderr.strip()
+    else:
+        try:
+            return json.loads(r.stdout)
+        except json.JSONDecodeError:
+            # 17.2.5 answers some failures ("directory inode not in cache") with
+            # success, no JSON, and the reason on stderr.
+            err = r.stderr.strip() or "answer is not JSON"
+    print(f"{'error' if fatal else 'warning'}: {what} failed: {err}", file=sys.stderr)
+    if fatal:
+        sys.exit(1)
+    return None
 
 
 def get_active_ranks(fs=None):
