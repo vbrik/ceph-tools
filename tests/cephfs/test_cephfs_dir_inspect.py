@@ -128,3 +128,75 @@ class PinOwnersTest(unittest.TestCase):
     def test_fragmenting_pin_is_not_an_owner(self):
         # The split itself sets it on every dentry of the dirfrag it is freezing.
         self.assertEqual(di.pin_owners({"pins": {"fragmenting": 1}, "states": ["auth", "fragmenting"]}), [])
+
+
+class OpsTest(unittest.TestCase):
+    def setUp(self):
+        self.ops = fixture("ops-in-flight.json")
+
+    def test_waiting_requests_on_fixture(self):
+        w = di.waiting_requests(self.ops, 0x100B4B36D8C)
+        self.assertEqual(sorted(x.action for x in w), ["create", "create", "lookup", "lookup"])
+        self.assertEqual({x.client for x in w}, {881111256, 955284526, 1073945355, 1054131085})
+        self.assertTrue(all(x.flag == "failed to authpin, dir is being fragmented" for x in w if x.action == "create"))
+
+    def test_waiting_requests_match_whole_inode(self):
+        # 0x100b4b36d8 is a prefix of 0x100b4b36d8c: must not match it.
+        self.assertEqual(di.waiting_requests(self.ops, 0x100B4B36D8), [])
+
+    def test_fragmentdir_ops(self):
+        frag = di.fragmentdir_ops(self.ops)
+        self.assertEqual([r for r, _ in frag], ["mds.0:2", "mds.0:3"])
+        self.assertGreater(frag[0][1], 155000)
+
+
+class CapsTest(unittest.TestCase):
+    def setUp(self):
+        self.elements = fixture("tree-depth1.json")
+
+    def test_cap_bits(self):
+        self.assertEqual(di.cap_bits("pAsLsXsFscr"), {"p", "As", "Ls", "Xs", "Fs", "Fc", "Fr"})
+        self.assertGreaterEqual(di.cap_bits("pAsxLsXsxFsxcrwb"), {"Ax", "Xx", "Fx", "Fw", "Fb"})
+        self.assertEqual(di.cap_bits("-"), frozenset())
+
+    def test_revoking_and_transitional_lock(self):
+        child = next(e for e in self.elements if e["ino"] == 1102543791407)  # f3453
+        cid = child["client_caps"][0]["client_id"]
+        child["client_caps"][0].update(issued="pAsLsXsFscr", pending="pAsLsXsFs")
+        child["filelock"] = {"state": "sync->lock", "gather_set": []}
+        t = di.load_tree(self.elements, DIR_B)
+        caps = di.caps_by_client(t)
+        self.assertEqual(caps[cid].revoking, [("f3453", frozenset({"Fc", "Fr"}))])
+        self.assertEqual(di.transitional_locks(t), [("f3453", "filelock", "sync->lock", [])])
+
+    def test_caps_counts_on_fixture(self):
+        caps = di.caps_by_client(di.load_tree(self.elements, DIR_B))
+        # client 881111256: caps on the dir, f3453, f3472, f3509 and f9959; wants more on the dir
+        self.assertEqual((caps[881111256].inodes, caps[881111256].wanted), (5, 1))
+        self.assertTrue(all(c.revoking == [] for c in caps.values()))
+
+    def test_writers_from_ranges_and_caps(self):
+        a = next(e for e in self.elements if e["ino"] == 1102543791407)  # f3453
+        b = next(e for e in self.elements if e["ino"] == 1102543791426)  # f3472
+        a["client_ranges"] = [{"client": 7, "byte range": {"first": 0, "last": 1}, "follows": 1}]
+        b["client_caps"][0].update(client_id=8, issued="pAsLsXsFsw", pending="pAsLsXsFsw")
+        w = di.writers(di.load_tree(self.elements, DIR_B))
+        self.assertEqual((w[7], w[8]), (["f3453"], ["f3472"]))
+
+    def test_fixture_writer(self):
+        # n-gibyte-01 holds f9959 open for writing (client_ranges and Fw/Fb).
+        self.assertEqual(di.writers(di.load_tree(self.elements, DIR_B)), {1073945355: ["f9959"]})
+
+    def test_no_transitional_locks_on_fixture(self):
+        self.assertEqual(di.transitional_locks(di.load_tree(self.elements, DIR_B)), [])
+
+
+class PlacementTest(unittest.TestCase):
+    def test_placement_on_fixture(self):
+        p = di.placement(di.load_tree(fixture("tree-depth1.json"), DIR_B))
+        self.assertEqual(
+            (p["export_pin"], p["ephemeral_distributed"], p["ephemeral_random"]), (-1, False, 0)
+        )
+        self.assertEqual(
+            p["dirfrags"], [{"dirfrag": "0x100b4b36d8c", "dir_auth": "", "replicas": [], "dentries": 8}]
+        )

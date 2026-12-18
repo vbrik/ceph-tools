@@ -9,7 +9,9 @@ the directory, caps being revoked, transitional locks, and writers.
 Design: docs/superpowers/specs/2026-12-18-cephfs-dir-inspect-design.md
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from mds_common import DESC_RE, INTERNAL_RE
 
 # ---------------------------------------------------------------- analysis
 
@@ -153,6 +155,136 @@ def stuck_frags(tree, depth):
             )
         )
     return stuck
+
+
+# ------------------------------------------------- ops, caps, locks, writers
+
+
+@dataclass
+class Waiting:
+    action: str
+    flag: str
+    client: int
+    age: float
+
+
+def waiting_requests(ops, ino):
+    """Client requests in `ops` (an `ops` dump) on an entry of directory `ino`."""
+    want = f"#{ino:#x}/"
+    found = []
+    for op in ops.get("ops", []):
+        m = DESC_RE.match(op.get("description", ""))
+        if m and want in m["args"]:
+            td = op.get("type_data", {})
+            found.append(
+                Waiting(m["action"], td.get("flag_point", "?"), int(m["client_id"]), op.get("age", 0))
+            )
+    return found
+
+
+def fragmentdir_ops(ops):
+    """(reqid, age) of each `internal op fragmentdir` in `ops`, in dump order.
+
+    The description doesn't name the directory being split."""
+    found = []
+    for op in ops.get("ops", []):
+        m = INTERNAL_RE.match(op.get("description", ""))
+        if m and m["action"] == "fragmentdir":
+            found.append((m["reqid"], op.get("age", 0)))
+    return found
+
+
+def cap_bits(caps):
+    """A cap string as the MDS prints it ("pAsLsXsFscr") as a set of bits ({"p", "As", ...})."""
+    bits = set()
+    group = None
+    for ch in caps:
+        if ch == "-":
+            continue
+        if ch.isupper():
+            group = ch
+        elif group is None:
+            bits.add(ch)  # "p" (pin) comes before any group
+        else:
+            bits.add(group + ch)
+    return frozenset(bits)
+
+
+@dataclass
+class ClientCaps:
+    inodes: int = 0
+    revoking: list = field(default_factory=list)  # (name, bits issued, no longer pending)
+    wanted: int = 0  # inodes where the client wants caps
+
+
+def _named_inodes(tree):
+    """(name, inode) for the directory itself (".") and each child in the dump."""
+    names = {
+        dn["inode"]: dn["path"].rsplit("/", 1)[-1]
+        for f in tree.dir.get("dirfrags", [])
+        for dn in f.get("dentries", [])
+    }
+    yield ".", tree.dir
+    for ino, child in tree.children.items():
+        yield names.get(ino, f"{ino:#x}"), child
+
+
+def caps_by_client(tree):
+    by_client = {}
+    for name, inode in _named_inodes(tree):
+        for cap in inode.get("client_caps", []):
+            c = by_client.setdefault(cap["client_id"], ClientCaps())
+            c.inodes += 1
+            revoking = cap_bits(cap.get("issued", "-")) - cap_bits(cap.get("pending", "-"))
+            if revoking:
+                c.revoking.append((name, revoking))
+            if cap.get("wanted", "-") != "-":
+                c.wanted += 1
+    return by_client
+
+
+def transitional_locks(tree):
+    """(name, lock, state, gather_set ranks) for each lock not in a stable state."""
+    found = []
+    for name, inode in _named_inodes(tree):
+        for key, val in inode.items():
+            if key.endswith("lock") and isinstance(val, dict) and val:
+                if val.get("state") not in STABLE_LOCK_STATES:
+                    found.append((name, key, val.get("state"), list(val.get("gather_set", []))))
+    return found
+
+
+def writers(tree):
+    """client -> names it has open for writing (a client range, or Fw/Fb issued)."""
+    found = {}
+    for name, inode in _named_inodes(tree):
+        clients = {r["client"] for r in inode.get("client_ranges", [])}
+        clients |= {
+            cap["client_id"]
+            for cap in inode.get("client_caps", [])
+            if cap_bits(cap.get("issued", "-")) & {"Fw", "Fb"}
+        }
+        for client in sorted(clients):
+            found.setdefault(client, []).append(name)
+    return found
+
+
+def placement(tree):
+    d = tree.dir
+    return {
+        "export_pin": d.get("export_pin"),
+        "ephemeral_distributed": d.get("export_ephemeral_distributed_pin"),
+        "ephemeral_random": d.get("export_ephemeral_random_pin"),
+        "dirfrags": [
+            {
+                "dirfrag": f["dirfrag"],
+                "dir_auth": f.get("dir_auth", ""),
+                "replicas": sorted(int(r) for r in f.get("auth_state", {}).get("replicas", {})),
+                "dentries": len(f.get("dentries", [])),
+            }
+            for f in d.get("dirfrags", [])
+        ],
+    }
 
 
 def main():
