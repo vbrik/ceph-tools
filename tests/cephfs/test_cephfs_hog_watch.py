@@ -532,7 +532,7 @@ class CheckPerfStatsTest(unittest.TestCase):
         counters = [c.lower() for c in ct.MGR_STATS_COUNTERS]
         for what, stats in (
             ("not an object", []),
-            ("version", perf_stats(version=2)),
+            ("version", perf_stats(version=3)),
             ("counters not a list", perf_stats(global_counters={})),
             ("counters reordered", perf_stats(global_counters=counters[::-1])),
             ("metrics not an object", perf_stats(global_metrics=[])),
@@ -552,11 +552,39 @@ class CheckPerfStatsTest(unittest.TestCase):
         app.rados = mock.Mock()
         app.rados.mgr_command.return_value = (
             0,
-            ct.json.dumps(perf_stats(version=2)).encode(),
+            ct.json.dumps(perf_stats(version=3)).encode(),
             "",
         )
-        with self.assertRaisesRegex(ct.ToolError, "version 2, expected 1"):
+        with self.assertRaisesRegex(ct.ToolError, "version 3, expected 1"):
             app.perf_stats_query()
+
+    def test_version_2_is_flattened(self):
+        # v17.2.6 nests clients under each file system name
+        v2 = perf_stats(
+            version=2,
+            global_metrics={
+                "a": {"client.1": metrics()},
+                "b": {"client.2": metrics()},
+            },
+            client_metadata={"a": {"client.1": {}}, "b": {"client.2": {"IP": "x"}}},
+        )
+        app = make_collector()
+        app.rados = mock.Mock()
+        app.rados.mgr_command.return_value = (0, ct.json.dumps(v2).encode(), "")
+        self.assertEqual(
+            app.perf_stats_query(),
+            perf_stats(
+                global_metrics={"client.1": metrics(), "client.2": metrics()},
+                client_metadata={"client.1": {}, "client.2": {"IP": "x"}},
+            ),
+        )
+
+    def test_version_2_not_nested_by_file_system_raises(self):
+        with self.assertRaisesRegex(ct.ToolError, "incompatible 'fs perf stats'"):
+            ct.check_perf_stats(ct.v1_perf_stats(perf_stats(version=2)))
+
+    def test_version_1_is_kept(self):
+        self.assertEqual(ct.v1_perf_stats(perf_stats()), perf_stats())
 
 
 class CheckSessionLsTest(unittest.TestCase):

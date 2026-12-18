@@ -4,8 +4,8 @@ Live per-client view of CephFS load, to find the clients hogging the cluster:
 read/write throughput and average IO sizes, read, write and metadata ops/s,
 latencies, inode cache size, and recent cap and dentry lease hit rates.
 
-Works only with Ceph v17.2.5 clusters; it might work with older ones. Later
-versions changed the metadata schema.
+Reads 'fs perf stats' versions 1 and 2 (seen on Ceph v17.2.5 and v17.2.6); it
+might work with older clusters.
 """
 
 import argparse
@@ -48,7 +48,8 @@ class CaptureEnd(Exception):
     the Tui would show over the last sample and then query again."""
 
 
-# 'fs perf stats' output version this tool understands
+# 'fs perf stats' output version whose layout this tool reads; v1_perf_stats()
+# converts version 2 to it
 MGR_STATS_VERSION = 1
 # lines above the client table: client counts, and sort column and keys
 HEADER_LINES = 2
@@ -654,6 +655,25 @@ def is_pair(value):
     )
 
 
+def v1_perf_stats(stats):
+    """Return an 'fs perf stats' answer in the version 1 layout: version 2 (v17.2.6)
+    nests global_metrics and client_metadata under each file system name, merged here
+    (client ids are unique cluster-wide). Any other answer, or a version 2 one not so
+    nested, is returned as is, for check_perf_stats() to judge."""
+    if not (isinstance(stats, dict) and stats.get("version") == 2):
+        return stats
+    # version 1 on purpose: the layout it now has, and that --save-state captures hold
+    flat = {"version": 1}
+    for key in (GLOBAL_METRICS_KEY, CLIENT_METADATA_KEY):
+        by_fs = stats.get(key)
+        if not (
+            isinstance(by_fs, dict) and all(isinstance(v, dict) for v in by_fs.values())
+        ):
+            return stats
+        flat[key] = {c: v for clients in by_fs.values() for c, v in clients.items()}
+    return stats | flat
+
+
 def check_perf_stats(stats):
     """Raise ToolError unless an 'fs perf stats' answer has the structure this tool
     reads. Only structure: some clients send odd values (see calc_values)."""
@@ -1084,7 +1104,9 @@ class Collector:
         and ToolError unless the answer has the structure this tool reads. Every answer
         is checked, not only the first: an mgr upgraded while the tool runs ends it with
         the reason, not a KeyError."""
-        stats = json_command(self.rados.mgr_command, prefix="fs perf stats")
+        stats = v1_perf_stats(
+            json_command(self.rados.mgr_command, prefix="fs perf stats")
+        )
         check_perf_stats(stats)
         return stats
 
