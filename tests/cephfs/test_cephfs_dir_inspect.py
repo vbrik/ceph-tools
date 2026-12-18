@@ -377,3 +377,86 @@ class ReadFnodesTest(unittest.TestCase):
         with mock.patch.object(di.subprocess, "run", side_effect=subprocess.TimeoutExpired("rados", 10)):
             with self.assertRaisesRegex(RuntimeError, "10.00000000"):
                 di.read_fnodes("meta", ["10.00000000"])
+
+
+def _entry(ino, marker=b"i", alt=b"", version=2):
+    """A dentry's omap value as 17.2.5 writes it (only the bytes up to the inode number matter)."""
+    inode = bytes([17, 6]) + (100).to_bytes(4, "little") + ino.to_bytes(8, "little") + b"\0" * 92
+    store = bytes([6, 4]) + len(inode).to_bytes(4, "little") + inode
+    if marker == b"I":
+        return (5).to_bytes(8, "little") + b"I" + inode
+    body = (len(alt).to_bytes(4, "little") + alt if version >= 2 else b"") + store
+    return (5).to_bytes(8, "little") + marker + bytes([version, 1]) + len(body).to_bytes(4, "little") + body
+
+
+class PathToInoTest(unittest.TestCase):
+    def test_dentry_ino_new_format(self):
+        v = _entry(0x100B4B143EA)
+        self.assertEqual(v.index((0x100B4B143EA).to_bytes(8, "little")), 31)  # as verified on the cluster
+        self.assertEqual(di.dentry_ino(v), 0x100B4B143EA)
+
+    def test_dentry_ino_alternate_name_and_old_format(self):
+        self.assertEqual(di.dentry_ino(_entry(0x10, alt=b"xyz")), 0x10)
+        self.assertEqual(di.dentry_ino(_entry(0x10, version=1)), 0x10)
+        self.assertEqual(di.dentry_ino(_entry(0x10, marker=b"I")), 0x10)
+
+    def test_dentry_ino_hard_link_rejected(self):
+        with self.assertRaisesRegex(ValueError, "hard link"):
+            di.dentry_ino(_entry(0x10, marker=b"l"))
+
+    def fake(self, omap, frags):
+        """Patch dirfrag ls (`frags`: parent path -> frags) and rados getomapval (`omap`)."""
+        def run(cmd, **kw):
+            obj, key, out = cmd[4:7]
+            if (obj, key) not in omap:
+                return completed(1, b"", b"No such key")
+            Path(out).write_bytes(omap[obj, key])
+            return completed(0, b"", b"")
+
+        tell = mock.patch.object(di, "mds_tell", side_effect=lambda t, args, fatal: frags[args[2]])
+        rados = mock.patch.object(di.subprocess, "run", side_effect=run)
+        return tell, rados
+
+    def test_path_to_ino_walks_fragmented_parent(self):
+        tell, rados = self.fake(
+            {("1.00000000", "a_head"): _entry(0x20), ("20.01800000", "b_head"): _entry(0x30)},
+            {"/": [{"value": 0, "bits": 0}], "/a": [{"value": 0, "bits": 1}, {"value": 0x800000, "bits": 1}]},
+        )
+        with tell as t, rados as r:
+            self.assertEqual(di.path_to_ino("/a/b/", "meta", "default:0"), 0x30)
+        self.assertEqual([c.args[1] for c in t.call_args_list], [["dirfrag", "ls", "/"], ["dirfrag", "ls", "/a"]])
+        self.assertEqual([c.args[0][4] for c in r.call_args_list], ["1.00000000", "20.01000000", "20.01800000"])
+
+    def test_path_to_ino_missing_entry_exits_1(self):
+        tell, rados = self.fake({}, {"/": [{"value": 0, "bits": 0}]})
+        with tell, rados, mock.patch("sys.stderr") as err:
+            with self.assertRaises(SystemExit) as e:
+                di.path_to_ino("/a", "meta", "default:0")
+        self.assertEqual(e.exception.code, 1)
+        msg = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertIn("/a: no entry for a in the metadata pool (not written out yet?); pass the inode number instead", msg)
+
+    def test_path_to_ino_hard_link_exits_1(self):
+        tell, rados = self.fake({("1.00000000", "a_head"): _entry(0x20, marker=b"l")}, {"/": [{"value": 0, "bits": 0}]})
+        with tell, rados, mock.patch("sys.stderr") as err:
+            with self.assertRaises(SystemExit) as e:
+                di.path_to_ino("/a", "meta", "default:0")
+        self.assertEqual(e.exception.code, 1)
+        self.assertIn("hard link", "".join(c.args[0] for c in err.write.call_args_list))
+
+    def test_path_to_ino_rados_timeout_exits_1(self):
+        with mock.patch.object(di, "mds_tell", return_value=[{"value": 0, "bits": 0}]), \
+                mock.patch.object(di.subprocess, "run", side_effect=subprocess.TimeoutExpired("rados", 10)), \
+                mock.patch("sys.stderr") as err:
+            with self.assertRaises(SystemExit) as e:
+                di.path_to_ino("/a", "meta", "default:0")
+        self.assertEqual(e.exception.code, 1)
+        msg = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertIn("rados -p meta getomapval 1.00000000 a_head: no answer", msg)
+        self.assertNotIn("not written out", msg)
+
+    def test_root_is_one_without_calls(self):
+        with mock.patch.object(di, "mds_tell") as t, mock.patch.object(di.subprocess, "run") as r:
+            self.assertEqual(di.path_to_ino("/", "meta", "default:0"), 0x1)
+        t.assert_not_called()
+        r.assert_not_called()

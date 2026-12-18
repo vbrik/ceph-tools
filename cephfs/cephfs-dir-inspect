@@ -18,7 +18,15 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from mds_common import DESC_RE, INTERNAL_RE, LOOKUP_TIMEOUT, fmt_dur, mds_tell
+from mds_common import (
+    DESC_RE,
+    INTERNAL_RE,
+    LOOKUP_TIMEOUT,
+    ROOT_INO,
+    _run_lookup,
+    fmt_dur,
+    mds_tell,
+)
 
 # ---------------------------------------------------------------- analysis
 
@@ -583,6 +591,65 @@ def check_size(rank_target, path, ino, pool, depth, max_entries):
         )
         sys.exit(3)
     return est
+
+
+# --------------------------------------------------------- path -> inode
+
+
+def dentry_ino(value):
+    """The inode number in a dentry's omap value (`<name>_head` in its parent's
+    dirfrag object), read by offset: the local ceph-dencoder can't decode
+    17.2.5 dentry records whole."""
+    marker = value[8]  # after the 8-byte snapid
+    o = 9
+    if marker == ord("i"):
+        version = value[o]
+        o += 6  # dentry envelope: version, compat, u32 length
+        if version >= 2:
+            o += 4 + int.from_bytes(value[o : o + 4], "little")  # alternate_name
+        o += 6  # InodeStore envelope
+    elif marker != ord("I"):
+        raise ValueError(f"not a primary dentry (marker {chr(marker)!r}): a hard link?")
+    o += 6  # inode_t envelope
+    return int.from_bytes(value[o : o + 8], "little")
+
+
+def _die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def path_to_ino(path, pool, rank_target):
+    """Walk `path` from the root through the dentries in the metadata pool.
+
+    Needs no mount and no cache dump. Each parent's `dirfrag ls` gives its
+    frag objects; the entry is in one of them. An entry the MDS hasn't
+    written out yet isn't there."""
+    ino = ROOT_INO
+    parent = ""
+    for name in normalize_path(path).split("/")[1:]:
+        frags = mds_tell(rank_target, ["dirfrag", "ls", parent or "/"], fatal=True)
+        value = None
+        with tempfile.NamedTemporaryFile(prefix="dentry-") as tmp:
+            for frag in frags:
+                cmd = ["rados", "-p", pool, "getomapval", frag_object(ino, frag), f"{name}_head", tmp.name]
+                r = _run_lookup(cmd)
+                if r is None:
+                    _die(f"{' '.join(cmd[:6])}: no answer within {LOOKUP_TIMEOUT}s (or no rados)")
+                if r.returncode == 0:
+                    value = open(tmp.name, "rb").read()
+                    break
+        if value is None:
+            _die(
+                f"{path}: no entry for {name} in the metadata pool "
+                "(not written out yet?); pass the inode number instead"
+            )
+        try:
+            ino = dentry_ino(value)
+        except ValueError as e:
+            _die(f"{path}: {name}: {e}")
+        parent += "/" + name
+    return ino
 
 
 def main():
