@@ -374,6 +374,17 @@ COLUMN_KEYS = [c.key for c in COLUMNS]
 # --sort choices: {column name: key}
 SORT_KEYS = {c.name: c.key for c in COLUMNS}
 DEFAULT_SORT_COLUMN = "CAP_HIT"
+# columns --columns, --hide-columns and the 'c' menu choose from, in table order:
+# {name: table column}; host is always shown
+SELECTABLE_COLUMNS = SORT_KEYS | {
+    COL_CLIENT_ID: COL_CLIENT_ID,
+    COL_MOUNT_ROOT: COL_MOUNT_ROOT,
+}
+# the 'c' menu's description of each SELECTABLE_COLUMNS column
+COLUMN_DESCS = {c.key: c.desc for c in COLUMNS} | {
+    COL_CLIENT_ID: "client id, as in client.<id>",
+    COL_MOUNT_ROOT: "path the client mounted",
+}
 # the changes of an update in which nothing happened
 NO_CHANGE = dict.fromkeys((n for c in CUMULATIVE for n in NORMALISED[c][0]), 0)
 
@@ -609,6 +620,31 @@ def sort_column_name(column):
     return COLUMNS[COLUMN_KEYS.index(column)].name
 
 
+def parse_column_list(text):
+    """Return the column names of a comma-separated --columns or --hide-columns list.
+    Raise argparse.ArgumentTypeError for a name that is not a SELECTABLE_COLUMNS one or
+    host."""
+    names = text.split(",")
+    valid = [*SELECTABLE_COLUMNS, COL_HOST]
+    bad = [n for n in names if n not in valid]
+    if bad:
+        raise argparse.ArgumentTypeError(
+            f"invalid column(s) {', '.join(map(repr, bad))} "
+            f"(choose from {', '.join(valid)})"
+        )
+    return names
+
+
+def hidden_columns(columns, hide_columns):
+    """Return the table columns to hide, given the parse_column_list() names of
+    --columns (show only these) or --hide-columns; None for an option not given."""
+    if columns is not None:
+        return frozenset(
+            key for name, key in SELECTABLE_COLUMNS.items() if name not in columns
+        )
+    return frozenset(SELECTABLE_COLUMNS[n] for n in hide_columns or ())
+
+
 def is_pair(value):
     """Return whether value is an [int, int] mgr/stats counter pair."""
     return (
@@ -804,9 +840,9 @@ def scroll(offset, step, content, view):
     return max(0, min(offset + step, content - view))
 
 
-def table_heading(widths):
-    """Return the table heading and {column: (x, width including COLUMN_GAP)}, a column
-    at least as wide as its widths entry."""
+def table_heading(widths, hidden=frozenset()):
+    """Return the heading of the table without the hidden columns and {column: (x, width
+    including COLUMN_GAP)}, a column at least as wide as its widths entry."""
     columns = [
         *((col, col) for col in LEADING_COLUMNS),
         *((col.key, col.name + col.unit) for col in COLUMNS),
@@ -814,6 +850,8 @@ def table_heading(widths):
     ]
     heading, column_spans, x = [], {}, 0
     for col, text in columns:
+        if col in hidden:
+            continue
         text = text.ljust(widths.get(col, 0))
         heading.append(text)
         column_spans[col] = (x, len(text) + len(COLUMN_GAP))
@@ -883,10 +921,14 @@ def row_texts(row):
     }
 
 
-def table_texts(snapshot, sort_column, filter_text, col_width):
+def table_texts(snapshot, sort_column, filter_text, hidden, col_width):
     """Return the row_texts() of the shown_rows() of snapshot, sort_column and
-    filter_text, and widen col_width ({column: cells}) to fit."""
-    texts = [row_texts(r) for r in shown_rows(snapshot, sort_column, filter_text)]
+    filter_text, without the hidden columns, and widen col_width ({column: cells}) to
+    fit."""
+    texts = [
+        {col: text for col, text in row_texts(r).items() if col not in hidden}
+        for r in shown_rows(snapshot, sort_column, filter_text)
+    ]
     for row in texts:
         for col, text in row.items():
             col_width[col] = max(col_width.get(col, 0), text_cells(text))
@@ -1450,7 +1492,10 @@ class Tui:
         self.sort_row = (
             None  # selected COLUMNS row while the 's' menu is shown, else None
         )
-        self.menu_off = 0  # first COLUMNS row shown
+        self.menu_off = 0  # first row shown of the open menu
+        self.hidden = set(args.hidden)  # table columns not shown
+        # selected SELECTABLE_COLUMNS row while the 'c' menu is shown, else None
+        self.column_row = None
         self.filter = args.filter  # row_matches() text of the rows shown; None: all
         self.filter_input = None  # text typed while the '/' prompt is shown, else None
 
@@ -1493,8 +1538,10 @@ class Tui:
         """Draw the client table heading and rows of snapshot whole into pads, for
         show_table(), and set self.table_size. Every column is as wide as its widest
         text so far, the heading too, so it sizes the pads."""
-        texts = table_texts(snapshot, self.sort_column, self.filter, self.col_width)
-        title, column_spans = table_heading(self.col_width)
+        texts = table_texts(
+            snapshot, self.sort_column, self.filter, self.hidden, self.col_width
+        )
+        title, column_spans = table_heading(self.col_width, self.hidden)
         # the spare column keeps writes off a pad's bottom-right cell, which raises
         # curses.error
         pad_width = len(title) + 1
@@ -1550,7 +1597,7 @@ class Tui:
         self.header.addnstr(
             1,
             0,
-            f"{status} | s - sort menu | / - filter | q - quit",
+            f"{status} | s - sort menu | c - columns | / - filter | q - quit",
             hlen,
             curses.A_DIM,
         )
@@ -1559,16 +1606,19 @@ class Tui:
         """Draw the screen from snapshot, scrolling the client table by key. Without a
         snapshot yet (None), draw only the header, which says what it waits for.
 
-        The table pads are built only for a fresh sample or a new sort column (see
-        handle_sort_key()): building every client's row takes longer than key repeat
+        The table pads are built only for a fresh sample, a new sort column (see
+        handle_sort_key()) or a column shown or hidden (handle_column_key()): building every client's row takes longer than key repeat
         on a large cluster. Any other key draws the screen around the pads built
-        before, and a scroll key only moves the view over them. While the 's' menu is
-        open, it is drawn instead.
+        before, and a scroll key only moves the view over them. While the 's' or 'c'
+        menu is open, it is drawn instead.
         """
         if fresh:
             self.table_size = None
-        if self.sort_row is not None:
-            self.draw_sort_menu(key)
+        if self.sort_row is not None or self.column_row is not None:
+            if self.sort_row is not None:
+                self.draw_sort_menu(key)
+            else:
+                self.draw_column_menu(key)
             curses.doupdate()
             return
         if self.table_size is None or scroll_steps(key, 1) == (0, 0):
@@ -1591,67 +1641,108 @@ class Tui:
             self.stdscr.erase()
         self.height, self.width = self.stdscr.getmaxyx()
 
-    def draw_sort_menu(self, key):
-        """Draw the 's' menu: the columns, scrolled to keep the selected row (reversed) in
-        view, and how the selected one is computed."""
+    def draw_menu(self, key, head, items, row, foot):
+        """Draw a menu: the head lines, a blank line, the items scrolled to keep the
+        selected one (row) in view and reversed, a blank line and the foot lines; head
+        and foot lines are (text, attr)."""
         self.blank_screen(key)
-        period = f"{self.deriver.mgr_stats_period:g}"
-        view = max(1, self.height - 7)  # 4 lines above the list, 3 below
+        view = max(1, self.height - len(head) - len(foot) - 2)
         # move the list only as far as the selected row needs
         self.menu_off = scroll(
-            min(max(self.menu_off, self.sort_row - view + 1), self.sort_row),
-            0,
-            len(COLUMNS),
-            view,
+            min(max(self.menu_off, row - view + 1), row), 0, len(items), view
         )
-        shown = COLUMNS[self.menu_off : self.menu_off + view]
+        shown = items[self.menu_off : self.menu_off + view]
         lines = [
-            (0, "Sort clients by (highest first)", curses.A_STANDOUT | curses.A_BOLD),
-            (
-                1,
-                'Up/Down to select, Enter to sort by it, "q" or Esc to go back',
-                curses.A_DIM,
-            ),
-            (
-                2,
+            *head,
+            ("", curses.A_NORMAL),
+            *(
                 (
-                    f"{NOW}: current value | {SINCE_MOUNT}: total since the client mounted | "
-                    f"{LAST_UPDATE}: of the change since the previous sample (mgr/stats "
-                    f'updates every {period} s), "-" if nothing happened | N/A: the '
-                    "client does not report it"
-                ),
-                curses.A_DIM,
+                    text,
+                    curses.A_REVERSE if self.menu_off + i == row else curses.A_NORMAL,
+                )
+                for i, text in enumerate(shown)
             ),
+            ("", curses.A_NORMAL),
+            *foot,
         ]
-        lines += [
-            (
-                4 + i,
-                f"{col.name:<8}{col.when:<13}{col.desc}",
-                curses.A_REVERSE
-                if self.menu_off + i == self.sort_row
-                else curses.A_NORMAL,
-            )
-            for i, col in enumerate(shown)
-        ]
-        selected = COLUMNS[self.sort_row]
-        lines += [
-            (5 + len(shown), f"{selected.name} = {selected.formula}", curses.A_BOLD),
-            (
-                6 + len(shown),
-                (
-                    "x[0], x[1]: the pair mgr/stats reports for counter x; d(x): its "
-                    "change since the previous sample; T: seconds since the refresh "
-                    f"before it, at least {period}"
-                ),
-                curses.A_DIM,
-            ),
-        ]
-        for y, text, attr in lines:
+        for y, (text, attr) in enumerate(lines):
             try:
                 self.stdscr.addnstr(y, 0, text, self.width - 1, attr)
             except curses.error:
                 pass
         self.stdscr.noutrefresh()
+
+    def draw_sort_menu(self, key):
+        """Draw the 's' menu: the columns, and how the selected one is computed."""
+        period = f"{self.deriver.mgr_stats_period:g}"
+        selected = COLUMNS[self.sort_row]
+        self.draw_menu(
+            key,
+            [
+                ("Sort clients by (highest first)", curses.A_STANDOUT | curses.A_BOLD),
+                (
+                    'Up/Down to select, Enter to sort by it, "q" or Esc to go back',
+                    curses.A_DIM,
+                ),
+                (
+                    (
+                        f"{NOW}: current value | {SINCE_MOUNT}: total since the client "
+                        f"mounted | {LAST_UPDATE}: of the change since the previous sample "
+                        f'(mgr/stats updates every {period} s), "-" if nothing happened | '
+                        "N/A: the client does not report it"
+                    ),
+                    curses.A_DIM,
+                ),
+            ],
+            [f"{col.name:<8}{col.when:<13}{col.desc}" for col in COLUMNS],
+            self.sort_row,
+            [
+                (f"{selected.name} = {selected.formula}", curses.A_BOLD),
+                (
+                    (
+                        "x[0], x[1]: the pair mgr/stats reports for counter x; d(x): its "
+                        "change since the previous sample; T: seconds since the refresh "
+                        f"before it, at least {period}"
+                    ),
+                    curses.A_DIM,
+                ),
+            ],
+        )
+
+    def draw_column_menu(self, key):
+        """Draw the 'c' menu: the SELECTABLE_COLUMNS, each checked if shown."""
+        self.draw_menu(
+            key,
+            [
+                ("Columns shown", curses.A_STANDOUT | curses.A_BOLD),
+                (
+                    (
+                        'Up/Down to select, Space to show or hide it, Enter, "q" or Esc to '
+                        "go back"
+                    ),
+                    curses.A_DIM,
+                ),
+            ],
+            [
+                f"[{' ' if col in self.hidden else 'x'}] {name:<11}{COLUMN_DESCS[col]}"
+                for name, col in SELECTABLE_COLUMNS.items()
+            ],
+            self.column_row,
+            [(f"{COL_HOST} is always shown", curses.A_DIM)],
+        )
+
+    def handle_column_key(self, key):
+        """While the 'c' menu is open: move its selection with key, show or hide the
+        selected column on Space, and close the menu on Enter or a QUIT_KEYS key."""
+        if key in ENTER_KEYS or key in QUIT_KEYS:
+            self.column_row = None
+        elif key == ord(" "):
+            col = list(SELECTABLE_COLUMNS.values())[self.column_row]
+            self.hidden ^= {col}
+            self.table_size = None  # pads are of the old columns
+        else:
+            drow = scroll_steps(key, len(SELECTABLE_COLUMNS))[0]
+            self.column_row = scroll(self.column_row, drow, len(SELECTABLE_COLUMNS), 1)
 
     def handle_sort_key(self, key):
         """Open the 's' menu on 's'; while it is open, move its selection with key, and close it
@@ -1758,10 +1849,14 @@ class Tui:
                 key = mouse_key()
             if self.filter_input is not None:
                 self.handle_filter_key(key)
+            elif self.column_row is not None:
+                self.handle_column_key(key)
             elif key in QUIT_KEYS and self.sort_row is None:
                 return
             elif key == ord("/") and self.sort_row is None:
                 self.filter_input = self.filter or ""
+            elif key == ord("c") and self.sort_row is None:
+                self.column_row = 0
             else:
                 self.handle_sort_key(key)
 
@@ -1776,6 +1871,7 @@ class Batch:
         self.refresh_interval_secs = args.delay
         self.sort_column = SORT_KEYS[args.sort]
         self.filter = args.filter  # row_matches() text of the rows printed; None: all
+        self.hidden = args.hidden  # table columns not printed
         self.json = args.json  # print json_line()s
         # widest text seen per row_texts() column, so columns never shrink
         self.col_width = {}
@@ -1783,8 +1879,10 @@ class Batch:
     def batch_table(self, snapshot):
         """Return the lines --batch prints for snapshot: the clients line, the table
         heading and a row per client that self.filter matches, by self.sort_column."""
-        texts = table_texts(snapshot, self.sort_column, self.filter, self.col_width)
-        heading, column_spans = table_heading(self.col_width)
+        texts = table_texts(
+            snapshot, self.sort_column, self.filter, self.hidden, self.col_width
+        )
+        heading, column_spans = table_heading(self.col_width, self.hidden)
         return [
             clients_line(snapshot.counts, snapshot.errors),
             heading.rstrip(),
@@ -1855,7 +1953,8 @@ if __name__ == "__main__":
         "Home/End jump to its first/last column. Press s to choose the metric clients "
         "are sorted by (highest first); that menu says what each column is and how it "
         "is computed. Press / to show only the clients whose hostname, IP or client id "
-        "contains a string (case-insensitive). q or Esc closes the menu, or quits. Select text with Shift+drag. "
+        "contains a string (case-insensitive). Press c to choose the columns shown (host "
+        "always is). q or Esc closes the menu, or quits. Select text with Shift+drag. "
         "With -b, print the table to stdout every refresh instead, like top -b; its "
         "first table has no rates (they need two samples), so -b -n 2 is the shortest "
         "run with them if -d is at least the mgr_stats_period (5 s by default). "
@@ -1865,7 +1964,8 @@ if __name__ == "__main__":
         "(counts by kind), errors, and rows by the sort column, each with client_id, "
         "host, mount_root and a field per column named as in the table heading; a field "
         "the client does not report or that is unknown is absent, an idle one ('-' in "
-        "the table) null. --save-state DIR saves the samples of a -b -n N run, "
+        "the table) null; --columns and --hide-columns do not change it. "
+        "--save-state DIR saves the samples of a -b -n N run, "
         "anonymized (hostnames, addresses, paths, kernel versions; error reasons "
         "dropped), and --load-state DIR replays them in place of a cluster, -b or not, "
         "paced as captured or, with --no-delay, at once; "
@@ -1895,6 +1995,21 @@ if __name__ == "__main__":
         metavar="TEXT",
         help="Show only the clients whose hostname, IP or client id contains TEXT "
         "(case-insensitive); in the interactive view, / changes it",
+    )
+    columns = parser.add_mutually_exclusive_group()
+    columns.add_argument(
+        "--columns",
+        type=parse_column_list,
+        metavar="LIST",
+        help="Show only these columns, comma-separated, as the table heading names "
+        "them without units, e.g. rsp,wsp,mount_root; host is always shown; in the "
+        "interactive view, c changes them",
+    )
+    columns.add_argument(
+        "--hide-columns",
+        type=parse_column_list,
+        metavar="LIST",
+        help="Hide these columns, named as for --columns; host cannot be hidden",
     )
     parser.add_argument(
         "-b",
@@ -1946,6 +2061,9 @@ if __name__ == "__main__":
                 parser.error(f"{option} does not apply to --load-state")
     if args.no_delay and args.load_state is None:
         parser.error("--no-delay requires --load-state")
+    if COL_HOST in (args.hide_columns or ()):
+        parser.error(f"--hide-columns: {COL_HOST} cannot be hidden")
+    args.hidden = hidden_columns(args.columns, args.hide_columns)
     if args.id is None:
         args.id = "admin"
     if args.delay is None:

@@ -153,7 +153,8 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   find the clients hogging the cluster: throughput, read, write and metadata
   ops/s, latencies, inode cache size, and recent cap and dentry lease hit
   rates. `/` (or `--filter`) shows only the clients whose hostname, IP or
-  client ID contains a string. `-b` prints the table to stdout every
+  client ID contains a string; `c` (or `--columns` / `--hide-columns`)
+  chooses the columns shown. `-b` prints the table to stdout every
   refresh, like `top -b`;
   `-b --json` prints each sample as a JSON line (JSONL) instead.
   `-b -n N --save-state DIR` also saves the samples, anonymized, and

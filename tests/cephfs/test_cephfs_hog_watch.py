@@ -72,22 +72,24 @@ def mock_collector():
     return collector
 
 
-def make_tui(delay=1, sort="chit", filter_text=None):
-    """A Tui for --delay delay, --sort sort and --filter filter_text, over a mock
-    Collector and a Deriver."""
+def make_tui(delay=1, sort="chit", filter_text=None, hidden=frozenset()):
+    """A Tui for --delay delay, --sort sort, --filter filter_text and hidden columns,
+    over a mock Collector and a Deriver."""
     return ct.Tui(
-        argparse.Namespace(delay=delay, sort=sort, filter=filter_text),
+        argparse.Namespace(delay=delay, sort=sort, filter=filter_text, hidden=hidden),
         mock_collector(),
         ct.Deriver(ct.DEFAULT_MGR_STATS_PERIOD),
         threading.Event(),
     )
 
 
-def make_batch(delay=1, sort="chit", json=False, filter_text=None):
-    """A Batch for --delay delay, --sort sort, --json and --filter filter_text, over a
-    mock Collector and a Deriver."""
+def make_batch(delay=1, sort="chit", json=False, filter_text=None, hidden=frozenset()):
+    """A Batch for --delay delay, --sort sort, --json, --filter filter_text and hidden
+    columns, over a mock Collector and a Deriver."""
     return ct.Batch(
-        argparse.Namespace(delay=delay, sort=sort, json=json, filter=filter_text),
+        argparse.Namespace(
+            delay=delay, sort=sort, json=json, filter=filter_text, hidden=hidden
+        ),
         mock_collector(),
         ct.Deriver(ct.DEFAULT_MGR_STATS_PERIOD),
         threading.Event(),
@@ -989,6 +991,149 @@ class SortMenuKeysTest(unittest.TestCase):
         self.assertEqual(menu.call_count, 2)
 
 
+class ColumnMenuTest(unittest.TestCase):
+    def setUp(self):
+        self.app = make_tui(delay=10)
+
+    def press(self, *keys):
+        for key in keys:
+            self.app.handle_column_key(key)
+
+    def open_menu(self):
+        self.app.column_row = 0
+
+    def test_space_toggles_the_selected_column_and_drops_the_built_table(self):
+        self.open_menu()
+        self.app.table_size = (10, 10)
+        self.press(ct.curses.KEY_DOWN, ord(" "))
+        self.assertEqual(self.app.hidden, {"DENTRY_LEASE"})
+        self.assertIsNone(self.app.table_size)
+        self.press(ord(" "))
+        self.assertEqual(self.app.hidden, set())
+
+    def test_toggling_leaves_the_options_alone(self):
+        hidden = frozenset({ct.COL_MOUNT_ROOT})
+        app = make_tui(hidden=hidden)
+        app.column_row = len(ct.SELECTABLE_COLUMNS) - 1
+        app.handle_column_key(ord(" "))
+        self.assertEqual(app.hidden, set())
+        self.assertEqual(hidden, {ct.COL_MOUNT_ROOT})
+
+    def test_selection_stays_in_the_menu(self):
+        self.open_menu()
+        self.press(ct.curses.KEY_UP)
+        self.assertEqual(self.app.column_row, 0)
+        self.press(ct.curses.KEY_NPAGE, ct.WHEEL_DOWN)
+        self.assertEqual(self.app.column_row, len(ct.SELECTABLE_COLUMNS) - 1)
+
+    def test_enter_and_quit_keys_close_it(self):
+        for key in (*ct.ENTER_KEYS, *ct.QUIT_KEYS):
+            self.open_menu()
+            self.press(key)
+            self.assertIsNone(self.app.column_row)
+
+    def run_keys(self, *keys):
+        """Run run_display() on keys; return how many keys were left unread."""
+        keys = list(keys)
+        app = self.app
+        app.stdscr = mock.Mock()
+        app.stdscr.getch.side_effect = lambda: (
+            keys.pop(0) if keys else app.exit_ev.set()
+        )
+        stats = {ct.GLOBAL_METRICS_KEY: {"client.1": []}}
+        with (
+            mock.patch.object(app.collector, "collect", return_value=raw_sample(stats)),
+            mock.patch.object(app.deriver, "snapshot", return_value={}),
+            mock.patch.object(app, "draw"),
+        ):
+            app.run_display()
+        return len(keys)
+
+    def test_c_opens_it_and_quit_keys_close_it_before_quitting(self):
+        for key in ct.QUIT_KEYS:
+            self.assertEqual(self.run_keys(ord("c"), key, key, ord("c")), 1)
+            self.assertIsNone(self.app.column_row)
+
+    def test_other_menus_do_not_open_over_it(self):
+        self.run_keys(ord("c"), ord("s"), ord("/"))
+        self.assertEqual(self.app.column_row, 0)
+        self.assertIsNone(self.app.sort_row)
+        self.assertIsNone(self.app.filter_input)
+
+    def test_c_does_not_open_it_over_the_sort_menu(self):
+        self.run_keys(ord("s"), ord("c"))
+        self.assertIsNone(self.app.column_row)
+
+    def drawn(self, draw):
+        """Return {y: (text, attr)} that draw (a Tui method taking a key) draws."""
+        app = self.app
+        app.stdscr = mock.Mock()
+        app.stdscr.getmaxyx.return_value = (100, 200)
+        draw(-1)
+        return {
+            c.args[0]: (c.args[2], c.args[4]) for c in app.stdscr.addnstr.mock_calls
+        }
+
+    def test_menu_checks_the_shown_columns_and_reverses_the_selected_one(self):
+        self.app.hidden = {"READ_IO_SPEED"}
+        self.app.column_row = 1
+        lines = self.drawn(self.app.draw_column_menu)
+        items = [lines[3 + i] for i in range(len(ct.SELECTABLE_COLUMNS))]
+        self.assertTrue(items[0][0].startswith("[x] chit "))
+        self.assertTrue(items[8][0].startswith("[ ] rsp "))
+        self.assertTrue(items[-1][0].startswith("[x] mount_root "))
+        self.assertNotIn("host", " ".join(t.split()[2] for t, _ in items))
+        self.assertEqual([attr for _, attr in items].index(ct.curses.A_REVERSE), 1)
+        self.assertIn("host is always shown", lines[4 + len(items)][0])
+
+    def test_sort_menu_keeps_its_layout(self):
+        self.app.sort_row = 2
+        lines = self.drawn(self.app.draw_sort_menu)
+        n = len(ct.COLUMNS)
+        self.assertEqual(lines[0][0], "Sort clients by (highest first)")
+        self.assertEqual(lines[3][0], "")
+        self.assertTrue(lines[4][0].startswith("chit "))
+        self.assertEqual(lines[6][1], ct.curses.A_REVERSE)
+        self.assertTrue(lines[5 + n][0].startswith("ofiles = "))
+
+
+class ColumnOptionsTest(unittest.TestCase):
+    def test_parse_column_list(self):
+        self.assertEqual(
+            ct.parse_column_list("rsp,host,mount_root"), ["rsp", "host", "mount_root"]
+        )
+        for text, bad in (("rsp,CAP_HIT", "'CAP_HIT'"), ("rsp,", "''"), ("", "''")):
+            with (
+                self.subTest(text=text),
+                self.assertRaisesRegex(argparse.ArgumentTypeError, bad),
+            ):
+                ct.parse_column_list(text)
+
+    def test_columns_hide_the_others_but_host(self):
+        hidden = ct.hidden_columns(["rsp", "host"], None)
+        self.assertEqual(
+            hidden, set(ct.SELECTABLE_COLUMNS.values()) - {"READ_IO_SPEED"}
+        )
+        self.assertNotIn(ct.COL_HOST, hidden)
+
+    def test_hide_columns_hide_those(self):
+        self.assertEqual(
+            ct.hidden_columns(None, ["rsp", "client_id"]),
+            {"READ_IO_SPEED", ct.COL_CLIENT_ID},
+        )
+        self.assertEqual(ct.hidden_columns(None, None), set())
+
+    def test_heading_leaves_hidden_columns_out(self):
+        heading, spans = ct.table_heading(
+            {}, ct.hidden_columns(["rsp", "mount_root"], None)
+        )
+        self.assertEqual(heading.split(), ["rsp(MiB/s)", "host", "mount_root"])
+        self.assertEqual(
+            list(spans),
+            [ct.COLUMN_GAP, "READ_IO_SPEED", ct.COL_HOST, ct.COL_MOUNT_ROOT],
+        )
+
+
 class ColumnsTest(unittest.TestCase):
     def test_keys_are_unique_and_needs_are_counters(self):
         self.assertEqual(len(set(ct.COLUMN_KEYS)), len(ct.COLUMNS))
@@ -1079,7 +1224,9 @@ class RefreshClientsTest(unittest.TestCase):
                 app.sort_column = column
                 app.rows_pad = mock.Mock()
                 app.rows_pad.getyx.return_value = (0, 0)
-                texts = ct.table_texts(snap, app.sort_column, None, app.col_width)
+                texts = ct.table_texts(
+                    snap, app.sort_column, None, set(), app.col_width
+                )
                 app.draw_rows(column_spans, texts)
                 drawn = {
                     call.args[0]: call.args[2]
@@ -1094,7 +1241,9 @@ class RefreshClientsTest(unittest.TestCase):
         _, column_spans = ct.table_heading({})
         app.rows_pad = mock.Mock()
         app.rows_pad.getyx.return_value = (0, 0)
-        texts = ct.table_texts(snapshot({"client.1": meta}), app.sort_column, None, {})
+        texts = ct.table_texts(
+            snapshot({"client.1": meta}), app.sort_column, None, set(), {}
+        )
         app.draw_rows(column_spans, texts)
         drawn = {
             call.args[1]: call.args[2] for call in app.rows_pad.addnstr.call_args_list
@@ -1144,6 +1293,25 @@ class BuildTableTest(unittest.TestCase):
         self.assertEqual(widths, [x + len(self.ROOT) + 1] * 2)
 
 
+class BuildTableHiddenTest(unittest.TestCase):
+    def test_hidden_columns_are_not_drawn_and_narrow_the_pads(self):
+        meta = {"valid_metrics": ALL_METRICS, "hostname": "h1", "root": "/r"}
+        snap = snapshot({"client.1": meta})
+        widths = {}
+        for hidden in (frozenset(), frozenset({ct.COL_CLIENT_ID, ct.COL_MOUNT_ROOT})):
+            app = make_tui(hidden=hidden)
+            with mock.patch.object(ct.curses, "newpad") as newpad:
+                pad = newpad.return_value
+                pad.getyx.return_value = (0, 0)
+                app.build_table(snap)
+            drawn = [c.args[2] for c in pad.addnstr.mock_calls]
+            widths[hidden] = newpad.call_args_list[0].args[1]
+            self.assertIn("h1", drawn)
+            self.assertEqual("/r" in drawn, not hidden)
+            self.assertEqual("1" in drawn, not hidden)
+        self.assertLess(widths[max(widths, key=len)], widths[frozenset()])
+
+
 class BatchTableTest(unittest.TestCase):
     def test_rows_sort_by_column_and_line_up_under_the_heading(self):
         app = make_batch(sort="rsp")
@@ -1170,6 +1338,24 @@ class BatchTableTest(unittest.TestCase):
         x = heading.index(ct.COL_MOUNT_ROOT)
         self.assertEqual([r[x:] for r in rows], ["/r", "/r", "N/A"])
         self.assertEqual(heading, heading.rstrip())
+
+    def test_hidden_columns_are_not_printed(self):
+        app = make_batch(sort="rsp", hidden=frozenset({"READ_IO_SPEED", "mount_root"}))
+        meta = {"valid_metrics": ALL_METRICS, "hostname": "h", "root": "/r"}
+        snap = snapshot(
+            {"client.1": meta, "client.22": meta},
+            {
+                "client.1": sample_values(READ_IO_SPEED=1.5),
+                "client.22": sample_values(READ_IO_SPEED=30.25),
+            },
+        )
+        heading, *rows = app.batch_table(snap)[1:]
+        self.assertNotIn("rsp", heading)
+        self.assertNotIn(ct.COL_MOUNT_ROOT, heading)
+        # still sorted by the hidden rsp, and lined up
+        x = heading.index(ct.COL_CLIENT_ID)
+        self.assertEqual([r[x:].split()[0] for r in rows], ["22", "1"])
+        self.assertEqual(heading.split()[-2:], [ct.COL_HOST, ct.COL_CLIENT_ID])
 
 
 class BuildSnapshotTest(unittest.TestCase):
@@ -2352,6 +2538,37 @@ class CliTest(unittest.TestCase):
         (line,) = [json.loads(x) for x in r.stdout.splitlines()]
         self.assertEqual(line["filter"], "2")
         self.assertEqual([x["client_id"] for x in line["rows"]], [2])
+
+    def test_column_options(self):
+        for args, message in (
+            (
+                ("--columns", "rsp", "--hide-columns", "wsp"),
+                "not allowed with argument",
+            ),
+            (("--hide-columns", "rsp,host"), "--hide-columns: host cannot be hidden"),
+            (("--columns", "rsp,nope"), "invalid column(s) 'nope' (choose from chit,"),
+        ):
+            with self.subTest(args=args):
+                r = self.run_script(*args)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(message, r.stderr)
+
+    def test_columns_select_the_table_but_not_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = ct.CaptureWriter(Path(tmp), 5)
+            stats = whole_stats(
+                {"client.1": metrics()},
+                {"client.1": {"hostname": "n1", "valid_metrics": ALL_METRICS}},
+            )
+            writer.sample(raw_sample(stats))
+            replay = ("--load-state", tmp, "-b", "--no-delay", "--columns", "rsp,host")
+            table = self.run_script(*replay)
+            js = self.run_script(*replay, "--json")
+            all_js = self.run_script(*replay[:-2], "--json")
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertEqual(table.stdout.splitlines()[1].split(), ["rsp(MiB/s)", "host"])
+        self.assertEqual(js.returncode, 0, js.stderr)
+        self.assertEqual(js.stdout, all_js.stdout)
 
     def test_error_exits_1_with_message(self):
         r = self.run_script(env={**os.environ, "CEPH_CONF": "/nonexistent/ceph.conf"})
