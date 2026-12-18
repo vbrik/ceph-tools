@@ -473,9 +473,15 @@ def _clients(r):
 _RENDER = {"stuck": _stuck, "caps": _caps, "writers": _writers, "placement": _placement, "clients": _clients}
 
 
+def _printable(line):
+    """`line` with control characters as escapes (\\x1b, \\n): file names and
+    client hostnames come from users, and must not drive the terminal."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in line)
+
+
 def _block(lines):
     """A section: its first line of content goes on the header line."""
-    head, *body = lines
+    head, *body = map(_printable, lines)
     if body:
         head = f"{head:<8} {body.pop(0).strip()}"
     return "\n".join([head] + body)
@@ -483,7 +489,7 @@ def _block(lines):
 
 def render(report, sections):
     blocks = [_block(_RENDER[s](report)) for s in SECTIONS if s in sections]
-    return "\n\n".join([_header(report)] + blocks) + "\n"
+    return "\n\n".join([_printable(_header(report))] + blocks) + "\n"
 
 
 # ------------------------------------------------- owning rank, size check

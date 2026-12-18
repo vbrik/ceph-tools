@@ -260,6 +260,17 @@ class RenderTest(unittest.TestCase):
         self.assertIn("STUCK    dirfrag 001*  freezingdir\n  (depth 0: pins on child inodes not visible)", out)
         self.assertIn("8 dirfrags  80130 entries", out)
 
+    def test_render_escapes_control_characters(self):
+        # File names and client hostnames come from users; they must not drive the terminal.
+        r = fixture_report(hosts={1073945355: "evil\x1b]0;x\x07"})
+        dn = next(d for d in r.tree.dir["dirfrags"][0]["dentries"] if d["path"].endswith("/f3454"))
+        dn["path"] = dn["path"][: -len("f3454")] + "f\x1b[2J\nSTUCK fake"
+        out = di.render(r, di.SECTIONS)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\x07", out)
+        self.assertIn("f\\x1b[2J\\nSTUCK fake", out)
+        self.assertIn("evil\\x1b]0;x\\x07 (1073945355)", out)
+
     def test_render_without_ops(self):
         r = fixture_report()
         r.ops = None
