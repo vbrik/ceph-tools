@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""
+Why is a CephFS directory stuck? Takes one size-checked `dump tree <dir> 1`
+on the MDS rank that owns the directory and reports the auth pins blocking a
+dirfrag freeze (e.g. a hung `internal op fragmentdir`), the requests waiting on
+the directory, caps being revoked, transitional locks, and writers.
+
+Design: docs/superpowers/specs/2026-12-18-cephfs-dir-inspect-design.md
+"""
+
+from dataclasses import dataclass
+
+# ---------------------------------------------------------------- analysis
+
+# Lock states with no next state in the 17.2.5 lock state machines (locks.c).
+# Any other state is a transition, during which the lock holds an auth pin on
+# its object. A lock that is "sync" and unlocked is dumped as {}.
+STABLE_LOCK_STATES = frozenset({"sync", "lock", "excl", "mix", "tsyn", "xsyn"})
+
+# Inode states under which the MDS holds an auth pin (recovery, purge, export,
+# freeze).
+PINNING_STATES = frozenset(
+    {"needsrecover", "purging", "exporting", "exportingcaps", "freezing", "frozen"}
+)
+
+# `pins` entries (17.2.5 pin names) that mean an operation holds the object:
+# a lock holder, import/export, scrub, purge, truncate. "request" is reported
+# on its own. Not "fragmenting": the split sets it on every dentry of the
+# dirfrag it is freezing, so it explains nothing.
+OWNER_PINS = (
+    "lock",
+    "importing",
+    "importingcaps",
+    "exportingcaps",
+    "tempexporting",
+    "scrubqueue",
+    "scrubparent",
+    "purging",
+    "truncating",
+)
+
+
+@dataclass
+class Tree:
+    dir: dict  # the inspected directory's inode, with its dirfrags
+    children: dict[int, dict]  # inode number -> inode, for its dentries
+
+
+@dataclass
+class Pin:
+    name: str
+    kind: str  # "dentry" | "inode"
+    ino: int | None
+    auth_pins: int
+    owners: list[str]  # empty: unexplained
+    btime: str | None
+
+
+@dataclass
+class StuckFrag:
+    dirfrag: str
+    states: list[str]
+    extra_own_pins: int  # beyond the freeze's own
+    dentry_pins: int
+    inode_pins: int
+    pins: list[Pin]
+    partial: bool  # depth 0: pins on child inodes are not in the dump
+
+
+def normalize_path(path):
+    """A path as `dump tree` prints a dirfrag's: no trailing slash, root as ""."""
+    return path.rstrip("/")
+
+
+def load_tree(elements, path, ino=None):
+    """Find the inspected directory in a `dump tree` result.
+
+    It is the element with a dirfrag whose path is `path` (a depth-1 dump
+    also holds child directories with dirfrags of their own). With `ino`,
+    the directory must have that inode number."""
+    want = normalize_path(path)
+    found = [
+        e for e in elements if any(f.get("path") == want for f in e.get("dirfrags", []))
+    ]
+    if not found:
+        raise ValueError(f"{path or '/'} is not in the dump")
+    d = found[0]
+    if ino is not None and d["ino"] != ino:
+        raise ValueError(
+            f"{path or '/'} is inode {d['ino']:#x} in the dump, "
+            f"which does not match {ino:#x}"
+        )
+    linked = {dn["inode"] for f in d["dirfrags"] for dn in f.get("dentries", [])}
+    children = {e["ino"]: e for e in elements if e is not d and e["ino"] in linked}
+    return Tree(d, children)
+
+
+def pin_owners(obj):
+    """What visibly holds `obj` (a dentry or inode from the dump): empty if nothing."""
+    owners = []
+    pins = obj.get("pins", {})
+    if pins.get("request", 0) > 0:
+        owners.append("request")
+    for key, val in obj.items():
+        if (
+            key.endswith("lock")
+            and isinstance(val, dict)
+            and val
+            and val.get("state") not in STABLE_LOCK_STATES
+        ):
+            owners.append(f"{key} {val.get('state')}")
+    owners += [f"state {s}" for s in obj.get("states", []) if s in PINNING_STATES]
+    owners += [f"pin {p}" for p in OWNER_PINS if pins.get(p, 0) > 0]
+    return owners
+
+
+def stuck_frags(tree, depth):
+    """The directory's freezing or frozen dirfrags, with the auth pins blocking them.
+
+    A freeze completes when the dirfrag holds only its own pin and none of
+    its dentries or their inodes hold one (`dir_auth_pins`, which the dump
+    leaves out, so it is summed here)."""
+    stuck = []
+    for f in tree.dir.get("dirfrags", []):
+        if not (f.get("is_freezing") or f.get("is_frozen")):
+            continue
+        pins = []
+        dentry_pins = inode_pins = 0
+        for dn in f.get("dentries", []):
+            name = dn["path"].rsplit("/", 1)[-1]
+            child = tree.children.get(dn.get("inode"))
+            btime = child.get("btime") if child else None
+            if dn.get("auth_pins", 0) > 0:
+                dentry_pins += dn["auth_pins"]
+                pins.append(
+                    Pin(name, "dentry", dn.get("inode"), dn["auth_pins"], pin_owners(dn), btime)
+                )
+            if child and child.get("auth_pins", 0) > 0:
+                inode_pins += child["auth_pins"]
+                pins.append(
+                    Pin(name, "inode", child["ino"], child["auth_pins"], pin_owners(child), btime)
+                )
+        stuck.append(
+            StuckFrag(
+                dirfrag=f["dirfrag"],
+                states=f.get("states", []),
+                extra_own_pins=f.get("auth_pins", 0) - 1,
+                dentry_pins=dentry_pins,
+                inode_pins=inode_pins,
+                pins=pins,
+                partial=depth == 0,
+            )
+        )
+    return stuck
+
+
+def main():
+    pass
+
+
+if __name__ == "__main__":
+    main()
