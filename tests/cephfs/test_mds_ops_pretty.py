@@ -12,6 +12,8 @@ import time
 import unittest
 from unittest import mock
 
+import mds_common
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(REPO_ROOT, "cephfs", "mds-ops-pretty.py")
 
@@ -540,7 +542,7 @@ class NonUtf8OutputTest(unittest.TestCase):
 
     def test_client_ls(self):
         # Not a list of client records, but decoding is what's under test.
-        with mock.patch.object(mop, "_parse_client_records", side_effect=lambda r: r):
+        with mock.patch.object(mds_common, "_parse_client_records", side_effect=lambda r: r):
             data = self.run_real(mop.query_client_ls_live, 0)
         self.assertIn("\ufffd", data["ops"][0]["description"])
 
