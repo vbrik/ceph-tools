@@ -160,12 +160,26 @@ def stuck_frags(tree, depth):
             if dn.get("auth_pins", 0) > 0:
                 dentry_pins += dn["auth_pins"]
                 pins.append(
-                    Pin(name, "dentry", dn.get("inode"), dn["auth_pins"], pin_owners(dn), btime)
+                    Pin(
+                        name,
+                        "dentry",
+                        dn.get("inode"),
+                        dn["auth_pins"],
+                        pin_owners(dn),
+                        btime,
+                    )
                 )
             if child and child.get("auth_pins", 0) > 0:
                 inode_pins += child["auth_pins"]
                 pins.append(
-                    Pin(name, "inode", child["ino"], child["auth_pins"], pin_owners(child), btime)
+                    Pin(
+                        name,
+                        "inode",
+                        child["ino"],
+                        child["auth_pins"],
+                        pin_owners(child),
+                        btime,
+                    )
                 )
         stuck.append(
             StuckFrag(
@@ -200,7 +214,12 @@ def waiting_requests(ops, ino):
         if m and any(int(a[1], 16) == ino for a in INODE_ARGS_RE.finditer(m["args"])):
             td = op.get("type_data", {})
             found.append(
-                Waiting(m["action"], td.get("flag_point", "?"), int(m["client_id"]), op.get("age", 0))
+                Waiting(
+                    m["action"],
+                    td.get("flag_point", "?"),
+                    int(m["client_id"]),
+                    op.get("age", 0),
+                )
             )
     return found
 
@@ -236,7 +255,9 @@ def cap_bits(caps):
 @dataclass
 class ClientCaps:
     inodes: int = 0
-    revoking: list = field(default_factory=list)  # (name, bits issued, no longer pending)
+    revoking: list = field(
+        default_factory=list
+    )  # (name, bits issued, no longer pending)
     wanted: int = 0  # inodes where the client wants caps it hasn't been issued
 
 
@@ -258,7 +279,9 @@ def caps_by_client(tree):
         for cap in inode.get("client_caps", []):
             c = by_client.setdefault(cap["client_id"], ClientCaps())
             c.inodes += 1
-            revoking = cap_bits(cap.get("issued", "-")) - cap_bits(cap.get("pending", "-"))
+            revoking = cap_bits(cap.get("issued", "-")) - cap_bits(
+                cap.get("pending", "-")
+            )
             if revoking:
                 c.revoking.append((name, revoking))
             if cap_bits(cap.get("wanted", "-")) - cap_bits(cap.get("issued", "-")):
@@ -273,7 +296,9 @@ def transitional_locks(tree):
         for key, val in inode.items():
             if key.endswith("lock") and isinstance(val, dict) and val:
                 if val.get("state") not in STABLE_LOCK_STATES:
-                    found.append((name, key, val.get("state"), list(val.get("gather_set", []))))
+                    found.append(
+                        (name, key, val.get("state"), list(val.get("gather_set", [])))
+                    )
     return found
 
 
@@ -302,7 +327,9 @@ def placement(tree):
             {
                 "dirfrag": f["dirfrag"],
                 "dir_auth": f.get("dir_auth", ""),
-                "replicas": sorted(int(r) for r in f.get("auth_state", {}).get("replicas", {})),
+                "replicas": sorted(
+                    int(r) for r in f.get("auth_state", {}).get("replicas", {})
+                ),
                 "dentries": len(f.get("dentries", [])),
             }
             for f in d.get("dirfrags", [])
@@ -366,7 +393,7 @@ def _when(stamp):
 
 
 def _span(first, last):
-    """"2026-12-16 21:16:05 – 21:16:20": the end's date only if it differs."""
+    """ "2026-12-16 21:16:05 – 21:16:20": the end's date only if it differs."""
     a, b = _when(first), _when(last)
     return f"{a} – {b[11:] if a[:10] == b[:10] else b}"
 
@@ -396,7 +423,9 @@ def _stuck(r):
         out.append("  no freezing or frozen dirfrags")
     for f in frags:
         frag = f.dirfrag.partition(".")[2] or "*"  # the inode is in the header
-        out.append(f"  dirfrag {frag}  {' '.join(s for s in f.states if s not in _ROUTINE_STATES)}")
+        out.append(
+            f"  dirfrag {frag}  {' '.join(s for s in f.states if s not in _ROUTINE_STATES)}"
+        )
         if f.partial:
             out.append("  (depth 0: pins on child inodes not visible)")
         line = f"  blocking pins: {f.inode_pins} on child inodes, {f.dentry_pins} on dentries"
@@ -404,7 +433,9 @@ def _stuck(r):
             line += f", {f.extra_own_pins} on the dirfrag itself"
         out.append(line)
         unexplained = [p for p in f.pins if not p.owners]
-        out.append(f"  unexplained: {len(unexplained)}   {compress_names([p.name for p in unexplained])}".rstrip())
+        out.append(
+            f"  unexplained: {len(unexplained)}   {compress_names([p.name for p in unexplained])}".rstrip()
+        )
         born = sorted(p.btime for p in unexplained if p.btime)
         if born:
             out.append(f"    created {_span(born[0], born[-1])} UTC")
@@ -417,11 +448,16 @@ def _stuck(r):
     waiting = waiting_requests(r.ops, r.ino)
     if waiting:
         oldest = max(w.age for w in waiting)
-        out.append(f"  waiting on this dir: {len(waiting)} requests, oldest {fmt_dur(oldest)}")
+        out.append(
+            f"  waiting on this dir: {len(waiting)} requests, oldest {fmt_dur(oldest)}"
+        )
         actions = Counter(w.action for w in waiting)
         clients = sorted({_client(r, w.client) for w in waiting})
         out.append(
-            "    " + ", ".join(f"{a} ×{n}" for a, n in actions.most_common()) + "   " + ", ".join(clients)
+            "    "
+            + ", ".join(f"{a} ×{n}" for a, n in actions.most_common())
+            + "   "
+            + ", ".join(clients)
         )
     else:
         out.append("  waiting on this dir: none")
@@ -449,14 +485,20 @@ def _caps(r):
         return ["CAPS", "  revoking: none   transitional locks: none"]
     out.append("  transitional locks: " + ("none" if not locks else ""))
     for name, lock, state, gather in locks:
-        out.append(f"    {name}  {lock} {state}" + (f"  waiting on ranks {gather}" if gather else ""))
+        out.append(
+            f"    {name}  {lock} {state}"
+            + (f"  waiting on ranks {gather}" if gather else "")
+        )
     return [line.rstrip() for line in out]
 
 
 def _writers(r):
     w = writers(r.tree)
     return ["WRITERS"] + (
-        [f"  {_client(r, cid)}: {compress_names(names)}" for cid, names in sorted(w.items())]
+        [
+            f"  {_client(r, cid)}: {compress_names(names)}"
+            for cid, names in sorted(w.items())
+        ]
         or ["  none"]
     )
 
@@ -487,7 +529,13 @@ def _clients(r):
     )
 
 
-_RENDER = {"stuck": _stuck, "caps": _caps, "writers": _writers, "placement": _placement, "clients": _clients}
+_RENDER = {
+    "stuck": _stuck,
+    "caps": _caps,
+    "writers": _writers,
+    "placement": _placement,
+    "clients": _clients,
+}
 
 
 def _printable(line):
@@ -506,7 +554,10 @@ def _block(lines):
 
 def render(report, sections):
     blocks = [_block(_RENDER[s](report)) for s in SECTIONS if s in sections]
-    head = "\n".join(_printable(line) for line in [_header(report)] + [f"NOTE: {n}" for n in report.notes])
+    head = "\n".join(
+        _printable(line)
+        for line in [_header(report)] + [f"NOTE: {n}" for n in report.notes]
+    )
     return "\n\n".join([head] + blocks) + "\n"
 
 
@@ -551,15 +602,29 @@ def _read_fnode(pool, obj):
     with tempfile.NamedTemporaryFile(prefix="fnode-") as tmp:
         for cmd in (
             ["rados", "-p", pool, "getomapheader", obj, tmp.name],
-            ["ceph-dencoder", "type", "fnode_t", "import", tmp.name, "decode", "dump_json"],
+            [
+                "ceph-dencoder",
+                "type",
+                "fnode_t",
+                "import",
+                tmp.name,
+                "decode",
+                "dump_json",
+            ],
         ):
             try:
                 r = subprocess.run(
-                    cmd, capture_output=True, text=True, errors="replace",
-                    check=False, timeout=LOOKUP_TIMEOUT,
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                    timeout=LOOKUP_TIMEOUT,
                 )
             except subprocess.TimeoutExpired:
-                raise RuntimeError(f"{cmd[0]} on {obj}: no answer within {LOOKUP_TIMEOUT}s") from None
+                raise RuntimeError(
+                    f"{cmd[0]} on {obj}: no answer within {LOOKUP_TIMEOUT}s"
+                ) from None
             except OSError as e:
                 raise RuntimeError(f"{cmd[0]} on {obj}: {e}") from None
             if r.returncode != 0:
@@ -578,7 +643,9 @@ def estimate(fnodes, depth):
 
     At depth 1 the dump also holds the subdirectories' entries; their count
     isn't stored, so the recursive count stands in as an upper bound."""
-    entries = sum(f["fragstat"]["num_files"] + f["fragstat"]["num_subdirs"] for f in fnodes)
+    entries = sum(
+        f["fragstat"]["num_files"] + f["fragstat"]["num_subdirs"] for f in fnodes
+    )
     bound = False
     if depth == 1 and sum(f["fragstat"]["num_subdirs"] for f in fnodes) > 0:
         entries = sum(f["rstat"]["rfiles"] + f["rstat"]["rsubdirs"] for f in fnodes)
@@ -704,15 +771,27 @@ def path_to_dentry(path, pool, rank_target):
         value = None
         with tempfile.NamedTemporaryFile(prefix="dentry-") as tmp:
             for frag in frags:
-                cmd = ["rados", "-p", pool, "getomapval", frag_object(ino, frag), f"{name}_head", tmp.name]
+                cmd = [
+                    "rados",
+                    "-p",
+                    pool,
+                    "getomapval",
+                    frag_object(ino, frag),
+                    f"{name}_head",
+                    tmp.name,
+                ]
                 r = _run_lookup(cmd)
                 if r is None:
-                    _die(f"{' '.join(cmd[:6])}: no answer within {LOOKUP_TIMEOUT}s (or no rados)")
+                    _die(
+                        f"{' '.join(cmd[:6])}: no answer within {LOOKUP_TIMEOUT}s (or no rados)"
+                    )
                 if r.returncode == 0:
                     value = open(tmp.name, "rb").read()
                     break
         if value is None:
-            _die(f"{path}: no entry for {name} in the metadata pool (not written out yet?)")
+            _die(
+                f"{path}: no entry for {name} in the metadata pool (not written out yet?)"
+            )
         try:
             ino = dentry_ino(value)
         except ValueError as e:
@@ -731,6 +810,7 @@ def path_to_ino(path, pool, rank_target):
 # ------------------------------------------- vetting what a dump will touch
 
 CEPH_NOSNAP = 0xFFFFFFFFFFFFFFFE
+
 
 def xattr_hint(path="<path>", descriptions=()):
     """How to get past an empty-valued xattr; `descriptions` as empty_xattrs gives them."""
@@ -854,7 +934,9 @@ def fs_info(fs):
     """(filesystem name, its metadata pool); `fs` None means the only filesystem."""
     cmd = ["ceph", "fs", "ls", "--format=json"]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=MDS_TELL_TIMEOUT)
+        r = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=MDS_TELL_TIMEOUT
+        )
     except (OSError, subprocess.TimeoutExpired) as e:
         _die(f"ceph fs ls failed: {e}")
     if r.returncode != 0:
@@ -862,7 +944,11 @@ def fs_info(fs):
     pools = {f["name"]: f["metadata_pool"] for f in json.loads(r.stdout)}
     if fs is None:
         if len(pools) != 1:
-            _die("several filesystems; pass --fs" if pools else "ceph fs ls: no filesystems")
+            _die(
+                "several filesystems; pass --fs"
+                if pools
+                else "ceph fs ls: no filesystems"
+            )
         fs = next(iter(pools))
     if fs not in pools:
         _die(f"no filesystem {fs} (there are: {', '.join(sorted(pools))})")
@@ -882,7 +968,9 @@ def resolve_dir(arg, meta_pool):
             _die(f"{arg}: {why} in pool {meta_pool}; pass the path instead")
         return path, ino
     if not arg.startswith("/"):
-        _die(f"{arg}: give an absolute path from the filesystem root, or an inode number 0x...")
+        _die(
+            f"{arg}: give an absolute path from the filesystem root, or an inode number 0x..."
+        )
     return normalize_path(arg) or "/", None
 
 
@@ -918,7 +1006,10 @@ def rank_daemon(fs, rank):
     try:
         r = subprocess.run(
             ["ceph", "fs", "dump", "--format=json"],
-            capture_output=True, text=True, check=False, timeout=MDS_TELL_TIMEOUT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=MDS_TELL_TIMEOUT,
         )
         data = json.loads(r.stdout) if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
@@ -979,35 +1070,49 @@ def capture(args):
     path, ino = resolve_dir(args.dir, pool)
     rank = args.rank
     if rank is None:
-        subtrees = {r: mds_tell(f"{fs}:{r}", ["get", "subtrees"]) for r in get_active_ranks(fs)}
+        subtrees = {
+            r: mds_tell(f"{fs}:{r}", ["get", "subtrees"]) for r in get_active_ranks(fs)
+        }
         try:
             rank = owning_rank(subtrees, path)
         except ValueError as e:
             _die(str(e))
     target = f"{fs}:{rank}"
     if path == "/":
-        _refuse("the root's inode record isn't stored as an entry, so its xattrs can't be checked")
+        _refuse(
+            "the root's inode record isn't stored as an entry, so its xattrs can't be checked"
+        )
     value = path_to_dentry(path, pool, target)
     if ino is not None and dentry_ino(value) != ino:
-        _die(f"{path} is inode {dentry_ino(value):#x} in the metadata pool, which does not match {ino:#x}")
+        _die(
+            f"{path} is inode {dentry_ino(value):#x} in the metadata pool, which does not match {ino:#x}"
+        )
     ino = dentry_ino(value)
     try:
         empty = empty_xattrs(value)
     except (ValueError, IndexError) as e:
         _die(f"{path}: can't read its inode record: {e}")
     if empty:
-        _refuse(f"{path} has {', '.join(empty)}: dumping it would crash the MDS. {xattr_hint(path, empty)}")
+        _refuse(
+            f"{path} has {', '.join(empty)}: dumping it would crash the MDS. {xattr_hint(path, empty)}"
+        )
     est = check_size(target, path, ino, pool, args.depth, args.max_entries)
     # Before the dumps, so a stall in a dump doesn't lose them.
     ops = mds_tell(target, ["ops"], fatal=False)
     # Depth 0 writes out only the directory's own inode (just checked); its
     # entries come as names, which shows which inodes depth 1 would write out.
-    before = rank_daemon(fs, rank)  # to tell, if a dump fails, whether it took the MDS down
+    before = rank_daemon(
+        fs, rank
+    )  # to tell, if a dump fails, whether it took the MDS down
     if before is None:
-        _refuse(f"can't tell whether rank {rank} is up:active (ceph fs dump failed); not dumping")
+        _refuse(
+            f"can't tell whether rank {rank} is up:active (ceph fs dump failed); not dumping"
+        )
     if before[2] != "up:active":
         # Suspected: a dump of an MDS in a bad state can crash it.
-        _refuse(f"rank {rank} is {before[2]} ({before[0]}), not up:active; not dumping it")
+        _refuse(
+            f"rank {rank} is {before[2]} ({before[0]}), not up:active; not dumping it"
+        )
     tree = _dump(fs, rank, path, ino, 0, before)
     depth, notes = 0, []
     if args.depth == 1:
@@ -1060,13 +1165,23 @@ def load(d):
         meta = json.loads((d / "meta.json").read_text())
         elements = json.loads((d / "tree.json").read_text())
         ops = json.loads((d / "ops.json").read_text())
-        hosts = {int(k): v for k, v in json.loads((d / "clients.json").read_text()).items()}
+        hosts = {
+            int(k): v for k, v in json.loads((d / "clients.json").read_text()).items()
+        }
         tree = load_tree(elements, meta["path"], meta["ino"])
     except (OSError, ValueError, KeyError) as e:
         _die(f"--from {d}: {e}")
     est = Estimate(**meta["estimate"]) if meta.get("estimate") else None
     return Report(
-        meta["path"], meta["ino"], meta["rank"], meta["depth"], est, tree, ops, hosts, meta.get("notes", [])
+        meta["path"],
+        meta["ino"],
+        meta["rank"],
+        meta["depth"],
+        est,
+        tree,
+        ops,
+        hosts,
+        meta.get("notes", []),
     )
 
 
@@ -1088,27 +1203,45 @@ def main(argv=None):
     )
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument(
-        "dir", nargs="?", metavar="DIR",
+        "dir",
+        nargs="?",
+        metavar="DIR",
         help="absolute path from the filesystem root, or inode number 0x...",
     )
     src.add_argument(
-        "--from", dest="from_dir", type=Path, metavar="DIR",
+        "--from",
+        dest="from_dir",
+        type=Path,
+        metavar="DIR",
         help="analyse a capture written by --save; runs no ceph or rados commands",
     )
     p.add_argument(
-        "--depth", type=int, choices=(0, 1), default=1,
+        "--depth",
+        type=int,
+        choices=(0, 1),
+        default=1,
         help="dump depth (default 1); 0 is cheaper but can't see pins on child inodes",
     )
     p.add_argument(
-        "--max-entries", type=int, default=20000, metavar="N",
+        "--max-entries",
+        type=int,
+        default=20000,
+        metavar="N",
         help="refuse directories with more entries than this (default 20000, ~130 MB "
         "and ~5 s of MDS lock at depth 1)",
     )
-    p.add_argument("--rank", type=int, help="MDS rank to ask (default: the one that owns DIR)")
-    p.add_argument("--fs", help="filesystem name (default: the only one)")
-    p.add_argument("--save", type=Path, metavar="DIR", help="write what was fetched to DIR")
     p.add_argument(
-        "--sections", type=_sections, default=SECTIONS, metavar="LIST",
+        "--rank", type=int, help="MDS rank to ask (default: the one that owns DIR)"
+    )
+    p.add_argument("--fs", help="filesystem name (default: the only one)")
+    p.add_argument(
+        "--save", type=Path, metavar="DIR", help="write what was fetched to DIR"
+    )
+    p.add_argument(
+        "--sections",
+        type=_sections,
+        default=SECTIONS,
+        metavar="LIST",
         help=f"comma list of {','.join(SECTIONS)} (default all)",
     )
     args = p.parse_args(argv)

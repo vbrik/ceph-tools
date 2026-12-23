@@ -132,8 +132,15 @@ def query_client_ls_live(mds_rank, client_id=None):
     that one session only (`client ls id=N`), much less output on a busy rank."""
     try:
         r = subprocess.run(
-            ["ceph", "tell", f"mds.{mds_rank}", "client", "ls",
-             *([f"id={client_id}"] if client_id is not None else []), "--format=json"],
+            [
+                "ceph",
+                "tell",
+                f"mds.{mds_rank}",
+                "client",
+                "ls",
+                *([f"id={client_id}"] if client_id is not None else []),
+                "--format=json",
+            ],
             capture_output=True,
             text=True,
             errors="replace",  # client metadata (e.g. mount root) may not be UTF-8
