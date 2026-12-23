@@ -244,10 +244,10 @@ class MdsInodePathTest(unittest.TestCase):
         self.assertIsNone(self.run_with(b"[]"))
 
     def test_timeout_is_a_miss(self):
-        timeout = subprocess.TimeoutExpired("ceph", mop.LOOKUP_TIMEOUT)
+        timeout = subprocess.TimeoutExpired("ceph", mds_common.LOOKUP_TIMEOUT)
         with mock.patch.object(mop.subprocess, "run", side_effect=timeout) as run:
             self.assertIsNone(mop._mds_inode_path("0x10", 1))
-        self.assertEqual(run.call_args.kwargs["timeout"], mop.LOOKUP_TIMEOUT)
+        self.assertEqual(run.call_args.kwargs["timeout"], mds_common.LOOKUP_TIMEOUT)
 
 
 def backtrace_json(*ancestors):
@@ -299,10 +299,10 @@ class RadosInodePathTest(unittest.TestCase):
         self.assertEqual(self.run.call_count, 1)
 
     def test_timeout_is_a_miss(self):
-        timeout = subprocess.TimeoutExpired("rados", mop.LOOKUP_TIMEOUT)
+        timeout = subprocess.TimeoutExpired("rados", mds_common.LOOKUP_TIMEOUT)
         with mock.patch.object(mop.subprocess, "run", side_effect=timeout) as run:
             self.assertIsNone(mop._rados_inode_path("0xabc", "pool"))
-        self.assertEqual(run.call_args.kwargs["timeout"], mop.LOOKUP_TIMEOUT)
+        self.assertEqual(run.call_args.kwargs["timeout"], mds_common.LOOKUP_TIMEOUT)
 
 
 class DefaultDataPoolTest(unittest.TestCase):
@@ -413,8 +413,21 @@ class PrintOpRowTest(unittest.TestCase):
         self.assertNotIn("unparseable", row)
         self.assertEqual(
             row.split(),
-            ["0", "?", "0ms", "0ms", "internal_op", "fragmentdir", "dispatched",
-             "-", "-", "mds.0:2", "-", "-"],
+            [
+                "0",
+                "?",
+                "0ms",
+                "0ms",
+                "internal_op",
+                "fragmentdir",
+                "dispatched",
+                "-",
+                "-",
+                "mds.0:2",
+                "n/a",
+                "-",
+                "-",
+            ],
         )
 
     def test_long_flag_point_not_truncated(self):
@@ -425,6 +438,76 @@ class PrintOpRowTest(unittest.TestCase):
             flag,
         )
         self.assertIn(f"  {flag}  ", row)
+
+
+class ExtraInfoTest(unittest.TestCase):
+    def info(self, rule, type_, wait, action="setfilelock"):
+        return mop.extra_info(
+            action,
+            f"rule {rule}, type {type_}, owner 15026360541095561132, pid 1944832, "
+            f"start 0, length 0, wait {wait} #0xabc",
+        )
+
+    def test_lock_requests(self):
+        for codes, expected in {
+            (2, 2, 1): "flock exclusive blocking pid=1944832",
+            (1, 1, 0): "fcntl shared nonblocking pid=1944832",
+            (2, 4, 0): "flock unlock pid=1944832",
+            (3, 4, 0): "fcntl-intr unlock pid=1944832",
+            (4, 4, 0): "flock-intr unlock pid=1944832",
+            (9, 8, 1): "rule=9 type=8 blocking pid=1944832",
+        }.items():
+            with self.subTest(codes=codes):
+                self.assertEqual(self.info(*codes), expected)
+
+    def test_unparseable_lock_request(self):
+        self.assertEqual(mop.extra_info("setfilelock", "#0xabc"), "?")
+
+    def test_other_actions(self):
+        mtime = "mtime=2026-06-23T10:00:00.000000+0000"
+        for (action, args), expected in {
+            ("getattr", "pAsLsXsFs #0xabc"): "pAsLsXsFs",
+            ("getattr", "- #0xabc"): "-",
+            ("setattr", f"mode=0100644 size=0 {mtime} #0xabc"): (
+                f"mode=0100644 size=0 {mtime}"
+            ),
+            ("setattr", "#0xabc"): "-",
+            ("setattr", "#0xabc/size=1 uid=2"): "-",
+            ("lookup", "#0xabc/name"): "n/a",
+            ("create", "#0xabc/owner_uid=1"): "n/a",
+            ("create", "owner_uid=1, owner_gid=2 #0xabc/f"): "not-implemented",
+        }.items():
+            with self.subTest(action=action, args=args):
+                self.assertEqual(mop.extra_info(action, args), expected)
+        self.assertEqual(self.info(2, 2, 1, action="getfilelock"), "not-implemented")
+
+    def test_setattr_time_not_taken_for_the_op_timestamp(self):
+        m = mop.DESC_RE.match(
+            "client_request(client.5:6 setattr size=0 "
+            "mtime=2026-06-23T10:00:00.000000+0000 #0xabc "
+            "2026-06-23T10:00:01.000000+0000 caller_uid=1, caller_gid=1{1,})"
+        )
+        self.assertEqual(
+            mop.extra_info(m["action"], m["args"]),
+            "size=0 mtime=2026-06-23T10:00:00.000000+0000",
+        )
+
+    def test_column_precedes_inode(self):
+        op = {
+            "description": "client_request(client.5:6 setfilelock rule 2, type 2, "
+            "owner 7, pid 1944832, start 0, length 0, wait 1 #0xabc "
+            "2026-12-23T18:06:56.306438+0000 caller_uid=1, caller_gid=1{1,})",
+            "type_data": {"flag_point": "x", "op_type": "client_request"},
+        }
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mop.print_op(op, 0, {}, {}, make_cfg(resolve=False), None, make_stats())
+        row = out.getvalue()
+        at = mop.HEADER.index("extra_info")
+        self.assertTrue(
+            row[at:].startswith("flock exclusive blocking pid=1944832  0xabc")
+        )
+        self.assertEqual(mop.HEADER.index("inode"), row.index("0xabc"))
 
 
 class FmtDurTest(unittest.TestCase):
@@ -460,7 +543,7 @@ class MdsTellTimeoutTest(unittest.TestCase):
     """A stuck MDS rank must not hang the run."""
 
     def setUp(self):
-        timeout = subprocess.TimeoutExpired("ceph", mop.MDS_TELL_TIMEOUT)
+        timeout = subprocess.TimeoutExpired("ceph", mds_common.MDS_TELL_TIMEOUT)
         mock.patch.object(mop.subprocess, "run", side_effect=timeout).start()
         self.addCleanup(mock.patch.stopall)
 
@@ -542,7 +625,9 @@ class NonUtf8OutputTest(unittest.TestCase):
 
     def test_client_ls(self):
         # Not a list of client records, but decoding is what's under test.
-        with mock.patch.object(mds_common, "_parse_client_records", side_effect=lambda r: r):
+        with mock.patch.object(
+            mds_common, "_parse_client_records", side_effect=lambda r: r
+        ):
             data = self.run_real(mop.query_client_ls_live, 0)
         self.assertIn("\ufffd", data["ops"][0]["description"])
 
@@ -618,13 +703,23 @@ class JsonFileRankTest(unittest.TestCase):
         return rc, out.getvalue().splitlines()[1:]
 
     def test_mds_dump_inode_needs_rank(self):
-        rc, _ = self.main("--mds-dump-inode", "--yes-i-know-mds-dump-inode-may-cause-mds-crashes", "--no-inode-cache")
+        rc, _ = self.main(
+            "--mds-dump-inode",
+            "--yes-i-know-mds-dump-inode-may-cause-mds-crashes",
+            "--no-inode-cache",
+        )
         self.assertEqual(rc, 2)
         self.assertIn("needs --mds-rank", self.err)
         self.res.assert_not_called()
 
     def test_given_rank_shown_and_used_for_lookups(self):
-        rc, lines = self.main("--mds-rank", "1", "--mds-dump-inode", "--yes-i-know-mds-dump-inode-may-cause-mds-crashes", "--no-inode-cache")
+        rc, lines = self.main(
+            "--mds-rank",
+            "1",
+            "--mds-dump-inode",
+            "--yes-i-know-mds-dump-inode-may-cause-mds-crashes",
+            "--no-inode-cache",
+        )
         self.assertEqual(rc, 0)
         self.assertEqual(lines[0].split()[0], "1")
         self.assertEqual(self.res.call_args.args[1], 1)
@@ -632,19 +727,26 @@ class JsonFileRankTest(unittest.TestCase):
     def test_mds_dump_inode_needs_acknowledgement(self):
         rc, _ = self.main("--mds-rank", "1", "--mds-dump-inode", "--no-inode-cache")
         self.assertEqual(rc, 2)
-        self.assertIn("--mds-dump-inode needs --yes-i-know-mds-dump-inode-may-cause-mds-crashes", self.err)
+        self.assertIn(
+            "--mds-dump-inode needs --yes-i-know-mds-dump-inode-may-cause-mds-crashes",
+            self.err,
+        )
         self.res.assert_not_called()
 
     def test_acknowledgement_alone_rejected(self):
-        rc, _ = self.main("--yes-i-know-mds-dump-inode-may-cause-mds-crashes", "--no-inode-cache")
+        rc, _ = self.main(
+            "--yes-i-know-mds-dump-inode-may-cause-mds-crashes", "--no-inode-cache"
+        )
         self.assertEqual(rc, 2)
         self.assertIn("has no effect without --mds-dump-inode", self.err)
 
     def test_acknowledgement_help_explains_the_crash(self):
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            with mock.patch.object(sys, "argv", ["mds-ops-pretty.py", "--help"]):
-                with self.assertRaises(SystemExit):
-                    mop.main()
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            mock.patch.object(sys, "argv", ["mds-ops-pretty.py", "--help"]),
+            self.assertRaises(SystemExit),
+        ):
+            mop.main()
         text = " ".join(out.getvalue().split())
         self.assertIn("empty value", text)
         self.assertIn('security.selinux=""', text)

@@ -27,8 +27,6 @@ from mds_common import (
     DESC_RE,
     INODE_ARGS_RE,
     INTERNAL_RE,
-    LOOKUP_TIMEOUT,
-    MDS_TELL_TIMEOUT,
     ROOT_INO,
     _parse_client_records,
     _rados_inode_path,
@@ -53,6 +51,21 @@ _LDAPSEARCH = shutil.which("ldapsearch")
 #   client_request(client.X:N setxattr #0x20178cb0dd9 user.XrdCks.adler32 ...)
 XATTR_ACTIONS = frozenset({"setxattr", "rmxattr", "getvxattr"})
 
+# File lock fields of a setfilelock op's description (MClientRequest::print), e.g.
+#   rule 2, type 2, owner 15026360541095561132, pid 1944832, start 0, length 0, wait 1
+FILELOCK_RE = re.compile(
+    r"^rule (?P<rule>\d+), type (?P<type>\d+), owner \d+, pid (?P<pid>\d+), "
+    r"start \d+, length \d+, wait (?P<wait>\d+)"
+)
+# CEPH_LOCK_* in Ceph's ceph_fs.h. An *_INTR rule cancels a waiting request.
+FILELOCK_RULES = {"1": "fcntl", "2": "flock", "3": "fcntl-intr", "4": "flock-intr"}
+FILELOCK_UNLOCK = "4"
+FILELOCK_TYPES = {"1": "shared", "2": "exclusive", FILELOCK_UNLOCK: "unlock"}
+
+# Attributes being changed, as listed in a setattr op's description, e.g.
+#   size=0 mtime=2026-06-23T10:00:00.000000+0000
+SETATTR_RE = re.compile(r"(?:(?:mode|uid|gid|size|mtime|atime)=\S+\s*)*")
+
 # Column widths for fixed-width fields.
 _W_RANK = 4  # MDS rank, or "?" when the source dump's rank is unknown
 _W_TIME = 12  # HH:MM:SS.mmm
@@ -63,6 +76,7 @@ _W_ACT = 11  # create, lookup, fragmentdir, ...
 _W_FLAG = 20  # minimum; longer flag points are shown whole and push the row right
 _W_ID = 12  # uid/gid: wide enough for a username or group name
 _W_CLIENT = 40  # client_id (ip, short-hostname)
+_W_EXTRA = 36  # minimum; fits "flock exclusive blocking pid=1234567"
 _W_INODE = 14  # 0x + up to 12 hex digits
 
 OP_TYPES = ("dump_blocked_ops", "dump_historic_ops", "dump_ops_in_flight")
@@ -78,6 +92,7 @@ HEADER = (
     f"  {'uid':<{_W_ID}}"
     f"  {'gid':<{_W_ID}}"
     f"  {'client (ip, hostname)':<{_W_CLIENT}}"
+    f"  {'extra_info':<{_W_EXTRA}}"
     f"  {'inode':<{_W_INODE}}"
     f"  path"
 )
@@ -567,6 +582,42 @@ def _short_host(ip, hostname):
     return short
 
 
+def _filelock_info(args):
+    """Describe a setfilelock request, e.g. "flock exclusive blocking pid=123";
+    "?" if `args` doesn't parse.
+
+    pid is the requesting process on the client. Codes missing from
+    FILELOCK_RULES or FILELOCK_TYPES are shown as "rule=N" or "type=N"."""
+    if not (m := FILELOCK_RE.match(args)):
+        return "?"
+    words = [
+        FILELOCK_RULES.get(m["rule"], f"rule={m['rule']}"),
+        FILELOCK_TYPES.get(m["type"], f"type={m['type']}"),
+    ]
+    if m["type"] != FILELOCK_UNLOCK:  # an unlock never waits
+        words.append("nonblocking" if m["wait"] == "0" else "blocking")
+    return " ".join([*words, f"pid={m['pid']}"])
+
+
+def extra_info(action, args):
+    """Return the extra_info column for a client op: its action-specific fields.
+
+    setfilelock: see _filelock_info. getattr: the requested caps, e.g.
+    "pAsLsXsFs". setattr: the attributes being changed, e.g. "mode=0100644
+    size=0", or "-" if the description lists none. Other actions: "n/a" if they
+    have no such fields, "not-implemented" if they do."""
+    if action == "setfilelock":
+        return _filelock_info(args)
+    if action == "getattr":
+        return args.split()[0]
+    if action == "setattr":
+        return SETATTR_RE.match(args)[0].strip() or "-"
+    # Ceph versions after Quincy list owner_uid/owner_gid for ops that create an inode.
+    if action == "getfilelock" or args.startswith("owner_uid="):
+        return "not-implemented"
+    return "n/a"
+
+
 def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     """Print one op as a row under HEADER; `rank` is the MDS rank it came from, or "?".
 
@@ -575,7 +626,7 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     an xattr op; STALE_MARK follows a path from an expired cache entry. Ops
     whose description doesn't parse get a raw fallback row. Internal ops have
     no client, ids or inode: "-" fills those, and the client column shows the
-    issuing MDS's reqid."""
+    issuing MDS's reqid; their extra_info is "n/a"."""
     rank_str = str(rank)
     desc = op.get("description", "")
     m = DESC_RE.match(desc)
@@ -594,8 +645,19 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     if not m and (im := INTERNAL_RE.match(desc)):
         print(
             _row(
-                rank_str, time_str, dur_str, age_str, op_type, im["action"],
-                flag, "-", "-", im["reqid"], "-", "-",
+                rank_str,
+                time_str,
+                dur_str,
+                age_str,
+                op_type,
+                im["action"],
+                flag,
+                "-",
+                "-",
+                im["reqid"],
+                "n/a",
+                "-",
+                "-",
             )
         )
         return
@@ -650,13 +712,26 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
 
     print(
         _row(
-            rank_str, time_str, dur_str, age_str, op_type, action, flag,
-            uid_str, gid_str, f"{client_id} ({ip}, {hostname})", inode_str, path,
+            rank_str,
+            time_str,
+            dur_str,
+            age_str,
+            op_type,
+            action,
+            flag,
+            uid_str,
+            gid_str,
+            f"{client_id} ({ip}, {hostname})",
+            extra_info(action, args),
+            inode_str,
+            path,
         )
     )
 
 
-def _row(rank, time, dur, age, op_type, action, flag, uid, gid, client, inode, path):
+def _row(
+    rank, time, dur, age, op_type, action, flag, uid, gid, client, extra, inode, path
+):
     """One op row, aligned under HEADER."""
     return (
         f"{rank:<{_W_RANK}}"
@@ -669,6 +744,7 @@ def _row(rank, time, dur, age, op_type, action, flag, uid, gid, client, inode, p
         f"  {uid:<{_W_ID}}"
         f"  {gid:<{_W_ID}}"
         f"  {client:<{_W_CLIENT}}"
+        f"  {extra:<{_W_EXTRA}}"
         f"  {inode:<{_W_INODE}}"
         f"  {path}"
     )
