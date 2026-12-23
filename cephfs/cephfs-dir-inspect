@@ -19,7 +19,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from mds_common import (
@@ -294,11 +294,15 @@ def transitional_locks(tree):
     found = []
     for name, inode in _named_inodes(tree):
         for key, val in inode.items():
-            if key.endswith("lock") and isinstance(val, dict) and val:
-                if val.get("state") not in STABLE_LOCK_STATES:
-                    found.append(
-                        (name, key, val.get("state"), list(val.get("gather_set", [])))
-                    )
+            if (
+                key.endswith("lock")
+                and isinstance(val, dict)
+                and val
+                and val.get("state") not in STABLE_LOCK_STATES
+            ):
+                found.append(
+                    (name, key, val.get("state"), list(val.get("gather_set", [])))
+                )
     return found
 
 
@@ -507,8 +511,10 @@ def _placement(r):
     p = placement(r.tree)
     out = [
         "PLACEMENT",
-        f"  export_pin {p['export_pin']}, ephemeral distributed {p['ephemeral_distributed']}, "
-        f"random {p['ephemeral_random']}",
+        (
+            f"  export_pin {p['export_pin']}, ephemeral distributed {p['ephemeral_distributed']}, "
+            f"random {p['ephemeral_random']}"
+        ),
     ]
     for f in p["dirfrags"]:
         out.append(
@@ -786,7 +792,7 @@ def path_to_dentry(path, pool, rank_target):
                         f"{' '.join(cmd[:6])}: no answer within {LOOKUP_TIMEOUT}s (or no rados)"
                     )
                 if r.returncode == 0:
-                    value = open(tmp.name, "rb").read()
+                    value = Path(tmp.name).read_bytes()
                     break
         if value is None:
             _die(
@@ -1145,7 +1151,7 @@ def save(report, d):
         "depth": report.depth,
         "fs": report.rank.split(":")[0],
         "estimate": asdict(report.estimate) if report.estimate else None,
-        "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "captured_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "notes": report.notes,
     }
     # The dump at these depths is the directory and the inodes its dentries link.

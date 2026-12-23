@@ -1,11 +1,11 @@
 """Unit tests for cephfs/cephfs-dir-inspect, mostly against the stuck-fragmentdir fixture."""
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
-import contextlib
-import io
 import subprocess
 import sys
 import tempfile
@@ -461,9 +461,9 @@ class SizeCheckTest(unittest.TestCase):
             ) as tell,
             mock.patch.object(di, "read_fnodes", return_value=[fnode(30000)]),
             mock.patch("sys.stderr") as err,
+            self.assertRaises(SystemExit) as e,
         ):
-            with self.assertRaises(SystemExit) as e:
-                di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
+            di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
         self.assertEqual(e.exception.code, 3)
         self.assertFalse(
             any(c.args[1][:2] == ["dump", "tree"] for c in tell.call_args_list)
@@ -495,9 +495,9 @@ class SizeCheckTest(unittest.TestCase):
                 side_effect=RuntimeError("rados on 10.00000000 failed: ENOENT"),
             ),
             mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+            self.assertRaises(SystemExit) as e,
         ):
-            with self.assertRaises(SystemExit) as e:
-                di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
+            di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
         self.assertEqual(e.exception.code, 1)
         self.assertIn("rados on 10.00000000 failed: ENOENT", err.getvalue())
 
@@ -505,9 +505,9 @@ class SizeCheckTest(unittest.TestCase):
         with (
             mock.patch.object(di, "mds_tell", side_effect=SystemExit(1)),
             mock.patch.object(di, "read_fnodes") as rf,
+            self.assertRaises(SystemExit),
         ):
-            with self.assertRaises(SystemExit):
-                di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
+            di.check_size("default:0", "/d", 0x10, "meta", 1, 20000)
         rf.assert_not_called()
 
 
@@ -535,18 +535,22 @@ class ReadFnodesTest(unittest.TestCase):
         )
 
     def test_failure_names_object(self):
-        with mock.patch.object(
-            di.subprocess, "run", return_value=completed(2, stderr="ENOENT")
+        with (
+            mock.patch.object(
+                di.subprocess, "run", return_value=completed(2, stderr="ENOENT")
+            ),
+            self.assertRaisesRegex(RuntimeError, "10.00000000.*ENOENT"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "10.00000000.*ENOENT"):
-                di.read_fnodes("meta", ["10.00000000"])
+            di.read_fnodes("meta", ["10.00000000"])
 
     def test_timeout_names_object(self):
-        with mock.patch.object(
-            di.subprocess, "run", side_effect=subprocess.TimeoutExpired("rados", 10)
+        with (
+            mock.patch.object(
+                di.subprocess, "run", side_effect=subprocess.TimeoutExpired("rados", 10)
+            ),
+            self.assertRaisesRegex(RuntimeError, "10.00000000"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "10.00000000"):
-                di.read_fnodes("meta", ["10.00000000"])
+            di.read_fnodes("meta", ["10.00000000"])
 
 
 def _xmap(xattrs):
@@ -833,9 +837,13 @@ class PathToInoTest(unittest.TestCase):
 
     def test_path_to_ino_missing_entry_exits_1(self):
         tell, rados = self.fake({}, {"/": [{"value": 0, "bits": 0}]})
-        with tell, rados, mock.patch("sys.stderr") as err:
-            with self.assertRaises(SystemExit) as e:
-                di.path_to_ino("/a", "meta", "default:0")
+        with (
+            tell,
+            rados,
+            mock.patch("sys.stderr") as err,
+            self.assertRaises(SystemExit) as e,
+        ):
+            di.path_to_ino("/a", "meta", "default:0")
         self.assertEqual(e.exception.code, 1)
         msg = "".join(c.args[0] for c in err.write.call_args_list)
         self.assertIn(
@@ -847,9 +855,13 @@ class PathToInoTest(unittest.TestCase):
             {("1.00000000", "a_head"): _entry(0x20, marker=b"l")},
             {"/": [{"value": 0, "bits": 0}]},
         )
-        with tell, rados, mock.patch("sys.stderr") as err:
-            with self.assertRaises(SystemExit) as e:
-                di.path_to_ino("/a", "meta", "default:0")
+        with (
+            tell,
+            rados,
+            mock.patch("sys.stderr") as err,
+            self.assertRaises(SystemExit) as e,
+        ):
+            di.path_to_ino("/a", "meta", "default:0")
         self.assertEqual(e.exception.code, 1)
         self.assertIn("hard link", "".join(c.args[0] for c in err.write.call_args_list))
 
@@ -860,9 +872,9 @@ class PathToInoTest(unittest.TestCase):
                 di.subprocess, "run", side_effect=subprocess.TimeoutExpired("rados", 10)
             ),
             mock.patch("sys.stderr") as err,
+            self.assertRaises(SystemExit) as e,
         ):
-            with self.assertRaises(SystemExit) as e:
-                di.path_to_ino("/a", "meta", "default:0")
+            di.path_to_ino("/a", "meta", "default:0")
         self.assertEqual(e.exception.code, 1)
         msg = "".join(c.args[0] for c in err.write.call_args_list)
         self.assertIn("rados -p meta getomapval 1.00000000 a_head: no answer", msg)
@@ -942,7 +954,7 @@ class CliTest(unittest.TestCase):
             yield out, err, cs
 
     def test_path_argument_report(self):
-        with self.live() as (out, err, cs):
+        with self.live() as (out, _err, cs):
             self.assertEqual(di.main([DIR_B]), 0)
         self.assertIn("unexplained: 4   f3454…f3455, f3507…f3508", out.getvalue())
         self.assertIn("n-gibyte-01 (1073945355)", out.getvalue())
@@ -974,7 +986,7 @@ class CliTest(unittest.TestCase):
                     return mds_common.mds_tell(target, args, fatal=fatal)
             return self.tell(target, args, fatal)
 
-        with self.live(tell=tell) as (out, err, _), self.assertRaises(SystemExit) as e:
+        with self.live(tell=tell) as (_out, err, _), self.assertRaises(SystemExit) as e:
             di.main([DIR_B])
         self.assertEqual(e.exception.code, 1)
         self.assertIn(
@@ -994,7 +1006,7 @@ class CliTest(unittest.TestCase):
         seen = iter(daemons)
         clock = iter([100.0, 100.0 + elapsed])
         with (
-            self.live(tell=tell, daemon=lambda fs, rank: next(seen)) as (out, err, _),
+            self.live(tell=tell, daemon=lambda fs, rank: next(seen)) as (_out, err, _),
             mock.patch.object(di.time, "monotonic", side_effect=lambda: next(clock)),
             self.assertRaises(SystemExit) as e,
         ):
@@ -1013,7 +1025,11 @@ class CliTest(unittest.TestCase):
         ):
             self.calls = []
             with (
-                self.live(daemon=lambda fs, rank: daemon) as (out, err, _),
+                self.live(daemon=lambda fs, rank, daemon=daemon: daemon) as (
+                    _out,
+                    err,
+                    _,
+                ),
                 self.assertRaises(SystemExit) as e,
             ):
                 di.main([DIR_B])
@@ -1051,7 +1067,7 @@ class CliTest(unittest.TestCase):
 
     def test_dir_with_empty_xattr_refused_before_any_dump(self):
         with (
-            self.live(dentry=REAL_DIR) as (out, err, cs),
+            self.live(dentry=REAL_DIR) as (_out, err, cs),
             self.assertRaises(SystemExit) as e,
         ):
             di.main([DIR_B])
@@ -1064,7 +1080,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("snapshot", msg)
 
     def test_root_refused(self):
-        with self.live() as (out, err, _), self.assertRaises(SystemExit) as e:
+        with self.live() as (_out, err, _), self.assertRaises(SystemExit) as e:
             di.main(["/"])
         self.assertEqual(e.exception.code, 3)
         self.assertEqual(self.dumps(), [])
@@ -1081,7 +1097,7 @@ class CliTest(unittest.TestCase):
                 if k != "f3454_head"
             }
 
-        with self.live(omap=omap) as (out, err, _):
+        with self.live(omap=omap) as (out, _err, _):
             self.assertEqual(di.main([DIR_B]), 0)
         self.assertEqual(self.dumps(), [["dump", "tree", DIR_B, "0"]])
         text = " ".join(out.getvalue().split())
@@ -1095,7 +1111,7 @@ class CliTest(unittest.TestCase):
         def omap(pool, wanted):
             raise RuntimeError("rados: no cluster")
 
-        with self.live(omap=omap) as (out, err, _):
+        with self.live(omap=omap) as (out, _err, _):
             self.assertEqual(di.main([DIR_B]), 0)
         self.assertEqual(self.dumps(), [["dump", "tree", DIR_B, "0"]])
         self.assertIn("rados: no cluster", out.getvalue())
@@ -1104,18 +1120,18 @@ class CliTest(unittest.TestCase):
         def tell(target, args, fatal=True):
             return None if args == ["ops"] else self.tell(target, args, fatal)
 
-        with self.live(tell=tell) as (out, err, _):
+        with self.live(tell=tell) as (out, _err, _):
             self.assertEqual(di.main([DIR_B]), 0)
         self.assertIn("ops unavailable", out.getvalue())
 
     def test_inode_arg_resolves_and_verifies(self):
-        with self.live() as (out, err, cs):
+        with self.live() as (out, _err, cs):
             self.assertEqual(di.main(["0x100b4b36d8c"]), 0)
         cs.assert_called_once_with("default:0", DIR_B, INO_B, "meta", 1, 20000)
         self.assertIn(f"{DIR_B} (0x100b4b36d8c)", out.getvalue())
 
     def test_stale_backtrace_mismatch_exits_1(self):
-        with self.live() as (out, err, _), self.assertRaises(SystemExit) as e:
+        with self.live() as (_out, err, _), self.assertRaises(SystemExit) as e:
             di.main(
                 ["0x100b4b36d8d"]
             )  # backtrace (patched) leads to DIR_B, which is ...d8c
@@ -1125,7 +1141,7 @@ class CliTest(unittest.TestCase):
     def test_inode_without_backtrace_exits_1(self):
         for backtrace in (None, "~mds0/stray3/x"):
             with (
-                self.live(backtrace=backtrace) as (out, err, _),
+                self.live(backtrace=backtrace) as (_out, err, _),
                 self.assertRaises(SystemExit) as e,
             ):
                 di.main(["0x10"])
@@ -1133,21 +1149,23 @@ class CliTest(unittest.TestCase):
             self.assertIn("0x10", err.getvalue())
 
     def test_relative_path_exits_1(self):
-        with self.live() as (out, err, _), self.assertRaises(SystemExit) as e:
+        with self.live() as (_out, _err, _), self.assertRaises(SystemExit) as e:
             di.main(["d1/d2"])
         self.assertEqual(e.exception.code, 1)
 
     def test_not_in_cache_exits_1(self):
         self.tree = []
-        with self.live() as (out, err, _), self.assertRaises(SystemExit) as e:
+        with self.live() as (_out, err, _), self.assertRaises(SystemExit) as e:
             di.main([DIR_B])
         self.assertEqual(e.exception.code, 1)
         self.assertIn("not in the dump", err.getvalue())
 
     def test_host_lookups_only_for_shown_clients(self):
-        with self.live() as (out, err, _):
-            with mock.patch.object(di, "query_client_ls_live", return_value=None) as q:
-                di.main([DIR_B, "--sections", "writers"])
+        with (
+            self.live() as (out, _err, _),
+            mock.patch.object(di, "query_client_ls_live", return_value=None) as q,
+        ):
+            di.main([DIR_B, "--sections", "writers"])
         q.assert_called_once_with("default:0", client_id=1073945355)
         self.assertIn("WRITERS  1073945355: f9959", out.getvalue())
 
@@ -1276,7 +1294,7 @@ class FsInfoTest(unittest.TestCase):
         with (
             self.fs_ls(["a"]),
             mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+            self.assertRaises(SystemExit),
         ):
-            with self.assertRaises(SystemExit):
-                di.fs_info("z")
+            di.fs_info("z")
         self.assertIn("z", err.getvalue())

@@ -48,6 +48,7 @@ Homepage = "https://github.com/vbrik/ceph-tools"
 
 [tool.ruff]
 target-version = "py312"
+extend-include = ["cephfs/cephfs-dir-inspect", "cephfs/cephfs-hog-watch"]  # no .py suffix
 extend-exclude = ["*.md"]  # ruff would otherwise reformat code blocks in docs
 
 [tool.pytest.ini_options]
