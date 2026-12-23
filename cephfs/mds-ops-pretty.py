@@ -110,9 +110,7 @@ class Config:
     mds_dump_inode: bool
     mds_dump_inode_interval: float  # minimum seconds between `dump inode` queries
     resolve: bool
-    cache_enabled: bool
     cache_ttl: int
-    cache_dir: str
 
 
 _CONN_FAILED = object()  # sentinel: LDAP connection permanently failed
@@ -401,13 +399,8 @@ def default_data_pool(meta_pool):
 
 def get_fsid():
     """Return the live cluster's fsid, or None if it can't be determined."""
-    try:
-        r = subprocess.run(
-            ["ceph", "fsid"], capture_output=True, text=True, check=False
-        )
-    except OSError:
-        return None
-    if r.returncode != 0:
+    r = _run_lookup(["ceph", "fsid"], text=True)
+    if r is None or r.returncode != 0:
         return None
     return r.stdout.strip() or None
 
@@ -428,13 +421,18 @@ def load_inode_cache(path):
     return (entries if isinstance(entries, dict) else {}), age
 
 
-def save_inode_cache(path, cache):
-    """A failed lookup may be transient, so only successful resolutions are persisted."""
-    entries = {
+def _resolved_entries(cache):
+    """Return the entries of an inode cache that hold a path."""
+    return {
         k: v
         for k, v in cache.items()
         if isinstance(v, dict) and v.get("path") is not None
     }
+
+
+def save_inode_cache(path, cache):
+    """A failed lookup may be transient, so only successful resolutions are persisted."""
+    entries = _resolved_entries(cache)
     # Merge with the current on-disk content (newer entry wins) so concurrent runs don't clobber each other.
     try:
         with open(path) as f:
@@ -442,12 +440,8 @@ def save_inode_cache(path, cache):
     except (OSError, ValueError):
         on_disk = {}
     if isinstance(on_disk, dict):
-        for k, v in on_disk.items():
-            if (
-                isinstance(v, dict)
-                and v.get("path") is not None
-                and (k not in entries or v.get("ts", 0) > entries[k].get("ts", 0))
-            ):
+        for k, v in _resolved_entries(on_disk).items():
+            if k not in entries or v.get("ts", 0) > entries[k].get("ts", 0):
                 entries[k] = v
     try:
         _write_json_atomic(path, entries)
@@ -564,10 +558,6 @@ def fmt_cache_age(secs):
     return f"{days}d{hours}h"
 
 
-def fmt_flag(flag):
-    return flag.removeprefix("submit entry: ")
-
-
 @functools.cache
 def _client_host(ip):
     """Return the short hostname `ip` resolves to via reverse DNS, else `ip`."""
@@ -614,7 +604,7 @@ def extra_info(action, args):
 
 
 def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
-    """Return one op's cells, in COLUMNS order; `rank` is its MDS rank, or "?".
+    """Return one op's cells, in COLUMNS order; `rank` is its MDS rank, None if unknown.
 
     The path column is the op's inode resolved to a path (or "(unresolved)"),
     followed by "/name" for an entry in that directory, or " [xattr name]" for
@@ -623,7 +613,6 @@ def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     other details follow the age as one free-text cell. Internal ops have
     no client, host, ids or inode: "-" fills those, and the client column shows the
     issuing MDS's reqid; their extra_info is "n/a"."""
-    rank_str = str(rank)
     desc = op.get("description", "")
     m = DESC_RE.match(desc)
 
@@ -631,53 +620,44 @@ def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     # initiated_at format: 2026-06-22T15:00:07.344809+0000; [11:23] = HH:MM:SS.mmm
     time_str = initiated[11:23] if len(initiated) >= 23 else (initiated or "?")
 
-    dur_str = fmt_dur(op.get("duration", 0))
-    age_str = fmt_dur(op.get("age", 0))
+    prefix = (
+        "?" if rank is None else str(rank),
+        time_str,
+        fmt_dur(op.get("duration", 0)),
+        fmt_dur(op.get("age", 0)),
+    )
 
     td = op.get("type_data", {})
-    flag = fmt_flag(td.get("flag_point", "?"))
+    flag = td.get("flag_point", "?").removeprefix("submit entry: ")
     op_type = td.get("op_type", "?")
 
-    if not m and (im := INTERNAL_RE.match(desc)):
-        return (
-            rank_str,
-            time_str,
-            dur_str,
-            age_str,
-            op_type,
-            im["action"],
-            flag,
-            "-",
-            "-",
-            im["reqid"],
-            "-",
-            "n/a",
-            "-",
-            "-",
-        )
     if not m:
-        return (
-            rank_str,
-            time_str,
-            dur_str,
-            age_str,
-            f"{op_type}  {flag}  [unparseable: {desc}]",
-        )
+        if im := INTERNAL_RE.match(desc):
+            return (
+                *prefix,
+                op_type,
+                im["action"],
+                flag,
+                "-",
+                "-",
+                im["reqid"],
+                "-",
+                "n/a",
+                "-",
+                "-",
+            )
+        return (*prefix, f"{op_type}  {flag}  [unparseable: {desc}]")
 
-    g = m.groupdict()
-    action = g["action"]
-    client_id = int(g["client_id"])
-    uid_num = g.get("uid") or "?"
-    gid_num = g.get("gid") or "?"
-    args = g["args"]
+    action, args, uid, gid = m["action"], m["args"], m["uid"], m["gid"]
+    client_id = int(m["client_id"])
 
     ci = clients.get(client_id, {})
     # Not the client-reported hostname: it can be wrong, e.g. "localhost".
     host = _client_host(ci["ip"]) if ci.get("ip") else "?"
 
     # LDAP name if found, else the number.
-    uid_str = (ldap and uid_num != "?" and ldap.resolve_uid(uid_num)) or uid_num
-    gid_str = (ldap and gid_num != "?" and ldap.resolve_gid(gid_num)) or gid_num
+    uid_str = (ldap and uid and ldap.resolve_uid(uid)) or uid or "?"
+    gid_str = (ldap and gid and ldap.resolve_gid(gid)) or gid or "?"
 
     im = INODE_ARGS_RE.search(args)
     if im:
@@ -688,9 +668,7 @@ def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
             rest = args[im.end() :].split()
             filename = rest[0] if rest else None
         inode_path, stale = (
-            resolve_inode(
-                inode_str, None if rank == "?" else rank, cfg, inode_cache, cache_stats
-            )
+            resolve_inode(inode_str, rank, cfg, inode_cache, cache_stats)
             if cfg.resolve
             else (None, False)
         )
@@ -707,10 +685,7 @@ def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
         path = args
 
     return (
-        rank_str,
-        time_str,
-        dur_str,
-        age_str,
+        *prefix,
         op_type,
         action,
         flag,
@@ -950,14 +925,12 @@ def main():
     elif not args.op_type:
         ap.error("op_type is required unless --json-file is given")
 
-    if data is not None:
-        # A file's dump has no discoverable rank of origin: only --mds-rank
-        # says where it came from. Without it, client ls still needs some rank.
-        ranks = [args.mds_rank if args.mds_rank is not None else 0]
-        dump_rank_known = args.mds_rank is not None
+    if args.mds_rank is not None:
+        ranks = [args.mds_rank]
+    elif data is not None:
+        ranks = [0]  # the dump's rank is unknown, but client ls needs some rank
     else:
-        ranks = [args.mds_rank] if args.mds_rank is not None else get_active_ranks()
-        dump_rank_known = True
+        ranks = get_active_ranks()
 
     if args.client_cache_file and len(ranks) > 1:
         ap.error("--client-cache-file requires a single MDS rank (--mds-rank)")
@@ -968,9 +941,7 @@ def main():
         mds_dump_inode=args.mds_dump_inode,
         mds_dump_inode_interval=args.mds_dump_inode_interval,
         resolve=not args.no_resolve_inodes,
-        cache_enabled=not args.no_inode_cache,
         cache_ttl=args.inode_cache_ttl,
-        cache_dir=args.inode_cache_dir,
     )
 
     ldap = None
@@ -999,31 +970,20 @@ def main():
             if data is None
             else {}
         )
-        if args.client_ls:
-            clients_futures = {
-                None: pool.submit(
-                    load_client_ls_cached,
-                    args.client_ls,
-                    ranks[0],
-                    args.client_cache_ttl,
-                    args.client_cache_file,
-                    cfg.cache_dir,
-                )
-            }
-        else:
-            clients_futures = {
-                r: pool.submit(
-                    load_client_ls_cached,
-                    None,
-                    r,
-                    args.client_cache_ttl,
-                    args.client_cache_file,
-                    cfg.cache_dir,
-                )
-                for r in ranks
-            }
+        # --client-ls files aren't per rank: load them once.
+        clients_futures = [
+            pool.submit(
+                load_client_ls_cached,
+                args.client_ls,
+                r,
+                args.client_cache_ttl,
+                args.client_cache_file,
+                args.inode_cache_dir,
+            )
+            for r in (ranks[:1] if args.client_ls else ranks)
+        ]
         fsid_future = (
-            pool.submit(get_fsid) if cfg.resolve and cfg.cache_enabled else None
+            pool.submit(get_fsid) if cfg.resolve and not args.no_inode_cache else None
         )
         data_pool_future = (
             pool.submit(default_data_pool, cfg.meta_pool)
@@ -1035,7 +995,8 @@ def main():
 
         # Grouped by rank in `ranks` order (ascending); a rank that failed
         # (multi-rank live query only -- single-rank failures are fatal) is
-        # simply missing, not interleaved with the others' ops.
+        # simply missing, not interleaved with the others' ops. The key is None for
+        # a file's dump of unknown rank.
         dumps_by_rank = {}
         if data is None:
             for r, fut in ops_futures.items():
@@ -1046,11 +1007,11 @@ def main():
                 print("error: failed to query ops from all MDS ranks", file=sys.stderr)
                 return 1
         else:
-            dumps_by_rank[ranks[0]] = data
+            dumps_by_rank[args.mds_rank] = data
 
         clients = {}
         client_cache_notes = []
-        for fut in clients_futures.values():
+        for fut in clients_futures:
             c, client_cache_info = fut.result()
             clients.update(c)
             if client_cache_info is not None:
@@ -1078,14 +1039,10 @@ def main():
                     file=sys.stderr,
                 )
             else:
-                cache_file = inode_cache_file(cfg.cache_dir, fsid)
+                cache_file = inode_cache_file(args.inode_cache_dir, fsid)
                 inode_cache, cache_age = load_inode_cache(cache_file)
 
-    ops = [
-        (r if dump_rank_known else "?", op)
-        for r, dump in dumps_by_rank.items()
-        for op in extract_ops(dump)
-    ]
+    ops = [(r, op) for r, dump in dumps_by_rank.items() for op in extract_ops(dump)]
     if not ops:
         print("No ops found in input.", file=sys.stderr)
         return 1
@@ -1113,51 +1070,35 @@ def main():
 
     if cache_file is not None and cache_stats["dirty"]:
         save_inode_cache(cache_file, inode_cache)
-    any_stale = any(stale for _, stale in cache_stats["seen"].values())
+
+    notes = []
     unresolved = sum(path is None for path, _ in cache_stats["seen"].values())
-    hint_mds = unresolved and not cfg.mds_dump_inode
-    if (
-        cache_age is not None
-        or client_cache_notes
-        or cache_stats["mds_queries"]
-        or any_stale
-        or hint_mds
-    ):
-        print(file=sys.stderr)
-    if hint_mds:
-        print(
+    if unresolved and not cfg.mds_dump_inode:
+        name_rank = (
+            ", with --mds-rank naming the dump's rank" if None in dumps_by_rank else ""
+        )
+        notes.append(
             f"(hint: {unresolved} inode(s) unresolved, typically because they were "
             "created or renamed too recently for their backtrace to be in rados. "
-            "--mds-dump-inode asks the MDS instead"
-            + (
-                ", with --mds-rank naming the dump's rank"
-                if not dump_rank_known
-                else ""
-            )
-            + ", but before Ceph v20 `dump inode` crashes the MDS on inodes with an "
-            f"empty-valued xattr: see {ACK_DUMP_INODE})",
-            file=sys.stderr,
+            f"--mds-dump-inode asks the MDS instead{name_rank}, but before Ceph v20 "
+            "`dump inode` crashes the MDS on inodes with an empty-valued xattr: "
+            f"see {ACK_DUMP_INODE})"
         )
-    if any_stale:
-        print(
+    if any(stale for _, stale in cache_stats["seen"].values()):
+        notes.append(
             f"({STALE_MARK.strip()}: path from an expired inode cache entry that rados "
-            "couldn't re-confirm; the inode may have been renamed or deleted)",
-            file=sys.stderr,
+            "couldn't re-confirm; the inode may have been renamed or deleted)"
         )
     if cache_stats["mds_queries"]:
-        print(
-            f"(MDS dump inode queries: {cache_stats['mds_queries']})", file=sys.stderr
-        )
+        notes.append(f"(MDS dump inode queries: {cache_stats['mds_queries']})")
     if cache_age is not None:
-        print(
-            f"(inode cache: {cache_file}, age {fmt_cache_age(cache_age)})",
-            file=sys.stderr,
-        )
-    for client_cache_path, client_cache_age in client_cache_notes:
-        print(
-            f"(client ls cache: {client_cache_path}, age {fmt_cache_age(client_cache_age)})",
-            file=sys.stderr,
-        )
+        notes.append(f"(inode cache: {cache_file}, age {fmt_cache_age(cache_age)})")
+    notes += [
+        f"(client ls cache: {path}, age {fmt_cache_age(age)})"
+        for path, age in client_cache_notes
+    ]
+    if notes:
+        print("", *notes, sep="\n", file=sys.stderr)
     return 0
 
 

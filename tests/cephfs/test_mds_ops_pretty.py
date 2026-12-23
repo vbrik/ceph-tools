@@ -32,9 +32,7 @@ def make_cfg(**kw):
         "mds_dump_inode": False,
         "mds_dump_inode_interval": 0,
         "resolve": True,
-        "cache_enabled": False,
         "cache_ttl": 3600,
-        "cache_dir": "/nonexistent",
     }
     return mop.Config(**(defaults | kw))
 
@@ -391,7 +389,7 @@ class OpRowPathTest(unittest.TestCase):
         self.res.assert_not_called()
 
     def test_unknown_rank_passed_as_none(self):
-        self.path_for("create #0x10/f.db", "/d", rank="?")
+        self.path_for("create #0x10/f.db", "/d", rank=None)
         self.assertIsNone(self.res.call_args.args[1])
 
 
@@ -693,6 +691,55 @@ class ClientLsCacheTest(unittest.TestCase):
         self.assertEqual(self.live.call_count, 2)
 
 
+class SaveInodeCacheTest(unittest.TestCase):
+    """Saving merges with entries another run wrote in the meantime."""
+
+    def saved(self, on_disk, cache):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cache.json")
+            with open(path, "w") as f:
+                f.write(on_disk)
+            mop.save_inode_cache(path, cache)
+            with open(path) as f:
+                return json.load(f)
+
+    def test_newer_entry_wins_and_invalid_ones_are_dropped(self):
+        on_disk = {
+            "newer": {"path": "/disk", "ts": 2},
+            "older": {"path": "/disk", "ts": 0},
+            "tie": {"path": "/disk", "ts": 1},
+            "disk-only": {"path": "/disk", "ts": 0},
+            "disk-unresolved": {"path": None, "ts": 9},
+            "disk-junk": 5,
+            "unresolved-on-disk": {"path": None, "ts": 9},
+        }
+        cache = {
+            "newer": {"path": "/mem", "ts": 1},
+            "older": {"path": "/mem", "ts": 1},
+            "tie": {"path": "/mem", "ts": 1},
+            "mem-unresolved": {"path": None, "ts": 9},
+            "mem-junk": "x",
+            "unresolved-on-disk": {"path": "/mem", "ts": 1},
+        }
+        merged = self.saved(json.dumps(on_disk), cache)
+        self.assertEqual(
+            {k: v["path"] for k, v in merged.items()},
+            {
+                "newer": "/disk",
+                "older": "/mem",
+                "tie": "/mem",
+                "disk-only": "/disk",
+                "unresolved-on-disk": "/mem",
+            },
+        )
+
+    def test_unusable_file_is_replaced(self):
+        cache = {"k": {"path": "/mem", "ts": 1}}
+        for on_disk in ("not json", "[1]"):
+            with self.subTest(on_disk=on_disk):
+                self.assertEqual(self.saved(on_disk, cache), cache)
+
+
 class NonUtf8OutputTest(unittest.TestCase):
     """Ceph emits non-UTF-8 file names as raw bytes; one such op mustn't crash the run."""
 
@@ -745,6 +792,7 @@ class OfflineTest(unittest.TestCase):
             self.assertIsNone(mop._rados_inode_path("0xabc", "pool"))
             self.assertIsNone(mop._mds_inode_path("0xabc", 0))
             self.assertIsNone(mop.default_data_pool("meta"))
+            self.assertIsNone(mop.get_fsid())
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertIsNone(mop.query_client_ls_live(0))
         self.assertIn("client ls failed", err.getvalue())
@@ -932,6 +980,31 @@ class JsonFileRankTest(unittest.TestCase):
             self.assertEqual(mop.main(), 0)
         self.assertIn("(stale)", out.getvalue())
         self.assertEqual(err.getvalue().count("(stale): path from an expired"), 1)
+
+    def test_footer_is_one_block_after_a_blank_line(self):
+        with (
+            mock.patch.object(mop, "_lookup_inode", return_value=("/d", True)),
+            mock.patch.object(
+                sys, "argv", ["x", "--json-file", self.path, "--no-inode-cache"]
+            ),
+            mock.patch.object(
+                mop, "load_client_ls_cached", return_value=({}, ("/c.json", 65))
+            ),
+            mock.patch.object(mop, "default_data_pool", return_value=DATA),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(mop.main(), 0)
+        self.assertEqual(
+            err.getvalue(),
+            "\n((stale): path from an expired inode cache entry that rados couldn't "
+            "re-confirm; the inode may have been renamed or deleted)\n"
+            "(client ls cache: /c.json, age 1m5s)\n",
+        )
+
+    def test_no_footer_without_notes(self):
+        self.main("--no-inode-cache")
+        self.assertEqual(self.err, "")
 
     def test_op_type_after_client_ls_files(self):
         argv = [
