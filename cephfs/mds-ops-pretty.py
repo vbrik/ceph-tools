@@ -66,36 +66,26 @@ FILELOCK_TYPES = {"1": "shared", "2": "exclusive", FILELOCK_UNLOCK: "unlock"}
 #   size=0 mtime=2026-06-23T10:00:00.000000+0000
 SETATTR_RE = re.compile(r"(?:(?:mode|uid|gid|size|mtime|atime)=\S+\s*)*")
 
-# Column widths for fixed-width fields.
-_W_RANK = 4  # MDS rank, or "?" when the source dump's rank is unknown
-_W_TIME = 12  # HH:MM:SS.mmm
-_W_DUR = 7  # e.g. 1.685s, 559ms
-_W_AGE = 7
-_W_TYPE = 14  # client_request
-_W_ACT = 11  # create, lookup, fragmentdir, ...
-_W_FLAG = 20  # minimum; longer flag points are shown whole and push the row right
-_W_ID = 12  # uid/gid: wide enough for a username or group name
-_W_CLIENT = 40  # client_id (ip, short-hostname)
-_W_EXTRA = 36  # minimum; fits "flock exclusive blocking pid=1234567"
-_W_INODE = 14  # 0x + up to 12 hex digits
-
 OP_TYPES = ("dump_blocked_ops", "dump_historic_ops", "dump_ops_in_flight")
 
-HEADER = (
-    f"{'rank':<{_W_RANK}}"
-    f"  {'time':<{_W_TIME}}"
-    f"  {'dur':>{_W_DUR}}"
-    f"  {'age':>{_W_AGE}}"
-    f"  {'type':<{_W_TYPE}}"
-    f"  {'action':<{_W_ACT}}"
-    f"  {'flag_point':<{_W_FLAG}}"
-    f"  {'uid':<{_W_ID}}"
-    f"  {'gid':<{_W_ID}}"
-    f"  {'client (ip, hostname)':<{_W_CLIENT}}"
-    f"  {'extra_info':<{_W_EXTRA}}"
-    f"  {'inode':<{_W_INODE}}"
-    f"  path"
-)
+# Column titles and default widths. A longer cell is shown whole and pushes the
+# rest of its row right, unless --dynamic-widths is given.
+COLUMNS = {
+    "rank": 4,  # MDS rank, or "?" when the source dump's rank is unknown
+    "time": 12,  # HH:MM:SS.mmm
+    "dur": 7,  # e.g. 1.685s, 559ms
+    "age": 7,
+    "type": 14,  # client_request
+    "action": 11,  # create, lookup, fragmentdir, ...
+    "flag_point": 20,
+    "uid": 12,  # wide enough for a username
+    "gid": 12,  # wide enough for a group name
+    "client (ip, hostname)": 40,
+    "extra_info": 36,  # fits "flock exclusive blocking pid=1234567"
+    "inode": 14,  # 0x + up to 12 hex digits
+    "path": 0,  # last: never padded
+}
+RIGHT_ALIGNED = frozenset({"dur", "age"})
 
 
 def default_inode_cache_dir():
@@ -618,13 +608,14 @@ def extra_info(action, args):
     return "n/a"
 
 
-def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
-    """Print one op as a row under HEADER; `rank` is the MDS rank it came from, or "?".
+def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
+    """Return one op's cells, in COLUMNS order; `rank` is its MDS rank, or "?".
 
     The path column is the op's inode resolved to a path (or "(unresolved)"),
     followed by "/name" for an entry in that directory, or " [xattr name]" for
-    an xattr op; STALE_MARK follows a path from an expired cache entry. Ops
-    whose description doesn't parse get a raw fallback row. Internal ops have
+    an xattr op; STALE_MARK follows a path from an expired cache entry. An op
+    whose description doesn't parse gets a shorter row: the raw description and
+    other details follow the age as one free-text cell. Internal ops have
     no client, ids or inode: "-" fills those, and the client column shows the
     issuing MDS's reqid; their extra_info is "n/a"."""
     rank_str = str(rank)
@@ -639,34 +630,33 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     age_str = fmt_dur(op.get("age", 0))
 
     td = op.get("type_data", {})
-    flag = td.get("flag_point", "?")
+    flag = fmt_flag(td.get("flag_point", "?"))
     op_type = td.get("op_type", "?")
 
     if not m and (im := INTERNAL_RE.match(desc)):
-        print(
-            _row(
-                rank_str,
-                time_str,
-                dur_str,
-                age_str,
-                op_type,
-                im["action"],
-                flag,
-                "-",
-                "-",
-                im["reqid"],
-                "n/a",
-                "-",
-                "-",
-            )
+        return (
+            rank_str,
+            time_str,
+            dur_str,
+            age_str,
+            op_type,
+            im["action"],
+            flag,
+            "-",
+            "-",
+            im["reqid"],
+            "n/a",
+            "-",
+            "-",
         )
-        return
     if not m:
-        print(
-            f"{rank_str:<{_W_RANK}}  {time_str:<{_W_TIME}}  {dur_str:>{_W_DUR}}  {age_str:>{_W_AGE}}"
-            f"  {op_type}  {flag}  [unparseable: {desc}]"
+        return (
+            rank_str,
+            time_str,
+            dur_str,
+            age_str,
+            f"{op_type}  {flag}  [unparseable: {desc}]",
         )
-        return
 
     g = m.groupdict()
     action = g["action"]
@@ -710,44 +700,41 @@ def print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
         inode_str = "?"
         path = args
 
-    print(
-        _row(
-            rank_str,
-            time_str,
-            dur_str,
-            age_str,
-            op_type,
-            action,
-            flag,
-            uid_str,
-            gid_str,
-            f"{client_id} ({ip}, {hostname})",
-            extra_info(action, args),
-            inode_str,
-            path,
-        )
-    )
-
-
-def _row(
-    rank, time, dur, age, op_type, action, flag, uid, gid, client, extra, inode, path
-):
-    """One op row, aligned under HEADER."""
     return (
-        f"{rank:<{_W_RANK}}"
-        f"  {time:<{_W_TIME}}"
-        f"  {dur:>{_W_DUR}}"
-        f"  {age:>{_W_AGE}}"
-        f"  {op_type:<{_W_TYPE}}"
-        f"  {action:<{_W_ACT}}"
-        f"  {fmt_flag(flag):<{_W_FLAG}}"
-        f"  {uid:<{_W_ID}}"
-        f"  {gid:<{_W_ID}}"
-        f"  {client:<{_W_CLIENT}}"
-        f"  {extra:<{_W_EXTRA}}"
-        f"  {inode:<{_W_INODE}}"
-        f"  {path}"
+        rank_str,
+        time_str,
+        dur_str,
+        age_str,
+        op_type,
+        action,
+        flag,
+        uid_str,
+        gid_str,
+        f"{client_id} ({ip}, {hostname})",
+        extra_info(action, args),
+        inode_str,
+        path,
     )
+
+
+def dynamic_widths(rows):
+    """Return the width of each column's longest cell or title, given op_row() rows.
+
+    A row's last cell is not counted: format_row() doesn't pad it."""
+    widths = [len(title) for title in COLUMNS]
+    for row in rows:
+        for i, cell in enumerate(row[:-1]):
+            widths[i] = max(widths[i], len(cell))
+    return widths
+
+
+def format_row(row, widths):
+    """Format an op_row() row or the titles, padding all cells but the last."""
+    cells = [
+        cell.rjust(width) if title in RIGHT_ALIGNED else cell.ljust(width)
+        for cell, title, width in zip(row[:-1], COLUMNS, widths)
+    ]
+    return "  ".join([*cells, row[-1]])
 
 
 def main():
@@ -779,6 +766,13 @@ def main():
         "tagging each op with its rank. With --json-file: the rank the dump "
         "came from (shown as '?' if not given), also used for client-ls and "
         "--mds-dump-inode lookups; client-ls then defaults to rank 0",
+    )
+
+    ap.add_argument(
+        "--dynamic-widths",
+        action="store_true",
+        help="Fit column widths to the longest values, keeping every row aligned "
+        "with the header. Prints nothing until all ops are processed",
     )
 
     client_group = ap.add_argument_group(
@@ -1091,9 +1085,18 @@ def main():
         "seen": {},
         "mds_tried": {},
     }
-    print(HEADER)
-    for rank, op in ops:
-        print_op(op, rank, clients, inode_cache, cfg, ldap, cache_stats)
+    # Lazy: by default each row is printed as soon as its inode is resolved.
+    rows = (
+        op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats)
+        for rank, op in ops
+    )
+    widths = COLUMNS.values()
+    if args.dynamic_widths:
+        rows = list(rows)
+        widths = dynamic_widths(rows)
+    print(format_row(tuple(COLUMNS), widths))
+    for row in rows:
+        print(format_row(row, widths))
 
     if cache_file is not None and cache_stats["dirty"]:
         save_inode_cache(cache_file, inode_cache)

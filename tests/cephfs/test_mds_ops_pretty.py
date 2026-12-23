@@ -329,7 +329,7 @@ class DefaultDataPoolTest(unittest.TestCase):
         self.assertIsNone(self.run_with("a.meta", stdout="", returncode=1))
 
 
-class PrintOpPathTest(unittest.TestCase):
+class OpRowPathTest(unittest.TestCase):
     """The path column: parent dir + entry, or target inode + xattr name."""
 
     def path_for(self, action_args, resolved, rank=0, cfg=None, stale=False):
@@ -338,15 +338,12 @@ class PrintOpPathTest(unittest.TestCase):
             "2026-12-02T19:16:15.048+0000 caller_uid=1, caller_gid=2{})",
             "type_data": {},
         }
-        with (
-            mock.patch.object(
-                mop, "resolve_inode", return_value=(resolved, stale)
-            ) as res,
-            contextlib.redirect_stdout(io.StringIO()) as out,
-        ):
-            mop.print_op(op, rank, {}, {}, cfg or make_cfg(), None, make_stats())
+        with mock.patch.object(
+            mop, "resolve_inode", return_value=(resolved, stale)
+        ) as res:
+            row = mop.op_row(op, rank, {}, {}, cfg or make_cfg(), None, make_stats())
         self.res = res
-        return out.getvalue().rstrip("\n").split("  ")[-1].strip()
+        return row[-1]
 
     def test_entry_in_directory(self):
         self.assertEqual(self.path_for("create #0x10/f.db", "/d"), "/d/f.db")
@@ -398,22 +395,19 @@ class PrintOpPathTest(unittest.TestCase):
         self.assertIsNone(self.res.call_args.args[1])
 
 
-class PrintOpRowTest(unittest.TestCase):
+class OpRowTest(unittest.TestCase):
     def row_for(self, description, flag):
         op = {
             "description": description,
             "type_data": {"flag_point": flag, "op_type": "internal_op"},
         }
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            mop.print_op(op, 0, {}, {}, make_cfg(), None, make_stats())
-        return out.getvalue()
+        return mop.op_row(op, 0, {}, {}, make_cfg(resolve=False), None, make_stats())
 
     def test_internal_op_gets_action_and_reqid(self):
         row = self.row_for("internal op fragmentdir:mds.0:2", "dispatched")
-        self.assertNotIn("unparseable", row)
         self.assertEqual(
-            row.split(),
-            [
+            row,
+            (
                 "0",
                 "?",
                 "0ms",
@@ -427,17 +421,73 @@ class PrintOpRowTest(unittest.TestCase):
                 "n/a",
                 "-",
                 "-",
-            ],
+            ),
         )
 
-    def test_long_flag_point_not_truncated(self):
-        flag = "failed to authpin, dir is being fragmented"
+    def test_client_op_has_a_cell_per_column(self):
         row = self.row_for(
             "client_request(client.7:1 lookup #0x10/f "
             "2026-12-02T19:16:15.048+0000 caller_uid=1, caller_gid=2{})",
-            flag,
+            "submit entry: getattr",
         )
-        self.assertIn(f"  {flag}  ", row)
+        cells = dict(zip(mop.COLUMNS, row, strict=True))
+        self.assertEqual(cells["flag_point"], "getattr")
+        self.assertEqual(cells["inode"], "0x10")
+
+    def test_unparseable_op_is_free_text_after_age(self):
+        self.assertEqual(
+            self.row_for("gibberish", "dispatched"),
+            (
+                "0",
+                "?",
+                "0ms",
+                "0ms",
+                "internal_op  dispatched  [unparseable: gibberish]",
+            ),
+        )
+
+
+class ColumnWidthsTest(unittest.TestCase):
+    TITLES = tuple(mop.COLUMNS)
+    ROW = tuple(f"v{i}" for i in range(len(TITLES)))
+
+    def assert_aligned(self, header, line, row):
+        for title, cell in zip(self.TITLES, row, strict=True):
+            start, at = header.index(title), line.index(cell)
+            if title in ("dur", "age"):  # right-aligned
+                start += len(title)
+                at += len(cell)
+            self.assertEqual(at, start, title)
+
+    def dynamic_table(self, *rows):
+        widths = mop.dynamic_widths(rows)
+        return [mop.format_row(row, widths) for row in (self.TITLES, *rows)]
+
+    def test_fixed_widths_align_short_cells(self):
+        widths = mop.COLUMNS.values()
+        self.assert_aligned(
+            mop.format_row(self.TITLES, widths),
+            mop.format_row(self.ROW, widths),
+            self.ROW,
+        )
+
+    def test_dynamic_widths_align_cells_of_any_length(self):
+        for i, title in enumerate(self.TITLES[:-1]):
+            with self.subTest(column=title):
+                wide = (*self.ROW[:i], "x" * 60, *self.ROW[i + 1 :])
+                header, *lines = self.dynamic_table(wide, self.ROW)
+                self.assert_aligned(header, lines[0], wide)
+                self.assert_aligned(header, lines[1], self.ROW)
+
+    def test_dynamic_widths_shrink_to_content(self):
+        header, _ = self.dynamic_table(self.ROW)
+        self.assertEqual(header, "  ".join(self.TITLES))
+
+    def test_last_cell_does_not_widen_columns(self):
+        free_text = ("0", "?", "0ms", "0ms", "y" * 200)
+        header, _, line = self.dynamic_table(self.ROW, free_text)
+        self.assertEqual(header, "  ".join(self.TITLES))
+        self.assertEqual(line.index("y"), header.index("type"))
 
 
 class ExtraInfoTest(unittest.TestCase):
@@ -491,23 +541,6 @@ class ExtraInfoTest(unittest.TestCase):
             mop.extra_info(m["action"], m["args"]),
             "size=0 mtime=2026-06-23T10:00:00.000000+0000",
         )
-
-    def test_column_precedes_inode(self):
-        op = {
-            "description": "client_request(client.5:6 setfilelock rule 2, type 2, "
-            "owner 7, pid 1944832, start 0, length 0, wait 1 #0xabc "
-            "2026-12-23T18:06:56.306438+0000 caller_uid=1, caller_gid=1{1,})",
-            "type_data": {"flag_point": "x", "op_type": "client_request"},
-        }
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            mop.print_op(op, 0, {}, {}, make_cfg(resolve=False), None, make_stats())
-        row = out.getvalue()
-        at = mop.HEADER.index("extra_info")
-        self.assertTrue(
-            row[at:].startswith("flock exclusive blocking pid=1944832  0xabc")
-        )
-        self.assertEqual(mop.HEADER.index("inode"), row.index("0xabc"))
 
 
 class FmtDurTest(unittest.TestCase):
@@ -701,6 +734,25 @@ class JsonFileRankTest(unittest.TestCase):
                 rc = exc.code
         self.res, self.err = res, err.getvalue()
         return rc, out.getvalue().splitlines()[1:]
+
+    def test_rows_printed_as_resolved_unless_dynamic_widths(self):
+        """An error while resolving the op's inode shows what was printed before it."""
+        for argv, header_printed in {(): True, ("--dynamic-widths",): False}.items():
+            with (
+                self.subTest(argv=argv),
+                mock.patch.object(mop, "op_row", side_effect=KeyboardInterrupt),
+                mock.patch("builtins.print") as printed,
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                self.main("--no-inode-cache", *argv)
+            self.assertEqual(printed.called, header_printed)
+
+    def test_dynamic_widths_flag_narrows_columns(self):
+        _, (fixed,) = self.main("--no-inode-cache")
+        rc, (dynamic,) = self.main("--no-inode-cache", "--dynamic-widths")
+        self.assertEqual(rc, 0)
+        self.assertEqual(dynamic.split(), fixed.split())
+        self.assertLess(len(dynamic), len(fixed))
 
     def test_mds_dump_inode_needs_rank(self):
         rc, _ = self.main(
