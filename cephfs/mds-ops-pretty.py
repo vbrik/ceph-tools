@@ -77,7 +77,7 @@ OP_TYPES = ("dump_blocked_ops", "dump_historic_ops", "dump_ops_in_flight")
 COLUMNS = {
     "rank": 4,  # MDS rank, or "?" when the source dump's rank is unknown
     "time": 12,  # HH:MM:SS.mmm
-    "dur": 7,  # e.g. 1.685s, 559ms
+    "dur": 7,  # e.g. 1.7s, 559ms
     "age": 7,  # omitted for dumps of unfinished ops: see has_finished_ops()
     "type": 14,  # client_request
     "action": 11,  # create, lookup, fragmentdir, ...

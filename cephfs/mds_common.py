@@ -225,11 +225,11 @@ def _rados_inode_path(inode_hex, pool):
 def fmt_dur(secs):
     if secs >= 4294967295:  # 0xFFFFFFFF: Ceph sentinel for uninitialized age
         return "?"
-    # Pick the unit after rounding, so 59.9996 shows as 1m0s, not 60.000s.
+    # Pick the unit after rounding, so 59.96 shows as 1m0s, not 60.0s.
     if round(secs * 1000) < 1000:
         return f"{secs * 1000:.0f}ms"
-    if round(secs, 3) < 60:
-        return f"{secs:.3f}s"
+    if round(secs, 1) < 60:
+        return f"{secs:.1f}s"
     mins, s = divmod(round(secs), 60)
     if mins < 60:
         return f"{mins}m{s}s"
