@@ -418,6 +418,7 @@ class OpRowTest(unittest.TestCase):
                 "-",
                 "-",
                 "mds.0:2",
+                "-",
                 "n/a",
                 "-",
                 "-",
@@ -445,6 +446,50 @@ class OpRowTest(unittest.TestCase):
                 "internal_op  dispatched  [unparseable: gibberish]",
             ),
         )
+
+
+class ClientHostTest(unittest.TestCase):
+    """The host column: reverse DNS name, else IP, never the reported hostname."""
+
+    def setUp(self):
+        mop._client_host.cache_clear()
+        self.addCleanup(mop._client_host.cache_clear)
+        patcher = mock.patch.object(mop.socket, "gethostbyaddr")
+        self.lookup = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def host_cell(self, clients):
+        op = {
+            "description": "client_request(client.7:1 lookup #0x10/f "
+            "2026-12-02T19:16:15.048+0000 caller_uid=1, caller_gid=2{})"
+        }
+        cfg = make_cfg(resolve=False)
+        row = mop.op_row(op, 0, clients, {}, cfg, None, make_stats())
+        cells = dict(zip(mop.COLUMNS, row, strict=True))
+        self.assertEqual(cells["client"], "7")
+        return cells["host"]
+
+    def test_dns_name_wins_over_reported_hostname(self):
+        self.lookup.return_value = ("node1.example.org", [], ["10.0.0.1"])
+        clients = {7: {"ip": "10.0.0.1", "hostname": "reported"}}
+        self.assertEqual(self.host_cell(clients), "node1")
+
+    def test_unresolvable_ip_is_shown_and_looked_up_once(self):
+        clients = {7: {"ip": "10.0.0.1", "hostname": "reported"}}
+        for exc in (mop.socket.herror, mop.socket.gaierror):
+            with self.subTest(exc=exc):
+                mop._client_host.cache_clear()
+                self.lookup.reset_mock()
+                self.lookup.side_effect = exc
+                self.assertEqual(self.host_cell(clients), "10.0.0.1")
+                self.assertEqual(self.host_cell(clients), "10.0.0.1")
+                self.lookup.assert_called_once_with("10.0.0.1")
+
+    def test_unknown_client_or_ip_is_not_looked_up(self):
+        for clients in ({}, {7: {"ip": "", "hostname": "reported"}}):
+            with self.subTest(clients=clients):
+                self.assertEqual(self.host_cell(clients), "?")
+        self.lookup.assert_not_called()
 
 
 class ColumnWidthsTest(unittest.TestCase):

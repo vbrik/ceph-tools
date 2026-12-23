@@ -12,6 +12,7 @@ with --json-file.
 
 import argparse
 import concurrent.futures
+import functools
 import json
 import os
 import re
@@ -80,7 +81,8 @@ COLUMNS = {
     "flag_point": 20,
     "uid": 12,  # wide enough for a username
     "gid": 12,  # wide enough for a group name
-    "client (ip, hostname)": 40,
+    "client": 10,  # client ID, or an internal op's reqid
+    "host": 15,  # fits an IPv4 address
     "extra_info": 36,  # fits "flock exclusive blocking pid=1234567"
     "inode": 14,  # 0x + up to 12 hex digits
     "path": 0,  # last: never padded
@@ -308,7 +310,7 @@ def load_client_ls_cached(files, mds_rank, cache_ttl, cache_file, cache_dir):
     Caching trades staleness for less client-ls load on the MDS: a client
     that connected after the cached snapshot was taken -- quite possibly the
     very client generating the op you're inspecting -- won't be in it and
-    will show up with numeric/blank fields instead of hostname/IP. Enabled
+    will show up with "?" instead of a hostname or IP. Enabled
     by default with a short TTL to keep that window small; pass
     cache_ttl=0 to always query live.
     """
@@ -556,20 +558,13 @@ def fmt_flag(flag):
     return flag.removeprefix("submit entry: ")
 
 
-_rdns_cache = {}
-
-
-def _short_host(ip, hostname):
-    """Return short hostname: strip domain, and resolve 'localhost' via rDNS."""
-    short = hostname.split(".")[0] if hostname not in ("", "?") else hostname
-    if short == "localhost":
-        if ip not in _rdns_cache:
-            try:
-                _rdns_cache[ip] = socket.gethostbyaddr(ip)[0].split(".")[0]
-            except OSError:
-                _rdns_cache[ip] = short
-        return _rdns_cache[ip]
-    return short
+@functools.cache
+def _client_host(ip):
+    """Return the short hostname `ip` resolves to via reverse DNS, else `ip`."""
+    try:
+        return socket.gethostbyaddr(ip)[0].split(".")[0]
+    except OSError:
+        return ip
 
 
 def _filelock_info(args):
@@ -616,7 +611,7 @@ def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     an xattr op; STALE_MARK follows a path from an expired cache entry. An op
     whose description doesn't parse gets a shorter row: the raw description and
     other details follow the age as one free-text cell. Internal ops have
-    no client, ids or inode: "-" fills those, and the client column shows the
+    no client, host, ids or inode: "-" fills those, and the client column shows the
     issuing MDS's reqid; their extra_info is "n/a"."""
     rank_str = str(rank)
     desc = op.get("description", "")
@@ -645,6 +640,7 @@ def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
             "-",
             "-",
             im["reqid"],
+            "-",
             "n/a",
             "-",
             "-",
@@ -666,8 +662,8 @@ def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     args = g["args"]
 
     ci = clients.get(client_id, {})
-    ip = ci.get("ip") or "?"
-    hostname = _short_host(ip, ci.get("hostname") or "?")
+    # Not the client-reported hostname: it can be wrong, e.g. "localhost".
+    host = _client_host(ci["ip"]) if ci.get("ip") else "?"
 
     # LDAP name if found, else the number.
     uid_str = (ldap and uid_num != "?" and ldap.resolve_uid(uid_num)) or uid_num
@@ -710,7 +706,8 @@ def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
         flag,
         uid_str,
         gid_str,
-        f"{client_id} ({ip}, {hostname})",
+        str(client_id),
+        host,
         extra_info(action, args),
         inode_str,
         path,
@@ -776,7 +773,9 @@ def main():
     )
 
     client_group = ap.add_argument_group(
-        "client identification", "Map client IDs in ops to IP/hostname."
+        "client identification",
+        "Map client IDs in ops to hostnames, by "
+        "reverse DNS of the client's IP; an IP that doesn't resolve is shown as is.",
     )
     client_group.add_argument(
         "--client-ls",
@@ -794,7 +793,7 @@ def main():
         "instead of querying the MDS live every run; trades staleness "
         "(a client that connected after the snapshot was taken -- possibly "
         "the one generating the op you're inspecting -- shows up with "
-        "numeric/blank fields) for less client-ls load on the MDS. "
+        '"?" as its host) for less client-ls load on the MDS. '
         "0 disables caching (always query live). Ignored when "
         "--client-ls is given",
     )
