@@ -8,6 +8,9 @@ dump_ops_in_flight, and tags each op with the rank it came from. Pass
 --mds-rank to query a single rank instead. A JSON file (e.g. saved output of
 one of those commands, or dump_historic_ops_by_duration) can be read instead
 with --json-file.
+
+The age column (time since the op started) is shown only for historic dumps: an
+unfinished op's age equals its duration.
 """
 
 import argparse
@@ -75,7 +78,7 @@ COLUMNS = {
     "rank": 4,  # MDS rank, or "?" when the source dump's rank is unknown
     "time": 12,  # HH:MM:SS.mmm
     "dur": 7,  # e.g. 1.685s, 559ms
-    "age": 7,
+    "age": 7,  # omitted for dumps of unfinished ops: see has_finished_ops()
     "type": 14,  # client_request
     "action": 11,  # create, lookup, fragmentdir, ...
     "flag_point": 20,
@@ -540,6 +543,13 @@ def extract_ops(data):
     return []
 
 
+def has_finished_ops(dump):
+    """Return False if `dump` is from dump_ops_in_flight or dump_blocked_ops.
+
+    A dump of unknown origin, e.g. a bare list of ops, counts as finished."""
+    return "num_ops" not in dump and "num_blocked_ops" not in dump
+
+
 def fmt_cache_age(secs):
     secs = int(secs)
     mins, secs = divmod(secs, 60)
@@ -725,11 +735,14 @@ def dynamic_widths(rows):
     return widths
 
 
-def format_row(row, widths):
-    """Format an op_row() row or the titles, padding all cells but the last."""
+def format_row(row, widths, show_age=True):
+    """Format an op_row() row or the titles, padding all cells but the last.
+
+    The age cell is left out unless `show_age`."""
     cells = [
         cell.rjust(width) if title in RIGHT_ALIGNED else cell.ljust(width)
         for cell, title, width in zip(row[:-1], COLUMNS, widths)
+        if show_age or title != "age"
     ]
     return "  ".join([*cells, row[-1]])
 
@@ -1093,9 +1106,10 @@ def main():
     if args.dynamic_widths:
         rows = list(rows)
         widths = dynamic_widths(rows)
-    print(format_row(tuple(COLUMNS), widths))
+    show_age = any(has_finished_ops(dump) for dump in dumps_by_rank.values())
+    print(format_row(tuple(COLUMNS), widths, show_age))
     for row in rows:
-        print(format_row(row, widths))
+        print(format_row(row, widths, show_age))
 
     if cache_file is not None and cache_stats["dirty"]:
         save_inode_cache(cache_file, inode_cache)

@@ -534,6 +534,17 @@ class ColumnWidthsTest(unittest.TestCase):
         self.assertEqual(header, "  ".join(self.TITLES))
         self.assertEqual(line.index("y"), header.index("type"))
 
+    def test_age_is_left_out(self):
+        widths = mop.dynamic_widths([self.ROW])
+        free_text = ("0", "?", "1ms", "2ms", "text")
+        header, line, free = (
+            mop.format_row(row, widths, show_age=False).split()
+            for row in (self.TITLES, self.ROW, free_text)
+        )
+        self.assertEqual(header, [t for t in self.TITLES if t != "age"])
+        self.assertEqual(line, [*self.ROW[:3], *self.ROW[4:]])
+        self.assertEqual(free, ["0", "?", "1ms", "text"])
+
 
 class ExtraInfoTest(unittest.TestCase):
     def info(self, rule, type_, wait, action="setfilelock"):
@@ -791,6 +802,24 @@ class JsonFileRankTest(unittest.TestCase):
             ):
                 self.main("--no-inode-cache", *argv)
             self.assertEqual(printed.called, header_printed)
+
+    def test_age_only_for_finished_ops(self):
+        with open(self.path, errors="replace") as f:
+            ops = json.load(f)["ops"]
+        for dump, shown in (
+            ({"ops": ops, "num_ops": 1}, False),
+            ({"ops": ops, "complaint_time": 30.0, "num_blocked_ops": 1}, False),
+            ({"size": 20, "duration": 600, "ops": ops}, True),
+            (ops, True),
+        ):
+            with (
+                self.subTest(dump=dump),
+                mock.patch.object(mop.json, "load", return_value=dump),
+                mock.patch.object(mop, "format_row", wraps=mop.format_row) as fmt,
+            ):
+                rc, rows = self.main("--no-inode-cache")
+                self.assertEqual((rc, len(rows)), (0, 1))
+                self.assertEqual([c.args[2] for c in fmt.mock_calls], [shown] * 2)
 
     def test_dynamic_widths_flag_narrows_columns(self):
         _, (fixed,) = self.main("--no-inode-cache")
