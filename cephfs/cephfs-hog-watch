@@ -104,8 +104,9 @@ GLOBAL_COUNTERS_KEY = "global_counters"
 
 # a --save-state capture: {"mgr_stats_period": s} ...
 CAPTURE_META_FILE = "meta.json"
-# ... and a JSON line per Collector.collect(): {"time", "clock", "stats", "errors"} or,
-# for a failed query, {"time", "clock", "error"}; clock is s since the first line
+# ... and a JSON line per Collector.collect(): {"time", "clock", "stats", "errors",
+# "silent_ranks"} (the last absent from older captures) or, for a failed query,
+# {"time", "clock", "error"}; clock is s since the first line
 CAPTURE_SAMPLES_FILE = "samples.jsonl"
 # what a capture keeps of 'fs perf stats': what this tool reads
 KEPT_STATS_KEYS = (
@@ -124,17 +125,24 @@ KEPT_CLIENT_METADATA_KEYS = (
 )
 
 
-class _Idle:
-    """client_values() value of a hit % over no lookups."""
+class _NoNumber:
+    """A client_values() value that is not a number; text is its table cell."""
+
+    def __init__(self, name, text):
+        self.name = name
+        self.text = text
 
     def __str__(self):
-        return "-"
+        return self.text
 
     def __repr__(self):
-        return "IDLE"
+        return self.name
 
 
-IDLE = _Idle()
+# a ratio over nothing, e.g. a hit % over no lookups
+IDLE = _NoNumber("IDLE", "-")
+# a LAST_UPDATE value with no previous sample to change from: unknown, not 0
+PENDING = _NoNumber("PENDING", "")
 
 
 def calc_ratio(num, den):
@@ -403,8 +411,10 @@ def calc_values(metrics_by_client, prev, duration):
     column that reads it keeps its value.
     mgr/stats does this to cap_hit, alternating each update between the rank the
     client reports to and [0, 0] (no 'updated' check in the MDS MetricAggregator).
-    A counter with any value going down starts over. Either way, and with no previous
-    values, a counter's change is 0.
+    A counter with any value going down starts over. Either way its change is 0. A
+    LAST_UPDATE column is PENDING for a new client, and while a counter it reads has
+    its first values, with none to change from. A counter still all 0 in a client's
+    second sample counts as unchanged: a client that never reads has rops 0.
     """
     values_by_client, state = {}, {}
     for client_id, metrics in metrics_by_client.items():
@@ -434,12 +444,14 @@ def calc_values(metrics_by_client, prev, duration):
         for col in COLUMNS:
             if col.when != LAST_UPDATE:
                 values[col.key] = col.value(current)
-            elif lacking.intersection(col.needs):
+            elif lacking.intersection(col.needs) and old_values:
                 values[col.key] = (
                     old_values[col.key]
-                    if col.key in old_values
+                    if all(c in held for c in col.needs)
                     else col.value(NO_CHANGE, duration)
                 )
+            elif not all(c in held for c in col.needs):
+                values[col.key] = PENDING
             else:
                 values[col.key] = col.value(changes, duration)
         values_by_client[client_id], state[client_id] = values, (totals, values)
@@ -474,6 +486,8 @@ class RawSample:
     clock: float
     stats: dict  # 'fs perf stats' answer, MDS metadata merged into its client_metadata
     errors: tuple[str, ...]  # what went wrong gathering MDS metadata, short of failing
+    # active MDS ranks the answer has no metrics from: see Deriver.awaiting_clients()
+    silent_ranks: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -495,7 +509,7 @@ class ClientRow:
     hostname: str | None  # as the client sent it, domain included
     ip: str | None
     mount_root: str | None
-    values: dict  # client_values(): {column key: value, IDLE, or None (N/A)}
+    values: dict  # client_values(): {column key: number, IDLE, PENDING or None (N/A)}
 
 
 @dataclass(frozen=True)
@@ -551,8 +565,8 @@ def json_line(snapshot, sort_column, filter_text):
     filter_text.
 
     A row has client_id, host, mount_root and a field per column named as the table
-    heading names it. A field the client does not report or that is unknown is absent;
-    an IDLE one is null. json.dumps escapes control characters, so text is not escaped.
+    heading names it. A field the client does not report or that is unknown (PENDING
+    too) is absent; an IDLE one is null. json.dumps escapes control characters, so text is not escaped.
     """
 
     def row_json(row):
@@ -562,7 +576,11 @@ def json_line(snapshot, sort_column, filter_text):
             "mount_root": row.mount_root,
             **{col.name: row.values[col.key] for col in COLUMNS},
         }
-        return {k: None if v is IDLE else v for k, v in fields.items() if v is not None}
+        return {
+            k: None if v is IDLE else v
+            for k, v in fields.items()
+            if v is not None and v is not PENDING
+        }
 
     return json.dumps(
         {
@@ -585,12 +603,13 @@ def cell_text(value):
 
 
 def sort_rows(rows, column):
-    """Return ClientRows by their column value, highest first, then IDLE, then N/A; ties
-    keep their order."""
+    """Return ClientRows by their column value, highest first, then IDLE and PENDING,
+    then N/A; ties keep their order."""
 
     def key(row):
         value = row.values[column]
-        return (value is None, value is IDLE, 0 if value in (None, IDLE) else -value)
+        no_number = value is None or isinstance(value, _NoNumber)
+        return (value is None, no_number, 0 if no_number else -value)
 
     return sorted(rows, key=key)
 
@@ -967,25 +986,38 @@ class Deriver:
         self.value_state = {}
         self.values = {}
         self.values_interval = None  # update_values() interval of self.values
-        # clock until which awaiting_clients(); None until its first call
+        # clock until which awaiting_clients(): None until its first call, -inf once over
         self.clients_due = None
+        self.clients_seen = False  # by awaiting_clients(), in any sample
 
     def awaiting_clients(self, raw):
-        """Return whether RawSample raw has no clients because mgr/stats has only just
-        begun to collect: ask again in EMPTY_FIRST_SAMPLE_RETRY seconds, without
-        deriving a snapshot() from it.
+        """Return whether RawSample raw lacks clients or their values because mgr/stats
+        has only just begun to collect: ask again in EMPTY_FIRST_SAMPLE_RETRY seconds,
+        without deriving a snapshot() from it.
 
         mgr/stats drops its query after a minute without a request, and the request
         that registers it again answers with no clients: the clients come with the next
-        mgr update, seen 5.4 s later with a 5 s mgr_stats_period. So this holds from the
-        first sample until one has clients, for up to two periods: after that, the
-        cluster has none.
+        mgr update, seen 5.4 s later with a 5 s mgr_stats_period. That update can catch
+        MDS rank 0 before the other ranks sent it their metrics (each does every 2 s):
+        clients that report to those are then missing or all 0 until the update after.
+        So this holds from a first sample without clients until one has clients and no
+        silent_ranks, but for at most two periods without clients (the cluster has none)
+        and two more with silent ranks (a rank without clients stays silent).
+
+        A first sample with clients is never waited on: mgr/stats was collecting
+        already, so a silent rank most likely has no clients.
         """
-        if raw.stats[GLOBAL_METRICS_KEY]:
-            self.clients_due = -math.inf
-        elif self.clients_due is None:
+        clients = bool(raw.stats[GLOBAL_METRICS_KEY])
+        if self.clients_due is None:
             # by the sample's clock, so a replay waits as the capture did
+            self.clients_due = (
+                -math.inf if clients else raw.clock + 2 * self.mgr_stats_period
+            )
+        elif clients and not raw.silent_ranks or raw.clock >= self.clients_due:
+            self.clients_due = -math.inf
+        elif clients and not self.clients_seen:
             self.clients_due = raw.clock + 2 * self.mgr_stats_period
+        self.clients_seen = self.clients_seen or clients
         return raw.clock < self.clients_due
 
     def update_values(self, stats_json, now):
@@ -1010,7 +1042,12 @@ class Deriver:
         if metrics == self.last_global_metrics:
             if now - self.values_change_time > 2 * self.mgr_stats_period:
                 period = self.mgr_stats_period
-                return calc_values(metrics, {}, period)[0], period
+                idle = {
+                    col.key: col.value(NO_CHANGE, period)
+                    for col in COLUMNS
+                    if col.when == LAST_UPDATE
+                }
+                return {c: v | idle for c, v in self.values.items()}, period
             return self.values, self.values_interval
         duration = max(self.mgr_stats_period, since_query)
         self.values, self.value_state = calc_values(metrics, self.value_state, duration)
@@ -1034,6 +1071,7 @@ class Collector:
         self.cephfs = None
         self.client_name = client_name
         self.mgr_stats_period = DEFAULT_MGR_STATS_PERIOD
+        self.active_ranks = ()  # MDS ranks active at connect()
         self.mds_client_meta = {}
         self.mds_meta_seen = set()
         self.mds_meta_fetch = None  # (Future, clients it was started for, start time)
@@ -1043,7 +1081,8 @@ class Collector:
         self.capture = None  # a CaptureWriter that collect() saves to (--save-state)
 
     def connect(self):
-        """Connect to the cluster, check it runs mgr/stats and read mgr_stats_period."""
+        """Connect to the cluster, check it runs mgr/stats and read mgr_stats_period and
+        the active MDS ranks."""
         try:
             r_rados = rados.Rados(rados_id=self.client_name)
             r_rados.conf_read_file()  # $CEPH_CONF, else /etc/ceph/ceph.conf, ...
@@ -1063,6 +1102,12 @@ class Collector:
             raise ToolError(f"error initializing libcephfs: {e}")
         self.verify_perf_stats_support()
         self.mgr_stats_period = self.read_mgr_stats_period()
+        try:
+            self.active_ranks = tuple(
+                sorted({info["rank"] for info in self.active_mdses()})
+            )
+        except ToolError:
+            pass  # only the first screen depends on it: Deriver.awaiting_clients()
 
     def fini(self):
         if self.mds_meta_fetch and not self.mds_meta_fetch[0].done():
@@ -1099,6 +1144,22 @@ class Collector:
             period = 0
         return period if period > 0 else DEFAULT_MGR_STATS_PERIOD
 
+    def active_mdses(self):
+        """Return the 'fs dump' info of each active MDS. Raise CommandError if the
+        command fails."""
+        fs_dump = json_command(self.rados.mon_command, prefix="fs dump")
+        return [
+            info
+            for fs in fs_dump["filesystems"]
+            for info in fs["mdsmap"]["info"].values()
+            if info["state"] == "up:active"
+        ]
+
+    def silent_ranks(self, stats_json):
+        """Return the active_ranks an 'fs perf stats' answer has no metrics from."""
+        reporting = stats_json.get("metrics", {})  # {"mds.<rank>": ...}
+        return tuple(r for r in self.active_ranks if f"mds.{r}" not in reporting)
+
     def perf_stats_query(self):
         """Return the 'fs perf stats' answer. Raise CommandError if the command fails,
         and ToolError unless the answer has the structure this tool reads. Every answer
@@ -1122,7 +1183,13 @@ class Collector:
             raise
         self.add_mds_client_metadata(stats_json)
         errors = tuple(e for e in (self.mds_meta_error,) if e)
-        raw = RawSample(time.time(), time.monotonic(), stats_json, errors)
+        raw = RawSample(
+            time.time(),
+            time.monotonic(),
+            stats_json,
+            errors,
+            self.silent_ranks(stats_json),
+        )
         if self.capture:
             self.capture.sample(raw)
         return raw
@@ -1223,15 +1290,9 @@ class Collector:
         17.2.5 libcephfs keeps only the last MDS's answer (each reply overwrites outbl).
         """
         try:
-            fs_dump = json_command(self.rados.mon_command, prefix="fs dump")
+            gids = [info["gid"] for info in self.active_mdses()]
         except ToolError as e:
             return [], str(e)
-        gids = [
-            info["gid"]
-            for fs in fs_dump["filesystems"]
-            for info in fs["mdsmap"]["info"].values()
-            if info["state"] == "up:active"
-        ]
         cmd = json.dumps({"prefix": "session ls", "format": "json"})
         futures = [
             run_in_daemon_thread(
@@ -1397,6 +1458,7 @@ class CaptureWriter:
             raw.clock,
             stats=self.anonymizer.stats(raw.stats),
             errors=[capture_error_text(e) for e in raw.errors],
+            silent_ranks=raw.silent_ranks,
         )
 
     def error(self, unix_time, clock, message):
@@ -1457,6 +1519,7 @@ class ReplayCollector:
                     or (
                         isinstance(record.get("errors"), list)
                         and all(isinstance(e, str) for e in record["errors"])
+                        and isinstance(record.get("silent_ranks", []), list)
                     )
                 )
             ):
@@ -1479,7 +1542,11 @@ class ReplayCollector:
         if "error" in record:
             raise CommandError(record["error"])
         return RawSample(
-            record["time"], record["clock"], record["stats"], tuple(record["errors"])
+            record["time"],
+            record["clock"],
+            record["stats"],
+            tuple(record["errors"]),
+            tuple(record.get("silent_ranks", ())),
         )
 
     def next_wait(self, default):
@@ -1592,9 +1659,10 @@ class Tui:
     def draw_header(self, snapshot):
         hlen = self.width - 2
         if snapshot is None:
+            period = self.deriver.mgr_stats_period
             line = self.query_error or (
                 "Waiting for the first client stats from the MDSes "
-                f"(about {self.deriver.mgr_stats_period:g} s)"
+                f"(about {period:g}-{2 * period:g} s)"
             )
         else:
             line = clients_line(snapshot.counts, (self.query_error, *snapshot.errors))
@@ -1710,7 +1778,8 @@ class Tui:
                     (
                         f"{NOW}: current value | {SINCE_MOUNT}: total since the client "
                         f"mounted | {LAST_UPDATE}: of the change since the previous sample "
-                        f'(mgr/stats updates every {period} s), "-" if nothing happened | '
+                        f'(mgr/stats updates every {period} s), "-" if nothing happened, '
+                        "blank until the client has two samples | "
                         "N/A: the client does not report it"
                     ),
                     curses.A_DIM,
@@ -1918,7 +1987,7 @@ class Batch:
         A failed query ends the tool only before the first table: later, it goes to
         stderr and that interval prints no table, so stdout holds only fresh samples.
 
-        Samples without clients are not printed while Deriver.awaiting_clients().
+        Samples are not printed while Deriver.awaiting_clients().
 
         A replay also ends after its last sample.
         """
@@ -1985,7 +2054,8 @@ if __name__ == "__main__":
         "(null if none), clients "
         "(counts by kind), errors, and rows by the sort column, each with client_id, "
         "host, mount_root and a field per column named as in the table heading; a field "
-        "the client does not report or that is unknown is absent, an idle one ('-' in "
+        "the client does not report or that is unknown (such as a rate on a client's first "
+        "sample) is absent, an idle one ('-' in "
         "the table) null; --columns and --hide-columns do not change it. "
         "--save-state DIR saves the samples of a -b -n N run, "
         "anonymized (hostnames, addresses, paths, kernel versions; error reasons "

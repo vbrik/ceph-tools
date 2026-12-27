@@ -55,9 +55,10 @@ def values_after(prev, cur, duration=1.0):
 
 
 def sample_values(m=None, **columns):
-    """A client's calc_values() entry for its first sample m (default metrics()), so no
-    change yet, with columns overridden."""
-    return {**value_series(metrics() if m is None else m)[0], **columns}
+    """A client's calc_values() entry after two samples m (default metrics()), so of no
+    change, with columns overridden."""
+    m = metrics() if m is None else m
+    return {**values_after(m, m), **columns}
 
 
 def make_collector(id="admin"):
@@ -122,7 +123,7 @@ def session_meta(bits="0x000000000080ffff", **extra):
 
 
 class CalcValuesTest(unittest.TestCase):
-    def test_first_sample_is_no_change(self):
+    def test_first_sample_has_no_rates_yet(self):
         r, state = ct.calc_values(
             {"client.1": metrics(5 * MB, 7 * MB, CAP_HIT=[9, 1])},
             {},
@@ -131,18 +132,18 @@ class CalcValuesTest(unittest.TestCase):
         self.assertEqual(
             r["client.1"],
             {
-                "READ_IO_SPEED": 0.0,
-                "WRITE_IO_SPEED": 0.0,
-                "READ_IO_OPS": 0.0,
-                "WRITE_IO_OPS": 0.0,
-                "METADATA_OPS": 0.0,
-                "CAP_HIT": ct.IDLE,
-                "DENTRY_LEASE": ct.IDLE,
-                "READ_IO_AVG": ct.IDLE,
-                "WRITE_IO_AVG": ct.IDLE,
-                "AVG_READ_LATENCY": ct.IDLE,
-                "AVG_WRITE_LATENCY": ct.IDLE,
-                "AVG_METADATA_LATENCY": ct.IDLE,
+                "READ_IO_SPEED": ct.PENDING,
+                "WRITE_IO_SPEED": ct.PENDING,
+                "READ_IO_OPS": ct.PENDING,
+                "WRITE_IO_OPS": ct.PENDING,
+                "METADATA_OPS": ct.PENDING,
+                "CAP_HIT": ct.PENDING,
+                "DENTRY_LEASE": ct.PENDING,
+                "READ_IO_AVG": ct.PENDING,
+                "WRITE_IO_AVG": ct.PENDING,
+                "AVG_READ_LATENCY": ct.PENDING,
+                "AVG_WRITE_LATENCY": ct.PENDING,
+                "AVG_METADATA_LATENCY": ct.PENDING,
                 "OPENED_FILES": 0,
                 "PINNED_ICAPS": 0,
                 "OPENED_INODES": 0,
@@ -245,7 +246,9 @@ class CalcValuesTest(unittest.TestCase):
                 for pair in ([900, 100], [920, 100], [0, 0], [930, 130])
             )
         )
-        self.assertEqual([r["CAP_HIT"] for r in series], [ct.IDLE, 100.0, 100.0, 25.0])
+        self.assertEqual(
+            [r["CAP_HIT"] for r in series], [ct.PENDING, 100.0, 100.0, 25.0]
+        )
 
     def test_a_held_zero_stays_zero(self):
         # all misses is 0.0, not IDLE, and a lacking report must not turn it into IDLE
@@ -255,7 +258,7 @@ class CalcValuesTest(unittest.TestCase):
                 for pair in ([900, 100], [900, 120], [0, 0], [900, 125])
             )
         )
-        self.assertEqual([r["CAP_HIT"] for r in series], [ct.IDLE, 0.0, 0.0, 0.0])
+        self.assertEqual([r["CAP_HIT"] for r in series], [ct.PENDING, 0.0, 0.0, 0.0])
 
     def test_a_column_keeps_its_value_while_one_of_its_counters_lacks_a_report(self):
         series = value_series(
@@ -266,7 +269,7 @@ class CalcValuesTest(unittest.TestCase):
             metrics(READ_LATENCY=[4, 0], STDEV_READ_LATENCY=[0, 40]),
         )
         self.assertEqual(
-            [r["AVG_READ_LATENCY"] for r in series], [ct.IDLE, 100.0, 100.0, 200.0]
+            [r["AVG_READ_LATENCY"] for r in series], [ct.PENDING, 100.0, 100.0, 200.0]
         )
 
     def test_a_pair_starts_over_as_a_whole(self):
@@ -280,7 +283,20 @@ class CalcValuesTest(unittest.TestCase):
         series = value_series(
             *(metrics(CAP_HIT=pair) for pair in ([0, 0], [900, 100], [910, 130]))
         )
-        self.assertEqual([r["CAP_HIT"] for r in series], [ct.IDLE, ct.IDLE, 25.0])
+        self.assertEqual([r["CAP_HIT"] for r in series], [ct.PENDING, ct.PENDING, 25.0])
+
+    def test_counters_all_zero_in_two_samples_are_no_change(self):
+        # a client that never reads: 0 reads/s, not unknown for good
+        first, second = value_series(*[metrics(READ_IO_SIZES=[0, 0])] * 2)
+        self.assertIs(first["READ_IO_OPS"], ct.PENDING)
+        self.assertEqual(second["READ_IO_OPS"], 0.0)
+        self.assertIs(second["READ_IO_AVG"], ct.IDLE)
+
+    def test_a_lacking_report_does_not_make_a_pending_value_known(self):
+        series = value_series(
+            *(metrics(CAP_HIT=pair) for pair in ([900, 100], [0, 0], [910, 130]))
+        )
+        self.assertEqual([r["CAP_HIT"] for r in series], [ct.PENDING, ct.PENDING, 25.0])
 
     def test_totals_that_go_down_start_over(self):
         series = value_series(
@@ -290,7 +306,7 @@ class CalcValuesTest(unittest.TestCase):
         )
         self.assertEqual(
             [(r["READ_IO_SPEED"], r["WRITE_IO_SPEED"], r["CAP_HIT"]) for r in series],
-            [(0.0, 0.0, ct.IDLE), (0.0, 1.0, ct.IDLE), (0.5, 1.0, 100.0)],
+            [(ct.PENDING,) * 3, (0.0, 1.0, ct.IDLE), (0.5, 1.0, 100.0)],
         )
 
     def test_stdev_sum_of_squares_is_ignored(self):
@@ -373,8 +389,8 @@ class UpdateValuesTest(unittest.TestCase):
 
     def test_speed_is_held_between_mgr_updates(self):
         # mgr/stats updates every 5s (the default period), polled every second
-        self.assertEqual(self.speeds(0, 0), 0.0)  # startup sample
-        self.assertEqual(self.speeds(1, 0), 0.0)
+        self.assertIs(self.speeds(0, 0), ct.PENDING)  # startup sample
+        self.assertIs(self.speeds(1, 0), ct.PENDING)
         self.assertEqual(self.speeds(2, 10 * MB), 2.0)  # 10 MB in one 5s period
         for t in range(3, 7):
             self.assertEqual(self.speeds(t, 10 * MB), 2.0)
@@ -425,6 +441,55 @@ class UpdateValuesTest(unittest.TestCase):
         self.assertEqual(self.interval(20, 2 * MB), 17)  # since the query at 3
         # stale: no change for two periods
         self.assertEqual(self.interval(39, 2 * MB), ct.DEFAULT_MGR_STATS_PERIOD)
+
+
+class AwaitingClientsTest(unittest.TestCase):
+    def awaiting(self, *samples):
+        """awaiting_clients() of samples (clock, has clients, silent ranks), with a 5 s
+        mgr_stats_period."""
+        deriver = ct.Deriver(5)
+        return [
+            deriver.awaiting_clients(
+                ct.RawSample(
+                    0.0,
+                    clock,
+                    {ct.GLOBAL_METRICS_KEY: {"client.1": []} if clients else {}},
+                    (),
+                    silent,
+                )
+            )
+            for clock, clients, silent in samples
+        ]
+
+    def test_cold_start_waits_for_every_rank(self):
+        # as seen live: rank 0 alone in the first mgr update, all ranks in the next
+        self.assertEqual(
+            self.awaiting(
+                (1, False, (0, 1, 2)),
+                (6, True, (1, 2)),
+                (11, True, (1, 2)),
+                (12, True, ()),
+                (17, True, (1,)),  # e.g. failed over since: not waited for again
+            ),
+            [True, True, True, False, False],
+        )
+
+    def test_rank_that_stays_silent_is_waited_for_two_periods(self):
+        self.assertEqual(
+            self.awaiting(
+                (1, False, (0, 1)), (6, True, (1,)), (15, True, (1,)), (16, True, (1,))
+            ),
+            [True, True, True, False],
+        )
+
+    def test_warm_start_does_not_wait(self):
+        self.assertEqual(self.awaiting((1, True, (1,)), (2, True, (1,))), [False] * 2)
+
+    def test_first_clients_after_the_wait_ended_show_at_once(self):
+        self.assertEqual(
+            self.awaiting((0, False, (0,)), (10, False, (0,)), (20, True, (1,))),
+            [True, False, False],
+        )
 
 
 class ReadMgrStatsPeriodTest(unittest.TestCase):
@@ -898,7 +963,7 @@ class RefreshHeaderTest(unittest.TestCase):
         app.draw_header(None)
         lines = [c.args[2] for c in app.header.addnstr.call_args_list]
         self.assertEqual(
-            lines[0], "Waiting for the first client stats from the MDSes (about 2 s)"
+            lines[0], "Waiting for the first client stats from the MDSes (about 2-4 s)"
         )
         self.assertIn("q - quit", lines[1])
         app.query_error = "end of the capture"
@@ -1420,7 +1485,9 @@ class JsonLineTest(unittest.TestCase):
             {
                 "client.1": sample_values(READ_IO_SPEED=1.5),
                 "client.2": sample_values(READ_IO_SPEED=30.25),
-                "client.3": sample_values(READ_IO_SPEED=ct.IDLE),
+                "client.3": sample_values(
+                    READ_IO_SPEED=ct.IDLE, WRITE_IO_SPEED=ct.PENDING
+                ),
             },
             errors=("mds slow",),
         )
@@ -1450,6 +1517,7 @@ class JsonLineTest(unittest.TestCase):
             {"client_id": 2, "rtio": 0.0, "rsz": None, "rsp": 30.25, "rops": 0.0},
         )
         self.assertIsNone(rows[3]["rsp"])
+        self.assertNotIn("wsp", rows[3])
         self.assertEqual(
             set(rows[1]), {"client_id", "host", "mount_root", *ct.SORT_KEYS}
         )
@@ -1556,13 +1624,13 @@ class RunBatchTest(unittest.TestCase):
 
 class SortRowsTest(unittest.TestCase):
     def test_highest_first_none_last_ties_in_order(self):
-        hits = (10.0, None, 90.0, 0.0, 10.0, ct.IDLE)
+        hits = (10.0, None, 90.0, 0.0, 10.0, ct.IDLE, ct.PENDING)
         rows = [
             ct.ClientRow(i, None, None, None, None, {"CAP_HIT": v})
             for i, v in enumerate(hits, 1)
         ]
         self.assertEqual(
-            [r.client_id for r in ct.sort_rows(rows, "CAP_HIT")], [3, 1, 5, 4, 6, 2]
+            [r.client_id for r in ct.sort_rows(rows, "CAP_HIT")], [3, 1, 5, 4, 6, 7, 2]
         )
 
     def test_no_clients(self):
@@ -2032,6 +2100,20 @@ class CollectTest(unittest.TestCase):
         with mock.patch.object(collector, "perf_stats_query", return_value=stats):
             self.assertEqual(collector.collect().errors, ())
 
+    def test_active_ranks_without_metrics_are_silent(self):
+        collector = make_collector()
+        collector.active_ranks = (0, 1, 2)
+        for reported, silent in (
+            ({}, (0, 1, 2)),
+            ({"metrics": {"delayed_ranks": [], "mds.0": {}, "mds.2": {}}}, (1,)),
+        ):
+            with self.subTest(reported):
+                stats = whole_stats({}, {}, **reported)
+                with mock.patch.object(
+                    collector, "perf_stats_query", return_value=stats
+                ):
+                    self.assertEqual(collector.collect().silent_ranks, silent)
+
 
 class FetchMdsClientMetadataTest(unittest.TestCase):
     def setUp(self):
@@ -2041,9 +2123,13 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
                 {
                     "mdsmap": {
                         "info": {
-                            "gid_1": {"gid": 1, "state": "up:active"},
-                            "gid_2": {"gid": 2, "state": "up:active"},
-                            "gid_3": {"gid": 3, "state": "up:standby-replay"},
+                            "gid_1": {"gid": 1, "rank": 0, "state": "up:active"},
+                            "gid_2": {"gid": 2, "rank": 1, "state": "up:active"},
+                            "gid_3": {
+                                "gid": 3,
+                                "rank": 0,
+                                "state": "up:standby-replay",
+                            },
                         }
                     }
                 }
@@ -2075,6 +2161,23 @@ class FetchMdsClientMetadataTest(unittest.TestCase):
             sorted(c.args[0] for c in self.app.cephfs.mds_command.call_args_list),
             ["1", "2"],
         )
+
+    def test_connect_reads_the_active_ranks_and_survives_without(self):
+        for answer, ranks in (
+            (self.app.rados.mon_command.return_value, (0, 1)),
+            ((-1, b"", "denied"), ()),
+        ):
+            app = make_collector()
+            with (
+                self.subTest(ranks),
+                mock.patch.object(ct.rados, "Rados") as rados_cls,
+                mock.patch.object(ct.cephfs, "LibCephFS"),
+                mock.patch.object(app, "verify_perf_stats_support"),
+                mock.patch.object(app, "read_mgr_stats_period", return_value=5),
+            ):
+                rados_cls.return_value.mon_command.return_value = answer
+                app.connect()
+                self.assertEqual(app.active_ranks, ranks)
 
     def test_mdses_are_asked_in_parallel(self):
         # each answer waits until both MDSes were asked: sequential asks break it
@@ -2346,12 +2449,12 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual([line["interval"] for line in replayed], [None, 10.0, 5.0])
         self.assertEqual(
             [
-                r["rsp"]
+                r.get("rsp")
                 for line in replayed
                 for r in line["rows"]
                 if r["client_id"] == 1
             ],
-            [0.0, 1.0, 4.0],
+            [None, 1.0, 4.0],
         )
 
     def test_capture_holds_every_query_trimmed(self):
@@ -2382,6 +2485,18 @@ class CaptureTest(unittest.TestCase):
         )
         line = json.loads((self.dir / ct.CAPTURE_SAMPLES_FILE).read_text())
         self.assertEqual(line["errors"], ["MDS session ls failed: reason not saved"])
+
+    def test_replay_waits_for_silent_ranks_as_the_live_run_did(self):
+        writer = ct.CaptureWriter(self.dir, self.PERIOD)
+        client = whole_stats({"client.1": metrics()}, {"client.1": {}})
+        for clock, stats, silent in (
+            (0, whole_stats({}, {}), (0, 1)),
+            (5, client, (1,)),
+            (10, client, ()),
+        ):
+            writer.sample(ct.RawSample(1000.0 + clock, clock, stats, (), silent))
+        lines, _, _ = self.replay()
+        self.assertEqual([line["time"] for line in lines], [1010.0])
 
     def test_iterations_stop_a_replay_early(self):
         self.live()

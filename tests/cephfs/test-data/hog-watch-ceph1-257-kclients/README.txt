@@ -24,5 +24,7 @@ The 257 clients show the mgr/stats quirks the tool works around:
 expected.jsonl is the replay's -b --json output (sort chit). At capture time
 it matched the live run's output except for the pseudonyms (host,
 mount_root), so it pins what the live tool printed.
+Regenerated since: rates without a previous sample, printed as 0 or null then,
+are absent.
 
 tests/cephfs/test_cephfs_hog_watch.py replays it (RealCaptureTest).
