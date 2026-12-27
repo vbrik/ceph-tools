@@ -142,7 +142,7 @@ class _NoNumber:
 # a ratio over nothing, e.g. a hit % over no lookups
 IDLE = _NoNumber("IDLE", "-")
 # a LAST_UPDATE value with no previous sample to change from: unknown, not 0
-PENDING = _NoNumber("PENDING", "")
+PENDING = _NoNumber("PENDING", "waiting")
 
 
 def calc_ratio(num, den):
@@ -1658,15 +1658,20 @@ class Tui:
 
     def draw_header(self, snapshot):
         hlen = self.width - 2
-        if snapshot is None:
+        attr = curses.A_NORMAL
+        if snapshot is None and not self.query_error:
+            # standout too: not every terminal blinks
+            attr = curses.A_BLINK | curses.A_STANDOUT
             period = self.deriver.mgr_stats_period
-            line = self.query_error or (
+            line = (
                 "Waiting for the first client stats from the MDSes "
                 f"(about {period:g}-{2 * period:g} s)"
             )
+        elif snapshot is None:
+            line = self.query_error
         else:
             line = clients_line(snapshot.counts, (self.query_error, *snapshot.errors))
-        self.header.addnstr(0, 0, line, hlen)
+        self.header.addnstr(0, 0, line, hlen, attr)
         if self.filter_input is not None:
             self.header.addnstr(
                 1,
@@ -1779,7 +1784,7 @@ class Tui:
                         f"{NOW}: current value | {SINCE_MOUNT}: total since the client "
                         f"mounted | {LAST_UPDATE}: of the change since the previous sample "
                         f'(mgr/stats updates every {period} s), "-" if nothing happened, '
-                        "blank until the client has two samples | "
+                        '"waiting" until the client has two samples | '
                         "N/A: the client does not report it"
                     ),
                     curses.A_DIM,

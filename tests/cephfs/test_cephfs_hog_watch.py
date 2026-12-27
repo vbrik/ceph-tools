@@ -285,6 +285,10 @@ class CalcValuesTest(unittest.TestCase):
         )
         self.assertEqual([r["CAP_HIT"] for r in series], [ct.PENDING, ct.PENDING, 25.0])
 
+    def test_pending_is_a_word_in_the_table(self):
+        # not blank: that reads as a fault, and shifts columns split on whitespace
+        self.assertEqual(ct.cell_text(ct.PENDING), "waiting")
+
     def test_counters_all_zero_in_two_samples_are_no_change(self):
         # a client that never reads: 0 reads/s, not unknown for good
         first, second = value_series(*[metrics(READ_IO_SIZES=[0, 0])] * 2)
@@ -966,11 +970,13 @@ class RefreshHeaderTest(unittest.TestCase):
             lines[0], "Waiting for the first client stats from the MDSes (about 2-4 s)"
         )
         self.assertIn("q - quit", lines[1])
+        self.assertTrue(
+            app.header.addnstr.call_args_list[0].args[4] & ct.curses.A_BLINK
+        )
         app.query_error = "end of the capture"
         app.draw_header(None)
-        self.assertEqual(
-            app.header.addnstr.call_args_list[2].args[2], "end of the capture"
-        )
+        line = app.header.addnstr.call_args_list[2].args
+        self.assertEqual((line[2], line[4]), ("end of the capture", ct.curses.A_NORMAL))
 
     def test_header_shows_query_and_mds_errors(self):
         app = make_tui()
