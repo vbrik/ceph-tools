@@ -324,6 +324,7 @@ class UphillResult(NamedTuple):
 def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
     """Fetch the cluster state and work out which shards to pin back."""
     exclude_pgs = set(args.exclude_pgs)
+    upmap_items = fetch_upmap_items(store)
     osd_df = fetch_osd_df(store)
     osd_host = fetch_osd_hosts(store)
     pg_stats = fetch_remapped_pg_stats(store)
@@ -363,7 +364,6 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
         want_progress=table,  # queried anyway if holding
     )
     # A PG's uphill shards go together (plan_cancellations), so no partial.
-    upmap_items = fetch_upmap_items(store)
     resolved = avoid_chains(
         cancellations, upmap_items, pg_stats, osd_host, partial=False
     )

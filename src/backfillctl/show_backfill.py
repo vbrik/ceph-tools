@@ -21,7 +21,8 @@ the row's target has got, from its backfill position in 'ceph pg query'.
 
 BY is what chose the UP OSD: 'upmap' (a pg_upmap_items pair in effect) or
 'CRUSH'. It is not why the move began: a shard going back to its CRUSH OSD
-after its upmap was removed reads 'CRUSH'.
+after its upmap was removed reads 'CRUSH'. Whole-PG upmaps ('ceph osd
+pg-upmap') are not supported: BY ignores them, with a warning.
 
 --osds keeps rows involving any of the given OSDs, including a '*' primary;
 --hosts, any OSD of the given hosts; --pgs keeps rows of the given PGs. A row
@@ -38,6 +39,7 @@ from backfillctl.messages import (
     print_no_movements,
     print_pgid_filter,
     print_progress_note,
+    print_whole_pg_upmap_warning,
     stderr_para,
 )
 from backfillctl.placement import arriving_pgids, project_usage
@@ -61,6 +63,7 @@ from backfillctl.shared import (
     fetch_pg_stats,
     fetch_pools,
     fetch_upmap_items,
+    fetch_whole_pg_upmaps,
     format_progress,
     format_projection,
     host_osds,
@@ -411,6 +414,7 @@ class MovementsResult(NamedTuple):
     filter_options: tuple[str, ...]  # RowFilter.options
     osd_df: dict[int, dict]
     osd_host: dict[int, str]
+    whole_pg_upmaps: list[str]  # PGs whose upmap BY ignores
 
 
 def plan(args: argparse.Namespace, store: SnapshotStore) -> MovementsResult:
@@ -433,9 +437,17 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> MovementsResult:
     rows = with_progress(rows, pg_stats, pools, positions)
     ec_profiles = fetch_ec_profiles(store)
     rows = with_projection(rows, in_motion, pools, ec_profiles, osd_df, positions)
-    rows = with_placed_by(rows, pg_stats, fetch_upmap_items(store))
+    upmap_items = fetch_upmap_items(store, allow_whole_pg=True)
+    rows = with_placed_by(rows, pg_stats, upmap_items)
     rows.sort(key=SORT_KEYS[args.sort_by])
-    return MovementsResult(rows, pgs_filter, row_filter.options, osd_df, osd_host)
+    return MovementsResult(
+        rows,
+        pgs_filter,
+        row_filter.options,
+        osd_df,
+        osd_host,
+        fetch_whole_pg_upmaps(store),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -489,18 +501,20 @@ def format_row(
 
 def render(result: MovementsResult) -> None:
     """Print the rows as a table, then the footnotes that apply."""
-    rows, pgs_filter, filter_options, osd_df, osd_host = result
+    rows, pgs_filter, filter_options, osd_df, osd_host, whole_pg_upmaps = result
     if pgs_filter is not None:
         print_pgid_filter("--pgs", pgs_filter, "have movement", "not moving")
     if not rows:
         print_no_movements(filter_options)
         return
 
+    print_whole_pg_upmap_warning(whole_pg_upmaps, "BY", before_table=True)
     print_table(COLUMNS, [format_row(r, osd_df, osd_host) for r in rows])
     print_movement_summary(len(rows), len({r.pgid for r in rows}))
     if any(r.primary_marked for r in rows):
         stderr_para(f"NOTE: {PRIMARY_NOTE}")
     print_progress_note((r.progress_pct, r.progress_exact) for r in rows)
+    print_whole_pg_upmap_warning(whole_pg_upmaps, "BY")
 
 
 def run(args: argparse.Namespace) -> None:

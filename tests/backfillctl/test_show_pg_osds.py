@@ -189,7 +189,7 @@ class RenderFootnoteTest(unittest.TestCase):
         view = op.PgView("1.0", pg, rows, [None, None], [])
         both = io.StringIO()
         with contextlib.redirect_stdout(both), contextlib.redirect_stderr(both):
-            op.render(op.ShowResult([view], {}, {}, {}))
+            op.render(op.ShowResult([view], {}, {}, {}, []))
         return " ".join(both.getvalue().split())
 
     def test_primary_note_when_a_primary_is_shown(self):
@@ -314,6 +314,20 @@ class MainTest(unittest.TestCase):
             op.run(args)
         self.err = " ".join(err.getvalue().split())
         return out.getvalue()
+
+    def test_whole_pg_upmaps_warn_before_and_after_the_table(self):
+        snaps = json.loads(json.dumps(self.SNAPSHOTS))  # deep copy
+        snaps["osd_dump"]["pg_upmap"] = [{"pgid": "5.4", "osds": [1, 2]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write_snapshots(tmp, snaps)
+            both = io.StringIO()
+            args = parse_args(op, ["5.3"], load_state=tmp)
+            with contextlib.redirect_stdout(both), contextlib.redirect_stderr(both):
+                op.run(args)
+        before, table, after = both.getvalue().split("WARNING: UPMAPS is unreliable")
+        self.assertNotIn("SHRD", before + after)
+        self.assertIn("SHRD", table)
+        self.assertIn("5.4", after)
 
     def test_replicated_pg_from_a_saved_state(self):
         with tempfile.TemporaryDirectory() as tmp:

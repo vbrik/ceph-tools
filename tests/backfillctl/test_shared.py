@@ -29,6 +29,7 @@ from _support import (
     REP_POOL_DETAIL,
     RULES,
     FakeStore,
+    flat,
     pg_stat,
     real_query_backfill_positions,
     shared,
@@ -869,6 +870,15 @@ class FetchTest(unittest.TestCase):
         store = FakeStore({"osd_dump": {}})
         self.assertEqual(shared.fetch_ec_profiles(store), {})
         self.assertEqual(shared.fetch_upmap_items(store), {})
+
+    def test_whole_pg_upmaps_are_an_error_unless_allowed(self):
+        entries = [{"pgid": p, "osds": [1, 2]} for p in ("1.10", "1.a")]
+        store = FakeStore({"osd_dump": {"pg_upmap": entries, "pg_upmap_items": []}})
+        with self.assertRaises(SystemExit) as cm:
+            shared.fetch_upmap_items(store)
+        self.assertIn("ERROR: 2 PG(s) have a whole-PG upmap", flat(str(cm.exception)))
+        self.assertEqual({}, shared.fetch_upmap_items(store, allow_whole_pg=True))
+        self.assertEqual(["1.a", "1.10"], shared.fetch_whole_pg_upmaps(store))
 
     def test_upmap_items_are_keyed_by_pgid(self):
         dump = {"pg_upmap_items": [{"pgid": "1.a", "mappings": [{"from": 1, "to": 2}]}]}

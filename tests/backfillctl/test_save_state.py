@@ -62,6 +62,7 @@ class AnonymizeTest(unittest.TestCase):
                 "full_ratio": 0.95,
                 "backfillfull_ratio": 0.91,
                 "nearfull_ratio": 0.85,
+                "pg_upmap": [{"pgid": "19.2", "osds": [1, 2]}],
                 "pg_upmap_items": [{"pgid": "19.1", "mappings": []}],
                 "client_blocklist": {"10.1.2.3:0/1": 1},
             },
@@ -80,6 +81,7 @@ class AnonymizeTest(unittest.TestCase):
                 "full_ratio": 0.95,
                 "backfillfull_ratio": 0.91,
                 "nearfull_ratio": 0.85,
+                "pg_upmap": [{"pgid": "19.2", "osds": [1, 2]}],
                 "pg_upmap_items": [{"pgid": "19.1", "mappings": []}],
             },
         )

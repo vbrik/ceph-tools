@@ -12,6 +12,8 @@ in show-backfill; it needs every PG in motion ('ceph pg dump pgs') and a
 'ceph pg query' of each PG arriving on the UP OSDs.
 PROG is a remapped shard's backfill progress, as in show-backfill.
 UPMAPS lists the PG's pg_upmap_items pairs that involve the row's OSDs.
+Whole-PG upmaps ('ceph osd pg-upmap') are not supported: UPMAPS ignores them,
+with a warning.
 """
 
 import argparse
@@ -19,7 +21,11 @@ import sys
 from itertools import zip_longest
 from typing import NamedTuple
 
-from backfillctl.messages import print_progress_note, stderr_para
+from backfillctl.messages import (
+    print_progress_note,
+    print_whole_pg_upmap_warning,
+    stderr_para,
+)
 from backfillctl.placement import project_final_utilization
 from backfillctl.shared import (
     NOT_APPLICABLE,
@@ -37,6 +43,7 @@ from backfillctl.shared import (
     fetch_pg_stats,
     fetch_pools,
     fetch_upmap_items,
+    fetch_whole_pg_upmaps,
     format_pairs,
     format_progress,
     format_projection,
@@ -196,6 +203,7 @@ class ShowResult(NamedTuple):
     osd_df: dict[int, dict]
     osd_host: dict[int, str]
     projected: dict[int, float]  # UP OSDs' PROJ; an OSD without a capacity has none
+    whole_pg_upmaps: list[str]  # PGs whose upmap UPMAPS ignores
 
 
 def project_up_osds(
@@ -235,7 +243,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> ShowResult:
     pgs = {pgid: fetch_pg_info(store, pgid) for pgid in pgids}
     osd_host = fetch_osd_hosts(store)
     osd_df = fetch_osd_df(store)
-    upmap_items = fetch_upmap_items(store)
+    upmap_items = fetch_upmap_items(store, allow_whole_pg=True)
 
     views = []
     for pgid, pg in pgs.items():
@@ -252,7 +260,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> ShowResult:
         views.append(PgView(pgid, pg, rows, progress, upmap_items.get(pgid, [])))
     up_osds = {r.up for view in views for r in view.rows if r.up is not None}
     projected = project_up_osds(store, pools, osd_df, pgs, up_osds)
-    return ShowResult(views, osd_df, osd_host, projected)
+    return ShowResult(views, osd_df, osd_host, projected, fetch_whole_pg_upmaps(store))
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +318,7 @@ PRIMARY_NOTE = (
 
 def render(result: ShowResult) -> None:
     """Print a table per PG, then the footnotes that apply."""
+    print_whole_pg_upmap_warning(result.whole_pg_upmaps, "UPMAPS", before_table=True)
     any_primary = False
     for i, view in enumerate(result.pgs):
         if i:
@@ -341,6 +350,7 @@ def render(result: ShowResult) -> None:
     print_progress_note(
         (p.pct, p.exact) for view in result.pgs for p in view.progress if p is not None
     )
+    print_whole_pg_upmap_warning(result.whole_pg_upmaps, "UPMAPS")
 
 
 def run(args: argparse.Namespace) -> None:

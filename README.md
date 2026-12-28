@@ -88,7 +88,9 @@ and `note`; pgremapper ignores them, but they let you edit the proposal
 with `jq` first (e.g. keep a PG's `blocker` pins while dropping the rest;
 each command's `--help` explains its roles). Turn off the
 upmap balancer (`ceph balancer off`) for as long as the upmaps should hold,
-and keep drained OSDs up and in: marking them out voids the upmaps. The
+and keep drained OSDs up and in: marking them out voids the upmaps. On a
+cluster with whole-PG upmaps (`ceph osd pg-upmap`), which are not supported,
+these commands exit with an error. The
 remapping commands assume the CRUSH failure domain is `host`. `balance`
 works in rounds: apply, let the backfills finish, and re-run. On a
 terminal, stderr shows the balancer reminder in bold yellow (set

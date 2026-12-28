@@ -289,6 +289,35 @@ def print_balancer_warning() -> None:
     stderr_para(f"WARNING: {BALANCER_ADVICE}", emphasized=True)
 
 
+def whole_pg_upmap_error(pgids: list[str]) -> str:
+    """Say why no upmaps are proposed on a cluster with pg_upmap entries."""
+    return wrap_text(
+        f"ERROR: {len(pgids)} PG(s) have a whole-PG upmap ('ceph osd pg-upmap', "
+        f"'pg_upmap' in 'ceph osd dump'): {named_list(pgids)}. backfillctl supports "
+        "only 'ceph osd pg-upmap-items' and would misjudge where CRUSH puts these "
+        "PGs, so it proposes nothing."
+    )
+
+
+def print_whole_pg_upmap_warning(
+    pgids: list[str], column: str, *, before_table: bool = False
+) -> None:
+    """Warn on stderr, emphasized, that column ignores pgids' pg_upmap entries.
+
+    Prints nothing without any. For both before and after the table, which
+    can be long enough to hide either; before_table adds a blank line.
+    """
+    if pgids:
+        stderr_para(
+            f"WARNING: {column} is unreliable for {len(pgids)} PG(s) with a "
+            "whole-PG upmap ('ceph osd pg-upmap'), which backfillctl does not "
+            f"support: {named_list(pgids)}.",
+            emphasized=True,
+        )
+        if before_table:
+            print(file=sys.stderr)
+
+
 # ---------------------------------------------------------------------------
 # Pins: cancel-backfill, cancel-uphill
 # ---------------------------------------------------------------------------

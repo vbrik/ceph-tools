@@ -20,6 +20,12 @@ skipping a pair whose *to* is already in the set: it never puts a PG on one
 OSD twice. `ceph osd pg-upmap-items PGID FROM TO ...` replaces the whole
 entry; pgremapper adds to it.
 
+**Whole-PG upmap.** An entry that lists all of a PG's OSDs (`pg_upmap` in
+`ceph osd dump`), set with `ceph osd pg-upmap`. The upmap balancer never
+creates one. `backfillctl` does not support them: on a cluster that has any,
+the Remap and Cancel commands exit with an error, and `show-backfill` and
+`show-pg-osds` warn.
+
 **backfill_toofull.** Ceph refuses to start a backfill whose target is
 projected at or over `backfillfull_ratio`, and holds back the whole PG,
 including its other shards' backfills.

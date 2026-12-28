@@ -439,6 +439,20 @@ class MainTest(unittest.TestCase):
             [(3, "upmap"), (None, "-")], [(r.up_osd, r.placed_by) for r in rows]
         )
 
+    def test_whole_pg_upmaps_warn_before_and_after_the_table(self):
+        dump = {**SNAPSHOTS["osd_dump"], "pg_upmap": [{"pgid": "5.3", "osds": [0, 3]}]}
+        both = io.StringIO()
+        store = FakeStore({**SNAPSHOTS, "osd_dump": dump}, pm.SNAPSHOT_COMMANDS)
+        result = pm.plan(parse_args(pm, []), store)
+        with contextlib.redirect_stdout(both), contextlib.redirect_stderr(both):
+            pm.render(result)
+        before, table, after = both.getvalue().split("WARNING: BY is unreliable")
+        self.assertNotIn("SHRD", before + after)
+        self.assertIn("SHRD", table)
+        self.assertIn("5.3", after)
+        self.run_main()
+        self.assertNotIn("WARNING", self.err)
+
     def test_by_is_the_last_column(self):
         lines = self.run_main("--pgs", "5.3").splitlines()
         self.assertRegex(lines[1], r"\sSTATE\s+BY$")

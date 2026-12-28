@@ -596,6 +596,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
     if not osds and args.pin_blockers:
         sys.exit("ERROR: --pin-blockers requires --osds.")
 
+    upmap_items = fetch_upmap_items(store)
     osd_df = fetch_osd_df(store)
     osd_host = fetch_osd_hosts(store)
     pg_stats = fetch_remapped_pg_stats(store)
@@ -663,7 +664,6 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
     )
     # Without --osds every pin is wanted for itself, so a chain's last pin
     # stays even when the one before it cannot.
-    upmap_items = fetch_upmap_items(store)
     resolved = avoid_chains(
         cancellations, upmap_items, pg_stats, osd_host, partial=not osds
     )

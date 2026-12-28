@@ -53,6 +53,7 @@ KEPT_OSD_DUMP_KEYS = (
     "full_ratio",
     "backfillfull_ratio",
     "nearfull_ratio",
+    "pg_upmap",
     "pg_upmap_items",
 )
 

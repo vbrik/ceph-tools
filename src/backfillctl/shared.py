@@ -46,6 +46,7 @@ from backfillctl.messages import (
     print_query_failed,
     stderr_para,
     upmap_items_command,
+    whole_pg_upmap_error,
 )
 
 # Sentinel used by CRUSH/Ceph for "no OSD in this slot" (crush/crush.h).
@@ -979,10 +980,25 @@ def fetch_crush_rules(
     return {r["rule_id"]: r for r in store.json(key)}
 
 
+def fetch_whole_pg_upmaps(store: SnapshotStore, key: str = "osd_dump") -> list[str]:
+    """Return the ids of the PGs with a pg_upmap entry ('ceph osd pg-upmap').
+
+    None for a capture made before save-state kept pg_upmap.
+    """
+    pgids = (e["pgid"] for e in store.json(key).get("pg_upmap", []))
+    return sorted(pgids, key=pgid_sort_key)
+
+
 def fetch_upmap_items(
-    store: SnapshotStore, key: str = "osd_dump"
+    store: SnapshotStore, key: str = "osd_dump", *, allow_whole_pg: bool = False
 ) -> dict[str, list[dict]]:
-    """Return {pgid: [{'from': osd, 'to': osd}, ...]} from 'ceph osd dump'."""
+    """Return {pgid: [{'from': osd, 'to': osd}, ...]} from 'ceph osd dump'.
+
+    Exits if a PG has a pg_upmap entry, which this does not cover, unless
+    allow_whole_pg: for a caller that warns instead.
+    """
+    if not allow_whole_pg and (pgids := fetch_whole_pg_upmaps(store, key)):
+        sys.exit(whole_pg_upmap_error(pgids))
     return {e["pgid"]: e["mappings"] for e in store.json(key).get("pg_upmap_items", [])}
 
 
