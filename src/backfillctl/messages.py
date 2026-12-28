@@ -150,10 +150,10 @@ def companion_note(shard: "int | str", *, of_blocker: bool = False) -> str:
 # Notes and warnings
 # ---------------------------------------------------------------------------
 
-# Footnote for PROGRESS figures marked '~'. Pre-wrapped for printing as-is;
+# Footnote for PROG figures marked '~'. Pre-wrapped for printing as-is;
 # stderr_para reflows it.
 PROGRESS_APPROX_NOTE = (
-    "~ marks PROGRESS from Ceph's misplaced/degraded counters, used where\n"
+    "~ marks PROG from Ceph's misplaced/degraded counters, used where\n"
     "backfill positions are unavailable. The counters are per PG and can read\n"
     "far too high after re-peering, even ~100% for a backfill a third done."
 )
@@ -190,10 +190,10 @@ def print_progress_held(max_pct: float, held: "ProgressHeld") -> None:
         )
 
 
-# What a failed 'pg query' costs (print_query_failed's effect): PROGRESS
+# What a failed 'pg query' costs (print_query_failed's effect): PROG
 # falls back on the counters, and projections count the PG's arriving shards
 # in full, as not started. One query may serve both.
-PROGRESS_QUERY_EFFECT = "their PROGRESS comes from Ceph's counters (marked '~')"
+PROGRESS_QUERY_EFFECT = "their PROG comes from Ceph's counters (marked '~')"
 PROJECTION_QUERY_EFFECT = (
     "the projections count their backfills as not started, which may overstate "
     "their targets"
@@ -206,7 +206,7 @@ PROGRESS_AND_PROJECTION_QUERY_EFFECT = (
 def print_query_failed(failed: Iterable[str], total: int, effect: str) -> None:
     """Report on stderr the PGs whose 'ceph pg query' failed, out of total queried.
 
-    effect says what the failure costs, e.g. "their PROGRESS comes from
+    effect says what the failure costs, e.g. "their PROG comes from
     Ceph's counters (marked '~')". Prints nothing if none failed.
     """
     failed = list(failed)

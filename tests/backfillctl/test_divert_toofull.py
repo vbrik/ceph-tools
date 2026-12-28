@@ -950,7 +950,7 @@ class FixtureReplayTest(unittest.TestCase):
     def test_table_has_shed_s_columns_and_shows_an_out_acting_osd_as_none(self):
         header, labels, row = self.run_script(OSD457).splitlines()
         self.assertEqual(header.split()[1::3], ["ACTING", "UP", "TARGET"])
-        self.assertEqual(labels.split()[:3], ["PGID", "SHARD", "SIZE"])
+        self.assertEqual(labels.split()[:3], ["PGID", "SHRD", "SIZE"])
         self.assertEqual(labels.split()[-1], "NOTE")
         self.assertEqual(row.split()[4:7], ["none", "-", "-"])
 

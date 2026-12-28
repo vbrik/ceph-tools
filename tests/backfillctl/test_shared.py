@@ -365,7 +365,7 @@ class CopyProgressTest(unittest.TestCase):
 
 
 class WithExactProgressTest(unittest.TestCase):
-    """cancel-backfill/cancel-uphill's per-shard PROGRESS."""
+    """cancel-backfill/cancel-uphill's per-shard PROG."""
 
     def cancellation(self, pgid, shard, up_osd, acting_osd):
         return shared.Cancellation(pgid, shard, up_osd, acting_osd, 0, "s", 75.0)
@@ -676,7 +676,7 @@ class FetchBackfillPositionsTest(unittest.TestCase):
         return positions, " ".join(err.getvalue().split())
 
     def test_older_capture_without_the_file(self):
-        # PROGRESS's '~' footnote says positions were unavailable: no more to say.
+        # PROG's '~' footnote says positions were unavailable: no more to say.
         self.assertEqual(({}, ""), self.fetch_from_empty_capture(["1.1"]))
 
     def test_older_capture_is_noted_with_the_effect_given(self):
@@ -952,6 +952,14 @@ class PrintTableTest(unittest.TestCase):
         self.assertEqual(
             labels.index("NOTE") - (labels.index("UTIL") + 5), len(shared.GROUP_SEP)
         )
+
+    def test_one_space_follows_shrd_in_any_group(self):
+        for group in ("", "UP"):
+            columns = [("", "PGID"), ("", "SHRD"), (group, "OSD"), (group, "UTIL")]
+            with self.subTest(group=group):
+                *_, labels, row = self.render([["1.a", "0", "12", "88.1%"]], columns)
+                self.assertEqual(labels, "PGID  SHRD OSD  UTIL")
+                self.assertEqual(row, "1.a   0    12   88.1%")
 
     def test_columns_widen_to_the_widest_cell_and_the_last_is_unpadded(self):
         _, labels, row1, row2 = self.render(

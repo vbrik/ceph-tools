@@ -5,7 +5,7 @@ moving copy, with its acting (source) and up (target) OSD, progress and state.
 
 EC pools get a row per moving shard. Replicated pools diff up and acting as
 sets, pairing sources with targets in OSD order (replicas are
-interchangeable); their SHARD is '-'.
+interchangeable); their SHRD is '-'.
 
 When a missing copy is being rebuilt, no OSD loses data, so ACTING shows the
 PG's primary, marked '*': the primary keeps its copy but does the work. UP
@@ -15,7 +15,7 @@ PROJ is the UP OSD's utilization once every backfill in motion is done (data
 leaving an OSD is credited, and a backfill under way adds only what it has yet
 to copy); it ignores the filters below.
 
-TYPE is recovery, backfill, recovery+backfill, or remapped (not started). PROGRESS is how far
+TYPE is recovery, backfill, recovery+backfill, or remapped (not started). PROG is how far
 the row's target has got, from its backfill position in 'ceph pg query'.
 '~' marks a fallback on Ceph's per-PG counters, which can read far too high.
 
@@ -325,7 +325,7 @@ def with_progress(
     pools: dict[int, dict],
     positions: dict[str, dict[str, str]],
 ) -> list[MovementRow]:
-    """Return rows with PROGRESS filled in: each row's target's own.
+    """Return rows with PROG filled in: each row's target's own.
 
     positions is {pgid: {peer: position}} (fetch_backfill_positions); a PG
     without falls back on the counters. A dropped replica (no target) has no
@@ -395,7 +395,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> MovementsResult:
     rows, pgs_filter = row_filter.apply(find_movements(pg_stats, pools))
     in_motion = [pg for pg in pg_stats if pg["up"] != pg["acting"]]
     check_known_pools((pg["pgid"] for pg in in_motion), pools, "PGs in motion")
-    # PROGRESS needs the rows' PGs; PROJ, those arriving on the rows' UP OSDs.
+    # PROG needs the rows' PGs; PROJ, those arriving on the rows' UP OSDs.
     up_osds = {r.up_osd for r in rows if r.up_osd is not None}
     pgids = {r.pgid for r in rows} | arriving_pgids(in_motion, pools, up_osds)
     positions = fetch_backfill_positions(
@@ -416,14 +416,14 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> MovementsResult:
 # CRUSH wants it. PROJ: the UP OSD's utilization once every backfill is done.
 COLUMNS = [
     ("", "PGID"),
-    ("", "SHARD"),
+    ("", "SHRD"),
     *osd_columns("ACTING"),
     ("UP", "OSD"),
     ("UP", "UTIL"),
     ("UP", "PROJ"),
     ("UP", "HOST"),
     ("", "TYPE"),
-    ("", "PROGRESS"),
+    ("", "PROG"),
     ("", "STATE"),
 ]
 

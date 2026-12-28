@@ -5,7 +5,7 @@ sample the backfilling and recovering movements twice, at least --interval
 seconds apart, and give each copy's RATE and ETA.
 
 RATE is objects and MiB per second arriving at the row's UP OSD, from how far
-its PROGRESS moved; MiB assume the PG's objects are of even size. ETA is the
+its PROG moved; MiB assume the PG's objects are of even size. ETA is the
 time left at that rate. The stderr summary totals the rates.
 
 The total differs from the recovery rate in 'ceph status' for EC pools: Ceph
@@ -17,7 +17,7 @@ The interval starts once the first sample is complete, and is timed per PG
 query, so every row is measured over at least --interval seconds.
 
 '~' marks a RATE and ETA from Ceph's counters, which are as unreliable as the
-PROGRESS they come from. RATE is '-' for a copy that:
+PROG they come from. RATE is '-' for a copy that:
 
 - started moving (or was re-targeted) during the interval;
 - has progress from its backfill position in one sample and from the counters
@@ -364,7 +364,7 @@ def trim_sample(snapshots: dict[str, object]) -> None:
 class Rate(NamedTuple):
     """How fast one copy moves to its target."""
 
-    pct_per_s: float  # of the copy, by its PROGRESS
+    pct_per_s: float  # of the copy, by its PROG
     objects_per_s: float
     bytes_per_s: float | None  # None: the shard's size is unknown
     eta_s: float | None  # None: not moving
@@ -376,7 +376,7 @@ class Rate(NamedTuple):
 NEW = "new"  # not moving to this target at the first sample
 MIXED = "mixed"  # progress from a position in one sample, counters in the other
 BACKWARDS = "backwards"  # progress went down
-UNKNOWN = "unknown"  # no progress (no target, or no objects): PROGRESS is '-'
+UNKNOWN = "unknown"  # no progress (no target, or no objects): PROG is '-'
 
 
 class RateRow(NamedTuple):
@@ -408,7 +408,7 @@ def copy_rate(
 
     seconds is the time between the two progress readings; pg is after's
     'ceph pg dump pgs' entry, shard_bytes its copy's size. A copy's objects
-    and bytes arrive in proportion to its PROGRESS.
+    and bytes arrive in proportion to its PROG.
 
     Bytes are what lands on the target, not Ceph's num_bytes_recovered: for
     EC, ECCommon.cc adds each object's full size once per object recovered.
@@ -708,13 +708,13 @@ def plan(args: argparse.Namespace, sampler: LiveSampler | ReplaySampler) -> Rate
 # Output
 # ---------------------------------------------------------------------------
 
-# (group, label). show-backfill's, less ACTING, plus the rate after PROGRESS.
+# (group, label). show-backfill's, less ACTING, plus the rate after PROG.
 COLUMNS = [
     ("", "PGID"),
-    ("", "SHARD"),
+    ("", "SHRD"),
     *osd_columns("UP"),
     ("", "TYPE"),
-    ("", "PROGRESS"),
+    ("", "PROG"),
     ("RATE", "OBJ/S"),
     ("RATE", "MiB/S"),
     ("", "ETA"),
@@ -727,12 +727,12 @@ OSD_COLUMNS = [*osd_columns(""), *FLOW_COLUMNS]
 HOST_COLUMNS = [("", "HOST"), *FLOW_COLUMNS]
 
 RATE_APPROX_NOTE = (
-    "~ marks RATE and ETA from Ceph's counters, as unreliable as the PROGRESS "
+    "~ marks RATE and ETA from Ceph's counters, as unreliable as the PROG "
     "they come from, and the OSD and host sums that include one."
 )
 
 # Why RATE is '-', as a clause after a count of rows (UNKNOWN goes unexplained:
-# its PROGRESS is '-' too).
+# its PROG is '-' too).
 NO_RATE_REASONS = {
     NEW: "started moving (or were re-targeted) during the interval",
     MIXED: "had progress from a backfill position in one sample and the "

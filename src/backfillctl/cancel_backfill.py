@@ -626,7 +626,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
             "not remapped" + (f", not involving {osd_list(osds)}" if osds else ""),
         )
     # --pin-blockers projects the OSDs a blocker may be heading for; the same
-    # positions give PROGRESS.
+    # positions give PROG.
     positions = (
         fetch_backfill_positions(
             store,
@@ -636,7 +636,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> StopResult:
         if args.pin_blockers and backfillfull_pct is not None
         else None
     )
-    # JSON and commands have no PROGRESS or PROJ: skip their queries.
+    # JSON and commands have no PROG or PROJ: skip their queries.
     table = not (args.pgremapper_mappings or args.upmap_commands)
     # Before avoid_chains: which pins chain depends on which are held.
     cancellations, skipped, held, positions = plan_with_progress(
@@ -726,7 +726,7 @@ def render(result: StopResult, args: argparse.Namespace) -> None:
     print_summary(osds, result.osd_df, result.osd_host, cancellations, result.skipped)
     if held is not None:
         print_progress_held(args.max_progress, held)
-    if not (args.pgremapper_mappings or args.upmap_commands):  # no PROGRESS
+    if not (args.pgremapper_mappings or args.upmap_commands):  # no PROG
         print_progress_note((c.progress_pct, c.progress_exact) for c in cancellations)
     notes = []
     if osds and result.backfillfull_pct is not None and not args.pin_blockers:

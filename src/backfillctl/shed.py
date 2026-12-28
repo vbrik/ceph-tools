@@ -1157,7 +1157,7 @@ def shed(
 # is done; '-' for a pin's TARGET, where the data already is.
 COLUMNS = [
     ("", "PGID"),
-    ("", "SHARD"),
+    ("", "SHRD"),
     ("", "SIZE"),
     *osd_columns("ACTING"),
     ("UP", "OSD"),
@@ -1195,7 +1195,7 @@ def format_row(
 def print_pgremapper_mappings(moves: list[Move]) -> None:
     """Print the moves as JSON for 'pgremapper import-mappings', one per line.
 
-    Each entry carries its table row's SHARD, role and NOTE.
+    Each entry carries its table row's SHRD, role and NOTE.
     """
     print_upmap_entries(
         upmap_entry(

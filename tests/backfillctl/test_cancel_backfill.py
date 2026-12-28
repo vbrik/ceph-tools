@@ -1323,10 +1323,10 @@ class MainTest(unittest.TestCase):
 
     def test_approx_note_appears_when_progress_comes_from_counters(self):
         # No backfill positions (the tests' stubbed live query returns none),
-        # so every row's PROGRESS is from Ceph's counters.
+        # so every row's PROG is from Ceph's counters.
         out, err = self.run_main("--osds", "682")
         self.assertIn("~100%", out)
-        self.assertIn("NOTE: ~ marks PROGRESS from Ceph's misplaced/degraded", err)
+        self.assertIn("NOTE: ~ marks PROG from Ceph's misplaced/degraded", err)
 
     def test_progress_from_backfill_positions(self):
         # The counters say 100%; the target's position says it hasn't started.
@@ -1342,7 +1342,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual({"19.9"}, set(positions.call_args.args[0]))
         self.assertIn(" 0% ", out)
         self.assertNotIn("~", out.split("\n\n")[0])
-        self.assertNotIn("~ marks PROGRESS", err)
+        self.assertNotIn("~ marks PROG", err)
 
     def test_pin_blockers_counts_the_part_already_copied_once(self):
         # 19.5's shard 3 heads for osd.77 at 90.5%: 1% more would be over the
@@ -1362,7 +1362,7 @@ class MainTest(unittest.TestCase):
                 self.assertEqual([c.shard for c in result.cancellations], shards)
 
     def test_pin_blockers_queries_each_pg_once(self):
-        # One query serves the blockers' projection and PROGRESS.
+        # One query serves the blockers' projection and PROG.
         pgs = [pg_stat("19.5", [OSD, 2, 3, 77], [8, 2, 3, 66])]
         positions = {"19.5": {f"{OSD}(0)": "MIN"}}
         query = mock.Mock(
@@ -1720,7 +1720,7 @@ class LoadStateCliTest(unittest.TestCase):
         }
         fake = self.bin / "ceph"
         # 'pg <pgid> query' (the backfill positions) answers {}: no targets,
-        # so PROGRESS comes from the counters, the same as the replay's.
+        # so PROG comes from the counters, the same as the replay's.
         fake.write_text(
             f"#!{sys.executable}\nimport json, sys\n"
             "cmd = ' '.join(sys.argv[1:])\n"
@@ -1778,7 +1778,7 @@ class LoadStateCliTest(unittest.TestCase):
         self.assertEqual(replay.stdout, live.stdout)
 
     def test_load_state_reproduces_the_live_table(self):
-        # The table shows PROGRESS, so the live run queries each proposed PG's
+        # The table shows PROG, so the live run queries each proposed PG's
         # backfill position through the fake ceph (see setUp).
         live = run_cli("--osds", "682", path=self.with_ceph, no_rados=self.no_rados)
         self.assertEqual(live.returncode, 0, live.stderr)

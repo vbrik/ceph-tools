@@ -272,7 +272,7 @@ class RenderTest(unittest.TestCase):
         out, _ = c.rendered(0)
         self.assertEqual(
             out.splitlines()[1].split(),
-            ["PGID", "SHARD", "SIZE", "OSD", "UTIL", "HOST"]
+            ["PGID", "SHRD", "SIZE", "OSD", "UTIL", "HOST"]
             + ["OSD", "UTIL", "PROJ", "HOST"] * 2
             + ["NOTE"],
         )

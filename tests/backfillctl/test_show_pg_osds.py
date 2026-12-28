@@ -160,15 +160,15 @@ class TableTest(unittest.TestCase):
         self.assertIn("-- ACTING --", group)
         self.assertIn("-- UP --", group)
         self.assertEqual(
-            "SHARD    OSD   UTIL   HOST    OSD  UTIL   PROJ   HOST    PROGRESS  UPMAPS",
+            "SHRD OSD   UTIL   HOST    OSD  UTIL   PROJ   HOST    PROG  UPMAPS",
             header,
         )
         self.assertEqual(
-            "0        712*  88.1%  h4      712  88.1%  88.1%  h4      -         -",
+            "0    712*  88.1%  h4      712  88.1%  88.1%  h4      -     -",
             first,
         )
         self.assertEqual(
-            "3        226   92.5%  h9      59*  85.0%  89.6%  h12     41%       226->59",
+            "3    226   92.5%  h9      59*  85.0%  89.6%  h12     41%   226->59",
             second,
         )
         # The group name sits over the first column of its group.
@@ -364,7 +364,7 @@ class MainTest(unittest.TestCase):
             self.write_snapshots(tmp, snaps)
             out = self.run_main("5.3", load_state=tmp)
         self.assertIn(" ~100%", out)
-        self.assertIn("NOTE: ~ marks PROGRESS from Ceph's misplaced/degraded", self.err)
+        self.assertIn("NOTE: ~ marks PROG from Ceph's misplaced/degraded", self.err)
 
     def test_live_progress_from_the_pg_query(self):
         # The query run() makes anyway carries the position: 50% exact, and
@@ -439,14 +439,14 @@ class MainTest(unittest.TestCase):
         # Notes go to stderr, each once, '*' first; stdout holds only tables.
         self.assertNotIn("marks", out)
         self.assertEqual(1, self.err.count("NOTE: * marks the primary"))
-        self.assertEqual(1, self.err.count("NOTE: ~ marks PROGRESS"))
+        self.assertEqual(1, self.err.count("NOTE: ~ marks PROG"))
         self.assertLess(self.err.index("* marks"), self.err.index("~ marks"))
 
     def test_footnote_on_progress_only_when_some_pg_is_remapped(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.write_snapshots(tmp, self.two_pg_snapshots())
             self.run_main("5.4", load_state=tmp)
-        self.assertNotIn("~ marks PROGRESS", self.err)
+        self.assertNotIn("~ marks PROG", self.err)
         self.assertIn("* marks the primary", self.err)
 
     def test_duplicate_pgids_are_shown_once(self):

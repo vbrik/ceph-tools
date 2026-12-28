@@ -519,7 +519,7 @@ class ExactProgressTest(unittest.TestCase):
         args = parse_args(cu, [], load_state=str(FIXTURE_RESUMED))
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             cu.run(args)
-        self.assertNotIn("~ marks PROGRESS", err.getvalue())
+        self.assertNotIn("~ marks PROG", err.getvalue())
 
     def test_capture_without_positions_is_marked(self):
         err, out = io.StringIO(), io.StringIO()
@@ -527,7 +527,7 @@ class ExactProgressTest(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             cu.run(args)
         self.assertIn("~", out.getvalue())
-        self.assertIn("~ marks PROGRESS", err.getvalue())
+        self.assertIn("~ marks PROG", err.getvalue())
 
 
 class MaxProgressTest(unittest.TestCase):
@@ -559,7 +559,7 @@ class MaxProgressTest(unittest.TestCase):
         )
 
     def test_holds_json_output_too(self):
-        # JSON has no PROGRESS column, but holding still needs the queries.
+        # JSON has no PROG column, but holding still needs the queries.
         result = plan_from_state(
             cu, FIXTURE_RESUMED, "--max-progress", "50", "--pgremapper-mappings"
         )

@@ -341,7 +341,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> UphillResult:
             "not remapped",
         )
 
-    # JSON and commands have no PROGRESS or PROJ: skip their queries.
+    # JSON and commands have no PROG or PROJ: skip their queries.
     table = not (args.pgremapper_mappings or args.upmap_commands)
     # Before avoid_chains: which pins chain depends on which are held.
     cancellations, skipped, held, positions = plan_with_progress(
@@ -423,7 +423,7 @@ def render(result: UphillResult, args: argparse.Namespace) -> None:
     print_summary(cancellations, result.skipped)
     if held is not None:
         print_progress_held(args.max_progress, held)
-    if not (args.pgremapper_mappings or args.upmap_commands):  # no PROGRESS
+    if not (args.pgremapper_mappings or args.upmap_commands):  # no PROG
         print_progress_note((c.progress_pct, c.progress_exact) for c in cancellations)
     print_pin_footer(result.chained)
 

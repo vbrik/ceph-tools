@@ -28,7 +28,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 from typing import NamedTuple
 
@@ -66,6 +66,8 @@ NOT_APPLICABLE = "-"
 # Between table columns of one group, and between columns of different groups.
 COLUMN_SEP = "  "
 GROUP_SEP = "    "
+# After the SHRD column, whatever follows: its cells are far narrower than its label.
+SHARD_SEP = " "
 
 # One table column: (group, label). An empty group means no group line.
 Columns = list[tuple[str, str]]
@@ -1182,8 +1184,8 @@ def print_table(columns: Columns, rows: list[list[str]]) -> None:
     """Print rows under a two-line header: group names, then column labels.
 
     Each group name is centered in dashes across its columns; groups are
-    separated by GROUP_SEP. Without any group, the header is the label line
-    alone. The last column is unpadded.
+    separated by GROUP_SEP, but SHRD is followed by SHARD_SEP. Without any
+    group, the header is the label line alone. The last column is unpadded.
     """
     # A list: max(a, *b) raises when there are no rows.
     widths = [
@@ -1192,8 +1194,12 @@ def print_table(columns: Columns, rows: list[list[str]]) -> None:
     ]
     # seps[i] is what precedes column i.
     seps = [""] + [
-        COLUMN_SEP if columns[i][0] == columns[i - 1][0] else GROUP_SEP
-        for i in range(1, len(columns))
+        SHARD_SEP
+        if prev_label == "SHRD"
+        else COLUMN_SEP
+        if group == prev_group
+        else GROUP_SEP
+        for (prev_group, prev_label), (group, _) in pairwise(columns)
     ]
 
     group_line = ""
@@ -1830,14 +1836,14 @@ def format_note(c: Cancellation) -> str:
 # backfill in motion is done, the pins aside (placement.project_final_utilization).
 COLUMNS = [
     ("", "PGID"),
-    ("", "SHARD"),
+    ("", "SHRD"),
     *osd_columns("ACTING"),
     ("UP", "OSD"),
     ("UP", "UTIL"),
     ("UP", "PROJ"),
     ("UP", "HOST"),
     ("", "SIZE"),
-    ("", "PROGRESS"),
+    ("", "PROG"),
     ("", "STATE"),
     ("", "NOTE"),
 ]
@@ -1868,7 +1874,7 @@ def format_row(
 def print_pgremapper_mappings(cancellations: list[Cancellation]) -> None:
     """Print the cancellations as JSON for 'pgremapper import-mappings'.
 
-    Each entry carries its table row's SHARD, role and NOTE.
+    Each entry carries its table row's SHRD, role and NOTE.
     """
     print_upmap_entries(
         upmap_entry(

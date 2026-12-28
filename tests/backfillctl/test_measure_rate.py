@@ -747,7 +747,7 @@ class RenderTest(unittest.TestCase):
         self.assertRegex(group_line, r"^\s+-+ UP -+\s+-+ RATE -+$")
         self.assertRegex(
             label_line,
-            r"^PGID\s+SHARD\s+OSD\s+UTIL\s+HOST\s+TYPE\s+PROGRESS\s+OBJ/S\s+MiB/S"
+            r"^PGID\s+SHRD\s+OSD\s+UTIL\s+HOST\s+TYPE\s+PROG\s+OBJ/S\s+MiB/S"
             r"\s+ETA\s+STATE$",
         )
         ec = next(ln for ln in lines if ln.startswith("27.1 "))

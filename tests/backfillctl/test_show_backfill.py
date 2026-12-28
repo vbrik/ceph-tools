@@ -236,7 +236,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(cells[2:9], ["3", "88.6%", "a", "2", "?", "-", "b"])
         group_line, label_line, *_ = self.run_main().splitlines()
         self.assertRegex(group_line, r"^\s+-+ ACTING -+\s+-+ UP -+$")
-        self.assertRegex(label_line, r"^PGID\s+SHARD\s+OSD\s+UTIL\s+HOST\s+OSD\s")
+        self.assertRegex(label_line, r"^PGID\s+SHRD\s+OSD\s+UTIL\s+HOST\s+OSD\s")
 
     def test_dropped_replica_has_no_target_and_no_progress(self):
         snaps = {**SNAPSHOTS, "pg_dump_pgs": [pg("5.2", [0, 3], [0, 1, 2], "active")]}
@@ -349,7 +349,7 @@ class MainTest(unittest.TestCase):
         line = next(ln for ln in out.splitlines() if ln.startswith("5.1f"))
         self.assertIn(" ~100% ", line)
         self.assertNotIn("~ marks", out)  # notes go to stderr
-        self.assertIn("NOTE: ~ marks PROGRESS from Ceph's misplaced/degraded", self.err)
+        self.assertIn("NOTE: ~ marks PROG from Ceph's misplaced/degraded", self.err)
 
     def test_shard_beside_one_with_no_osd_yet_gets_its_own_progress(self):
         # 27.9's shard 3 is moving; its shard 4 has no OSD anywhere, which
@@ -555,7 +555,7 @@ class FixtureReplayTest(unittest.TestCase):
     def test_approx_note_appears_for_the_capture_without_positions(self):
         result = run_command(pm, load_state=FIXTURE_STUCK_AT_100, check=True)
         self.assertIn(
-            "~ marks PROGRESS from Ceph's misplaced/degraded", flat(result.stderr)
+            "~ marks PROG from Ceph's misplaced/degraded", flat(result.stderr)
         )
 
     def test_capture_without_positions_is_noted_once(self):
@@ -582,7 +582,7 @@ class FixtureReplayTest(unittest.TestCase):
     def test_no_approx_note_when_every_position_is_known(self):
         result = run_command(pm, load_state=FIXTURE_RESUMED, check=True)
         self.assertIn("copy movement(s)", result.stderr)  # the notes were captured
-        self.assertNotIn("~ marks PROGRESS", flat(result.stderr))
+        self.assertNotIn("~ marks PROG", flat(result.stderr))
 
     def test_proj_of_a_new_host_counts_copies_under_way_once(self):
         # host37 was added empty, so it ends up holding just what CRUSH maps to

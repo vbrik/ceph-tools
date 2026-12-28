@@ -91,7 +91,7 @@ class ProgressNoteTest(unittest.TestCase):
         ):
             with self.subTest(progress=progress):
                 text = stderr_of(messages.print_progress_note, iter(progress))
-                self.assertEqual(text.startswith("NOTE: ~ marks PROGRESS"), printed)
+                self.assertEqual(text.startswith("NOTE: ~ marks PROG"), printed)
                 self.assertEqual(text == "", not printed)
 
 

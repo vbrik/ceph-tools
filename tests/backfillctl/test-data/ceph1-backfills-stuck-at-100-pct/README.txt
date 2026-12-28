@@ -1,6 +1,6 @@
-Fixture: real, live-cluster snapshot showing the false-100% PROGRESS case
+Fixture: real, live-cluster snapshot showing the false-100% PROG case
 of Ceph's misplaced counters. It predates 'save-state' capturing backfill
-positions, so a replay shows counter-based PROGRESS, marked '~' (see
+positions, so a replay shows counter-based PROG, marked '~' (see
 PROGRESS_APPROX_NOTE in messages.py). See
 ../ceph1-resumed-backfills-exact-progress for the cause, and a capture
 with positions.
@@ -18,7 +18,7 @@ It replaces an earlier capture of the same episode, taken hours before with
 pg-movements's old per-script --save-state, which lacked osd_dump.json and
 crush_rule_dump.json and had up_primary synthesized.
 
-36 shard rows read PROGRESS 100% (stat_sum.num_objects_misplaced +
+36 shard rows read PROG 100% (stat_sum.num_objects_misplaced +
 num_objects_degraded == 0) while still listed (up != acting), in 26 PGs, all
 in pool 27 (an EC k8m2 pool, pg_num=4096); every one of the 26 PGs has at
 least one shard sourced from a host28 OSD.

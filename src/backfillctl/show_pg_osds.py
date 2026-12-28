@@ -10,7 +10,7 @@ empty slot.
 PROJ is the UP OSD's utilization once every backfill in motion is done, as
 in show-backfill; it needs every PG in motion ('ceph pg dump pgs') and a
 'ceph pg query' of each PG arriving on the UP OSDs.
-PROGRESS is a remapped shard's backfill progress, as in show-backfill.
+PROG is a remapped shard's backfill progress, as in show-backfill.
 UPMAPS lists the PG's pg_upmap_items pairs that involve the row's OSDs.
 """
 
@@ -63,13 +63,13 @@ SNAPSHOT_COMMANDS: dict[str, list[str]] = {
 
 # (group, label)
 COLUMNS = [
-    ("", "SHARD"),
+    ("", "SHRD"),
     *osd_columns("ACTING"),
     ("UP", "OSD"),
     ("UP", "UTIL"),
     ("UP", "PROJ"),
     ("UP", "HOST"),
-    ("", "PROGRESS"),
+    ("", "PROG"),
     ("", "UPMAPS"),
 ]
 

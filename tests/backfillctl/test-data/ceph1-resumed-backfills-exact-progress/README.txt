@@ -1,5 +1,5 @@
 Fixture: real, live-cluster snapshot of backfills whose misplaced counters
-read 0 (so a counter-based PROGRESS says 100%) while they are really
+read 0 (so a counter-based PROG says 100%) while they are really
 anywhere from 6.6% to 99.8% done. This is what shared.copy_progress's
 backfill positions are for.
 
