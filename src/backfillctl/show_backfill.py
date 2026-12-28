@@ -19,6 +19,10 @@ TYPE is recovery, backfill, recovery+backfill, or remapped (not started). PROG i
 the row's target has got, from its backfill position in 'ceph pg query'.
 '~' marks a fallback on Ceph's per-PG counters, which can read far too high.
 
+BY is what chose the UP OSD: 'upmap' (a pg_upmap_items pair in effect) or
+'CRUSH'. It is not why the move began: a shard going back to its CRUSH OSD
+after its upmap was removed reads 'CRUSH'.
+
 --osds keeps rows involving any of the given OSDs, including a '*' primary;
 --hosts, any OSD of the given hosts; --pgs keeps rows of the given PGs. A row
 must match every filter given.
@@ -56,11 +60,13 @@ from backfillctl.shared import (
     fetch_osd_hosts,
     fetch_pg_stats,
     fetch_pools,
+    fetch_upmap_items,
     format_progress,
     format_projection,
     host_osds,
     is_erasure,
     is_real_osd,
+    live_pairs,
     osd_cells,
     osd_columns,
     parse_osd,
@@ -192,6 +198,7 @@ class MovementRow(NamedTuple):
     progress_pct: float | None = None  # set by with_progress
     progress_exact: bool = False  # from backfill positions, not counters
     up_projected: float | None = None  # set by with_projection
+    placed_by: str = NOT_APPLICABLE  # 'upmap' or 'CRUSH'; set by with_placed_by
 
 
 def replica_pairs(
@@ -374,6 +381,28 @@ def with_projection(
     ]
 
 
+def with_placed_by(
+    rows: list[MovementRow],
+    pg_stats: list[dict],
+    upmap_items: dict[str, list[dict]],
+) -> list[MovementRow]:
+    """Return rows with BY filled in: 'upmap' if a live pair leads to the UP OSD.
+
+    A dropped replica (no UP OSD) has none.
+    """
+    pairs = live_pairs(upmap_items, pg_stats)
+    return [
+        r
+        if r.up_osd is None
+        else r._replace(
+            placed_by="upmap"
+            if any(to_osd == r.up_osd for _, to_osd in pairs.get(r.pgid, []))
+            else "CRUSH"
+        )
+        for r in rows
+    ]
+
+
 class MovementsResult(NamedTuple):
     """What plan() found, for render() to print."""
 
@@ -404,6 +433,7 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> MovementsResult:
     rows = with_progress(rows, pg_stats, pools, positions)
     ec_profiles = fetch_ec_profiles(store)
     rows = with_projection(rows, in_motion, pools, ec_profiles, osd_df, positions)
+    rows = with_placed_by(rows, pg_stats, fetch_upmap_items(store))
     rows.sort(key=SORT_KEYS[args.sort_by])
     return MovementsResult(rows, pgs_filter, row_filter.options, osd_df, osd_host)
 
@@ -413,7 +443,8 @@ def plan(args: argparse.Namespace, store: SnapshotStore) -> MovementsResult:
 # ---------------------------------------------------------------------------
 
 # (group, label). ACTING is where the copy is (or its '*' primary), UP where
-# CRUSH wants it. PROJ: the UP OSD's utilization once every backfill is done.
+# it belongs, as chosen by BY. PROJ: the UP OSD's utilization once every
+# backfill is done.
 COLUMNS = [
     ("", "PGID"),
     ("", "SHRD"),
@@ -425,6 +456,7 @@ COLUMNS = [
     ("", "TYPE"),
     ("", "PROG"),
     ("", "STATE"),
+    ("", "BY"),
 ]
 
 
@@ -451,6 +483,7 @@ def format_row(
         row.move_type,
         format_progress(row.progress_pct, row.progress_exact),
         abbreviate_state(row.state),
+        row.placed_by,
     ]
 
 

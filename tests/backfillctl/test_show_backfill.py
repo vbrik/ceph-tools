@@ -402,6 +402,48 @@ class MainTest(unittest.TestCase):
         out = self.run_main(snapshots=snaps)
         self.assertRegex(out, r"\s3\s+\?\s+h2\s+4\s+33\.0%\s+-\s+h2\s")
 
+    def plan_with_upmaps(self, *mappings, pgs=PGS):
+        """Plan with upmap entries, given as (pgid, (from, to), ...)."""
+        items = [
+            {"pgid": pgid, "mappings": [{"from": f, "to": t} for f, t in pairs]}
+            for pgid, *pairs in mappings
+        ]
+        dump = {**SNAPSHOTS["osd_dump"], "pg_upmap_items": items}
+        snaps = {**SNAPSHOTS, "pg_dump_pgs": pgs, "osd_dump": dump}
+        return self.plan(snapshots=snaps).rows
+
+    def test_by_is_upmap_only_for_the_target_of_a_live_pair(self):
+        rows = self.plan_with_upmaps(
+            ("5.3", (2, 3)),
+            ("27.10", (3, 0)),  # another shard's pair, not that of 3 -> 2
+            ("5.1f", (1, 2)),  # stale: 'from' is still in up
+        )
+        self.assertEqual(
+            {"5.3": "upmap", "27.10": "CRUSH", "5.1f": "CRUSH", "27.9": "CRUSH"},
+            {r.pgid: r.placed_by for r in rows},
+        )
+
+    def test_by_tells_the_rows_of_one_pg_apart(self):
+        # Shard 3 is on osd.5, not the pair's osd.7: CRUSH moved it and an upmap
+        # redirected it.
+        pgs = [pg("27.10", [0, 2, 4, 1], [0, 3, 4, 5], "active+remapped")]
+        rows = self.plan_with_upmaps(("27.10", (7, 1)), pgs=pgs)
+        self.assertEqual(
+            [(2, "CRUSH"), (1, "upmap")], [(r.up_osd, r.placed_by) for r in rows]
+        )
+
+    def test_by_of_chained_pairs_and_of_a_dropped_replica(self):
+        pgs = [pg("5.2", [0, 3], [0, 1, 2], "active")]
+        rows = self.plan_with_upmaps(("5.2", (1, 4), (4, 3)), pgs=pgs)
+        self.assertEqual(
+            [(3, "upmap"), (None, "-")], [(r.up_osd, r.placed_by) for r in rows]
+        )
+
+    def test_by_is_the_last_column(self):
+        lines = self.run_main("--pgs", "5.3").splitlines()
+        self.assertRegex(lines[1], r"\sSTATE\s+BY$")
+        self.assertRegex(lines[-1], r"\sCRUSH$")
+
     def test_no_movement(self):
         snaps = {**SNAPSHOTS, "pg_dump_pgs": [PGS[2]]}
         self.assertEqual([], self.plan(snapshots=snaps).rows)

@@ -54,7 +54,8 @@ pairs, projected utilization.
 **Inspect**
 
 - `show-backfill`: what is moving, with the progress and state of each
-  moving shard or replica, and the projected utilization of its target OSD.
+  moving shard or replica, the projected utilization of its target OSD, and
+  whether CRUSH or an upmap chose that OSD.
 - `measure-rate`: how fast backfill destinations receive data, with ETAs.
 - `show-pg-osds`: where given PGs live, with hosts, utilization and upmaps.
 

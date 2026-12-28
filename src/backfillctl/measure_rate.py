@@ -708,7 +708,7 @@ def plan(args: argparse.Namespace, sampler: LiveSampler | ReplaySampler) -> Rate
 # Output
 # ---------------------------------------------------------------------------
 
-# (group, label). show-backfill's, less ACTING, plus the rate after PROG.
+# (group, label). show-backfill's, less ACTING and BY, plus the rate after PROG.
 COLUMNS = [
     ("", "PGID"),
     ("", "SHRD"),
