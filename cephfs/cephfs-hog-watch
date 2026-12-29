@@ -406,7 +406,7 @@ TOTAL_KEYS = ("READ_IO_SIZES", "WRITE_IO_SIZES")
 HIT_KEYS = ("CAP_HIT", "DENTRY_LEASE")
 # --sort choices: {column name: key}
 SORT_KEYS = {c.name: c.key for c in COLUMNS}
-DEFAULT_SORT_COLUMN = "CAP_HIT"
+DEFAULT_SORT_COLUMN = "PINNED_ICAPS"
 # columns --columns, --hide-columns and the 'c' menu choose from, in table order:
 # {name: table column}; host is always shown
 SELECTABLE_COLUMNS = SORT_KEYS | {
