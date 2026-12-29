@@ -9,6 +9,9 @@ dump_ops_in_flight, and tags each op with the rank it came from. Pass
 one of those commands, or dump_historic_ops_by_duration) can be read instead
 with --json-file.
 
+With --timestamps, the timestamp column is when the op started, in the local
+time zone.
+
 The age column (time since the op started) is shown only for historic dumps: an
 unfinished op's age equals its duration.
 """
@@ -26,6 +29,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 from mds_common import (
     DESC_RE,
@@ -76,7 +80,7 @@ OP_TYPES = ("dump_blocked_ops", "dump_historic_ops", "dump_ops_in_flight")
 # rest of its row right, unless --dynamic-widths is given.
 COLUMNS = {
     "rank": 4,  # MDS rank, or "?" when the source dump's rank is unknown
-    "time": 12,  # HH:MM:SS.mmm
+    "timestamp": 19,  # YYYY-MM-DD HH:MM:SS; only with --timestamps
     "dur": 7,  # e.g. 1.7s, 559ms
     "age": 7,  # omitted for dumps of unfinished ops: see has_finished_ops()
     "type": 14,  # client_request
@@ -544,6 +548,18 @@ def has_finished_ops(dump):
     return "num_ops" not in dump and "num_blocked_ops" not in dump
 
 
+def fmt_timestamp(initiated_at):
+    """Return an op's initiated_at, e.g. "2026-06-22T15:00:07.344809+0000", as
+    YYYY-MM-DD HH:MM:SS in the local time zone, fractional seconds dropped.
+
+    A value that doesn't parse is returned as is; an empty one as "?"."""
+    try:
+        started = datetime.fromisoformat(initiated_at)
+    except ValueError:
+        return initiated_at or "?"
+    return started.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def fmt_cache_age(secs):
     secs = int(secs)
     mins, secs = divmod(secs, 60)
@@ -616,13 +632,9 @@ def op_row(op, rank, clients, inode_cache, cfg, ldap, cache_stats):
     desc = op.get("description", "")
     m = DESC_RE.match(desc)
 
-    initiated = op.get("initiated_at", "")
-    # initiated_at format: 2026-06-22T15:00:07.344809+0000; [11:23] = HH:MM:SS.mmm
-    time_str = initiated[11:23] if len(initiated) >= 23 else (initiated or "?")
-
     prefix = (
         "?" if rank is None else str(rank),
-        time_str,
+        fmt_timestamp(op.get("initiated_at", "")),
         fmt_dur(op.get("duration", 0)),
         fmt_dur(op.get("age", 0)),
     )
@@ -710,14 +722,14 @@ def dynamic_widths(rows):
     return widths
 
 
-def format_row(row, widths, show_age=True):
+def format_row(row, widths, hidden=frozenset()):
     """Format an op_row() row or the titles, padding all cells but the last.
 
-    The age cell is left out unless `show_age`."""
+    Cells of the columns titled in `hidden` are left out."""
     cells = [
         cell.rjust(width) if title in RIGHT_ALIGNED else cell.ljust(width)
         for cell, title, width in zip(row[:-1], COLUMNS, widths)
-        if show_age or title != "age"
+        if title not in hidden
     ]
     return "  ".join([*cells, row[-1]])
 
@@ -753,6 +765,11 @@ def main():
         "--mds-dump-inode lookups; client-ls then defaults to rank 0",
     )
 
+    ap.add_argument(
+        "--timestamps",
+        action="store_true",
+        help="Show when each op started: date and time in the local time zone",
+    )
     ap.add_argument(
         "--dynamic-widths",
         action="store_true",
@@ -1063,10 +1080,14 @@ def main():
     if args.dynamic_widths:
         rows = list(rows)
         widths = dynamic_widths(rows)
-    show_age = any(has_finished_ops(dump) for dump in dumps_by_rank.values())
-    print(format_row(tuple(COLUMNS), widths, show_age))
+    hidden = set()
+    if not args.timestamps:
+        hidden.add("timestamp")
+    if not any(has_finished_ops(dump) for dump in dumps_by_rank.values()):
+        hidden.add("age")
+    print(format_row(tuple(COLUMNS), widths, hidden))
     for row in rows:
-        print(format_row(row, widths, show_age))
+        print(format_row(row, widths, hidden))
 
     if cache_file is not None and cache_stats["dirty"]:
         save_inode_cache(cache_file, inode_cache)

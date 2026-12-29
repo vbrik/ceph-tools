@@ -47,6 +47,33 @@ def make_stats():
     }
 
 
+class FmtTimestampTest(unittest.TestCase):
+    """The timestamp column: local time, fractional seconds dropped."""
+
+    def setUp(self):
+        self.addCleanup(time.tzset)  # runs after the TZ patch is undone
+        env = mock.patch.dict(os.environ, {"TZ": "CST6CDT,M3.2.0,M11.1.0"})
+        env.start()
+        self.addCleanup(env.stop)
+        time.tzset()
+
+    def test_local_time_truncated_to_second(self):
+        for initiated_at, expected in {
+            "2026-12-22T15:00:59.999999+0000": "2026-12-22 09:00:59",
+            "2026-12-22T21:00:00.000000+0000": "2026-12-22 15:00:00",
+            "2026-06-22T15:00:07.344809+0000": "2026-06-22 10:00:07",  # DST
+            "2026-12-22T05:59:45.000000+0000": "2026-12-21 23:59:45",
+            # MDS not on UTC
+            "2026-12-22T15:00:07.344809+0100": "2026-12-22 08:00:07",
+        }.items():
+            with self.subTest(initiated_at):
+                self.assertEqual(mop.fmt_timestamp(initiated_at), expected)
+
+    def test_unparseable(self):
+        self.assertEqual(mop.fmt_timestamp(""), "?")
+        self.assertEqual(mop.fmt_timestamp("0.000000"), "0.000000")
+
+
 class ResolveInodeTest(unittest.TestCase):
     """Lookup order: cache, metadata pool, data pool, stale cache, MDS."""
 
@@ -532,11 +559,11 @@ class ColumnWidthsTest(unittest.TestCase):
         self.assertEqual(header, "  ".join(self.TITLES))
         self.assertEqual(line.index("y"), header.index("type"))
 
-    def test_age_is_left_out(self):
+    def test_hidden_column_is_left_out(self):
         widths = mop.dynamic_widths([self.ROW])
         free_text = ("0", "?", "1ms", "2ms", "text")
         header, line, free = (
-            mop.format_row(row, widths, show_age=False).split()
+            mop.format_row(row, widths, hidden={"age"}).split()
             for row in (self.TITLES, self.ROW, free_text)
         )
         self.assertEqual(header, [t for t in self.TITLES if t != "age"])
@@ -868,7 +895,21 @@ class JsonFileRankTest(unittest.TestCase):
             ):
                 rc, rows = self.main("--no-inode-cache")
                 self.assertEqual((rc, len(rows)), (0, 1))
-                self.assertEqual([c.args[2] for c in fmt.mock_calls], [shown] * 2)
+                self.assertEqual(
+                    ["age" not in c.args[2] for c in fmt.mock_calls], [shown] * 2
+                )
+
+    def test_timestamp_only_with_flag(self):
+        for argv, shown in {(): False, ("--timestamps",): True}.items():
+            with (
+                self.subTest(argv=argv),
+                mock.patch.object(mop, "format_row", wraps=mop.format_row) as fmt,
+            ):
+                rc, _ = self.main("--no-inode-cache", *argv)
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    ["timestamp" not in c.args[2] for c in fmt.mock_calls], [shown] * 2
+                )
 
     def test_dynamic_widths_flag_narrows_columns(self):
         _, (fixed,) = self.main("--no-inode-cache")
