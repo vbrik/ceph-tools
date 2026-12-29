@@ -9,7 +9,6 @@ import os
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 
 # A client with this hostname hasn't reported a real one (e.g. it mounted
@@ -264,8 +263,14 @@ def print_column_notes(columns):
 
 
 def default_cache_path(rank):
+    """Return the default cache file for a --rank selection.
+
+    It is in the user's own cache directory, not the shared temp directory, where
+    another user could plant a cache file or a symlink at a predictable path.
+    """
     tag = f"rank{rank}" if rank is not None else "all-ranks"
-    return os.path.join(tempfile.gettempdir(), f"cephfs-load-top.{tag}.cache.json")
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "cephfs-mds-client-session-stats", f"{tag}.json")
 
 
 # Bump whenever the on-disk cache payload's shape changes, so a cache file
@@ -340,6 +345,8 @@ def load_session_entries(rank, cache_ttl, cache_file):
     entries = query_live(rank)
     if fsid is None:
         fsid = get_cluster_fsid()
+    if not cache_file:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     with open(path, "w") as f:
         json.dump(
             {"version": CACHE_VERSION, "fsid": fsid, "rank": rank, "entries": entries},
@@ -413,8 +420,9 @@ def main():
         default=None,
         metavar="PATH",
         help=(
-            "Cache file to use with --cache-ttl (default: a fixed path under the "
-            "system temp directory, chosen based on --rank)"
+            "Cache file to use with --cache-ttl (default: a file per --rank "
+            "selection in ~/.cache/cephfs-mds-client-session-stats, or under "
+            "$XDG_CACHE_HOME if set)"
         ),
     )
     parser.add_argument(

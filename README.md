@@ -150,8 +150,9 @@ always matches the installed version. `--print-completion` also takes `zsh`,
 
 ### CephFS clients and MDS
 
-- **`cephfs/top.py`**: `top`-style live view of CephFS client load across MDS
-  ranks: request rate, caps, leases, in-flight requests.
+- **`cephfs/cephfs-mds-client-session-stats.py`**: Snapshot of CephFS client
+  sessions on each MDS rank, highest load first: request load, caps, leases,
+  in-flight requests, cap recall and release.
 - **`cephfs/cephfs-hog-watch`**: Live per-client view of CephFS load, to
   find the clients hogging the cluster: throughput, read, write and metadata
   ops/s, latencies, inode cache size, and recent cap and dentry lease hit
