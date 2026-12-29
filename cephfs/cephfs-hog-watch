@@ -218,22 +218,32 @@ class Column(NamedTuple):
     """A metric column of the client table, and its row in the 's' menu."""
 
     key: str  # client_values() and sort key
-    name: str  # in the heading and the menu
-    unit: str  # heading suffix
+    name_lines: tuple  # name as split over heading lines; at most 2 if it has a unit
+    unit: str  # last heading line, "" for none
     when: str  # NOW, SINCE_MOUNT or LAST_UPDATE
     desc: str
     formula: str  # in the mgr's pair names; ASCII: a C locale cannot draw more
     needs: tuple  # counters; N/A for a client that does not report every one
     value: Callable  # of NORMALISED values, as when says
 
+    @property
+    def name(self):
+        """The name in the menus, options and --json."""
+        return "".join(self.name_lines)
 
-def _hit_column(counter, name, hits, desc):
+    @property
+    def heading(self):
+        """The lines of the table heading."""
+        return (*self.name_lines, self.unit) if self.unit else self.name_lines
+
+
+def _hit_column(counter, name_lines, hits, desc):
     """Return the Column of a [hits, misses] counter's hit %."""
     c = counter.lower()
     return Column(
         counter,
-        name,
-        "(%)",
+        name_lines,
+        "%",
         LAST_UPDATE,
         desc,
         f"d({c}[0]) / (d({c}[0]) + d({c}[1])) * 100; {c} = [hits, misses]",
@@ -244,7 +254,7 @@ def _hit_column(counter, name, hits, desc):
 
 def _io_columns(rw):
     """Return the Columns of reads or writes (rw 'read' or 'write')."""
-    r, counter = rw[0], f"{rw.upper()}_IO_SIZES"
+    prefix, counter = f"{rw}_", f"{rw.upper()}_IO_SIZES"
     sizes, needs = counter.lower(), (counter,)
     pair = f"{sizes} = [ops, bytes]"
     did = "read" if rw == "read" else "written"
@@ -252,8 +262,8 @@ def _io_columns(rw):
     return [
         Column(
             counter,
-            f"{r}tio",
-            "(MiB)",
+            (prefix, "total"),
+            "MiB",
             SINCE_MOUNT,
             f"data {did} (MiB)",
             f"{sizes}[1] / 2^20; {pair}",
@@ -262,8 +272,8 @@ def _io_columns(rw):
         ),
         Column(
             f"{rw.upper()}_IO_AVG",
-            f"{r}sz",
-            "(KiB)",
+            (prefix, "avg_size"),
+            "KiB",
             LAST_UPDATE,
             f"average {rw} size (KiB)",
             f"d({sizes}[1]) / d({sizes}[0]) / 1024; {pair}",
@@ -272,8 +282,8 @@ def _io_columns(rw):
         ),
         Column(
             f"{rw.upper()}_IO_SPEED",
-            f"{r}sp",
-            "(MiB/s)",
+            (prefix, "speed"),
+            "MiB/s",
             LAST_UPDATE,
             f"{rw} throughput (MiB/s)",
             f"d({sizes}[1]) / 2^20 / T; {pair}",
@@ -282,8 +292,8 @@ def _io_columns(rw):
         ),
         Column(
             f"{rw.upper()}_IO_OPS",
-            f"{r}ops",
-            "(/s)",
+            (prefix, "ops"),
+            "/s",
             LAST_UPDATE,
             f"{rw}s per second",
             f"d({sizes}[0]) / T; {pair}",
@@ -298,8 +308,8 @@ def _latency_column(op, what):
     change of its latency sum over the change of its op count."""
     return Column(
         f"AVG_{op.upper()}_LATENCY",
-        f"{op[0]}lat",
-        "(ms)",
+        ("meta_" if op == "metadata" else f"{op}_", "latency"),
+        "ms",
         LAST_UPDATE,
         f"average {what} latency (ms)",
         (
@@ -314,17 +324,20 @@ def _latency_column(op, what):
 # the table's metric columns in order, and the 's' menu; clients sort descending by one
 COLUMNS = [
     _hit_column(
-        "CAP_HIT", "chit", "cap", "% of cap checks answered by caps already held"
+        "CAP_HIT",
+        ("caps_", "hit"),
+        "cap",
+        "% of cap checks answered by caps already held",
     ),
     _hit_column(
         "DENTRY_LEASE",
-        "dlease",
+        ("dentry_", "lease_hit"),
         "lease",
         "% of dentry lookups answered by a valid lease",
     ),
     Column(
         "OPENED_FILES",
-        "ofiles",
+        ("open_", "files"),
         "",
         NOW,
         "open file handles",
@@ -334,7 +347,7 @@ COLUMNS = [
     ),
     Column(
         "PINNED_ICAPS",
-        "caps",
+        ("caps",),
         "",
         NOW,
         "inodes the client holds caps on",
@@ -344,7 +357,7 @@ COLUMNS = [
     ),
     Column(
         "OPENED_INODES",
-        "oinodes",
+        ("open_", "inodes"),
         "",
         NOW,
         "inodes with an open file",
@@ -354,7 +367,7 @@ COLUMNS = [
     ),
     Column(
         "TOTAL_INODES",
-        "tinodes",
+        ("cached_", "inodes"),
         "",
         NOW,
         "inodes in the client's cache; unreliable on kernel clients",
@@ -370,8 +383,8 @@ COLUMNS = [
     _latency_column("metadata", "metadata (MDS request)"),
     Column(
         "METADATA_OPS",
-        "mops",
-        "(/s)",
+        ("meta_", "ops"),
+        "/s",
         LAST_UPDATE,
         "metadata (MDS) requests per second",
         "d(stdev_metadata_latency[1]) / T; stdev_metadata_latency[1] = ops",
@@ -389,6 +402,8 @@ SELECTABLE_COLUMNS = SORT_KEYS | {
     COL_CLIENT_ID: COL_CLIENT_ID,
     COL_MOUNT_ROOT: COL_MOUNT_ROOT,
 }
+# width of the name column of the 's' and 'c' menus
+MENU_NAME_WIDTH = max(map(len, SELECTABLE_COLUMNS)) + 2
 # the 'c' menu's description of each SELECTABLE_COLUMNS column
 COLUMN_DESCS = {c.key: c.desc for c in COLUMNS} | {
     COL_CLIENT_ID: "client id, as in client.<id>",
@@ -564,9 +579,9 @@ def json_line(snapshot, sort_column, filter_text):
     """Return the --json line of snapshot, rows shown_rows() by sort_column and
     filter_text.
 
-    A row has client_id, host, mount_root and a field per column named as the table
-    heading names it. A field the client does not report or that is unknown (PENDING
-    too) is absent; an IDLE one is null. json.dumps escapes control characters, so text is not escaped.
+    A row has client_id, host, mount_root and a field per column, by Column.name. A field
+    the client does not report or that is unknown (PENDING too) is absent; an IDLE one is
+    null. json.dumps escapes control characters, so text is not escaped.
     """
 
     def row_json(row):
@@ -636,7 +651,7 @@ def shown_rows(snapshot, sort_column, filter_text):
 
 
 def sort_column_name(column):
-    """Return the short name the 's' menu gives column, e.g. 'chit'."""
+    """Return the Column.name of column, e.g. 'caps_hit'."""
     return COLUMNS[COLUMN_KEYS.index(column)].name
 
 
@@ -880,22 +895,25 @@ def scroll(offset, step, content, view):
 
 
 def table_heading(widths, hidden=frozenset()):
-    """Return the heading of the table without the hidden columns and {column: (x, width
-    including COLUMN_GAP)}, a column at least as wide as its widths entry."""
-    columns = [
-        *((col, col) for col in LEADING_COLUMNS),
-        *((col.key, col.name + col.unit) for col in COLUMNS),
-        *((col, col) for col in TRAILING_COLUMNS),
-    ]
-    heading, column_spans, x = [], {}, 0
-    for col, text in columns:
-        if col in hidden:
-            continue
-        text = text.ljust(widths.get(col, 0))
-        heading.append(text)
-        column_spans[col] = (x, len(text) + len(COLUMN_GAP))
-        x += len(text) + len(COLUMN_GAP)
-    return COLUMN_GAP.join(heading), column_spans
+    """Return the heading of the table without the hidden columns, as lines of equal
+    length, and {column: (x, width including COLUMN_GAP)}, a column at least as wide as
+    its widths entry. Headings are bottom-aligned; there are as many lines as the tallest
+    shown one has."""
+    headings = {
+        **{col: (col,) for col in LEADING_COLUMNS},
+        **{col.key: col.heading for col in COLUMNS},
+        **{col: (col,) for col in TRAILING_COLUMNS},
+    }
+    headings = {col: h for col, h in headings.items() if col not in hidden}
+    height = max(map(len, headings.values()))
+    blocks, column_spans, x = [], {}, 0
+    for col, heading in headings.items():
+        width = max(widths.get(col, 0), *map(len, heading))
+        padded = ("",) * (height - len(heading)) + heading
+        blocks.append([line.ljust(width) for line in padded])
+        column_spans[col] = (x, width + len(COLUMN_GAP))
+        x += width + len(COLUMN_GAP)
+    return [COLUMN_GAP.join(line) for line in zip(*blocks)], column_spans
 
 
 def escape_unprintable(text):
@@ -1572,6 +1590,7 @@ class Tui:
         self.height = self.width = 0  # of the terminal, as of the last blank_screen()
         self.voff, self.hoff = 0, 0  # client table scroll offsets: rows, columns
         self.heading_pad = self.rows_pad = None  # client table heading and rows pads
+        self.heading_height = 0  # lines of heading_pad
         self.table_size = (
             None  # (rows, columns) of the drawn client table; None if not drawn
         )
@@ -1630,30 +1649,34 @@ class Tui:
         texts = table_texts(
             snapshot, self.sort_column, self.filter, self.hidden, self.col_width
         )
-        title, column_spans = table_heading(self.col_width, self.hidden)
+        heading, column_spans = table_heading(self.col_width, self.hidden)
         # the spare column keeps writes off a pad's bottom-right cell, which raises
         # curses.error
-        pad_width = len(title) + 1
-        self.heading_pad = curses.newpad(1, pad_width)
-        self.heading_pad.addstr(0, 0, title, curses.A_STANDOUT | curses.A_BOLD)
+        title_width = len(heading[0])
+        pad_width = title_width + 1
+        self.heading_height = len(heading)
+        self.heading_pad = curses.newpad(self.heading_height, pad_width)
+        for y, line in enumerate(heading):
+            self.heading_pad.addstr(y, 0, line, curses.A_STANDOUT | curses.A_BOLD)
         self.rows_pad = curses.newpad(max(1, len(texts)), pad_width)
         row_ends = self.draw_rows(column_spans, texts)
-        self.table_size = (len(texts), max([len(title)] + row_ends))
+        self.table_size = (len(texts), max([title_width] + row_ends))
 
     def show_table(self, key):
         """Show below the header the part of the table pads that the scroll offsets, moved by
         key, select. The heading scrolls only sideways, with the rows."""
         rows, width = self.table_size
-        view_rows, view_cols = self.height - HEADER_LINES - 1, self.width - 1
+        rows_y = HEADER_LINES + self.heading_height
+        view_rows, view_cols = self.height - rows_y, self.width - 1
         drow, dcol = scroll_steps(key, view_rows)
         # clamped on every draw, as clients come and go and the terminal resizes
         self.voff = scroll(self.voff, drow, rows, view_rows)
         self.hoff = scroll(self.hoff, dcol, width, view_cols)
         self.heading_pad.noutrefresh(
-            0, self.hoff, HEADER_LINES, 0, HEADER_LINES, view_cols - 1
+            0, self.hoff, HEADER_LINES, 0, rows_y - 1, view_cols - 1
         )
         self.rows_pad.noutrefresh(
-            self.voff, self.hoff, HEADER_LINES + 1, 0, self.height - 1, view_cols - 1
+            self.voff, self.hoff, rows_y, 0, self.height - 1, view_cols - 1
         )
 
     def draw_header(self, snapshot):
@@ -1718,7 +1741,11 @@ class Tui:
             return
         if self.table_size is None or scroll_steps(key, 1) == (0, 0):
             self.draw_screen(snapshot, key)
-        if self.table_size is not None and self.height >= HEADER_LINES + 2:
+        # no table unless at least one row fits below its heading
+        if (
+            self.table_size is not None
+            and self.height > HEADER_LINES + self.heading_height
+        ):
             try:
                 self.show_table(key)
             except curses.error:
@@ -1790,7 +1817,10 @@ class Tui:
                     curses.A_DIM,
                 ),
             ],
-            [f"{col.name:<8}{col.when:<13}{col.desc}" for col in COLUMNS],
+            [
+                f"{col.name:<{MENU_NAME_WIDTH}}{col.when:<13}{col.desc}"
+                for col in COLUMNS
+            ],
             self.sort_row,
             [
                 (f"{selected.name} = {selected.formula}", curses.A_BOLD),
@@ -1820,7 +1850,7 @@ class Tui:
                 ),
             ],
             [
-                f"[{' ' if col in self.hidden else 'x'}] {name:<11}{COLUMN_DESCS[col]}"
+                f"[{' ' if col in self.hidden else 'x'}] {name:<{MENU_NAME_WIDTH}}{COLUMN_DESCS[col]}"
                 for name, col in SELECTABLE_COLUMNS.items()
             ],
             self.column_row,
@@ -1981,7 +2011,7 @@ class Batch:
         heading, column_spans = table_heading(self.col_width, self.hidden)
         return [
             clients_line(snapshot.counts, snapshot.errors),
-            heading.rstrip(),
+            *(line.rstrip() for line in heading),
             *(format_row(row, column_spans) for row in texts),
         ]
 
@@ -2048,7 +2078,8 @@ if __name__ == "__main__":
         epilog="Scroll the client table with the arrow keys, PgUp/PgDn and the mouse wheel; "
         "Home/End jump to its first/last column. Press s to choose the metric clients "
         "are sorted by (highest first); that menu says what each column is and how it "
-        "is computed. Press / to show only the clients whose hostname, IP or client id "
+        "is computed. A column's name is its heading lines joined, without the unit: "
+        "read_, speed, MiB/s is read_speed. Press / to show only the clients whose hostname, IP or client id "
         "contains a string (case-insensitive). Press c to choose the columns shown (host "
         "always is). q or Esc closes the menu, or quits. Select text with Shift+drag. "
         "With -b, print the table to stdout every refresh instead, like top -b; its "
@@ -2058,7 +2089,7 @@ if __name__ == "__main__":
         "s), interval (s the rates are over, null on the first sample), sort, filter "
         "(null if none), clients "
         "(counts by kind), errors, and rows by the sort column, each with client_id, "
-        "host, mount_root and a field per column named as in the table heading; a field "
+        "host, mount_root and a field per column, by its name; a field "
         "the client does not report or that is unknown (such as a rate on a client's first "
         "sample) is absent, an idle one ('-' in "
         "the table) null; --columns and --hide-columns do not change it. "
@@ -2084,7 +2115,7 @@ if __name__ == "__main__":
         default=sort_column_name(DEFAULT_SORT_COLUMN),
         choices=SORT_KEYS,
         metavar="COLUMN",
-        help="Column to sort clients by, as the table heading names it, e.g. rsp; the s "
+        help="Name of the column to sort clients by, e.g. read_speed; the s "
         f"menu lists them (default: {sort_column_name(DEFAULT_SORT_COLUMN)})",
     )
     parser.add_argument(
@@ -2098,8 +2129,8 @@ if __name__ == "__main__":
         "--columns",
         type=parse_column_list,
         metavar="LIST",
-        help="Show only these columns, comma-separated, as the table heading names "
-        "them without units, e.g. rsp,wsp,mount_root; host is always shown; in the "
+        help="Show only these columns, comma-separated names, e.g. "
+        "read_speed,write_speed,mount_root; host is always shown; in the "
         "interactive view, c changes them",
     )
     columns.add_argument(

@@ -15,13 +15,13 @@ ran five times before the first table, 7.4 s in.
 
 The 257 clients show the mgr/stats quirks the tool works around:
 - cap_hit is [0, 0] for 254 clients in every other sample (the rank they
-  report to alternates with nothing), so their chit holds its value;
+  report to alternates with nothing), so their caps_hit holds its value;
 - 9 clients send total_inodes (opened_inodes[1]) as a negative signed value
   in a u64;
 - 4 clients report no metrics and 7 only some (valid_metrics), so their
   columns are N/A.
 
-expected.jsonl is the replay's -b --json output (sort chit). At capture time
+expected.jsonl is the replay's -b --json output (sort caps_hit). At capture time
 it matched the live run's output except for the pseudonyms (host,
 mount_root), so it pins what the live tool printed.
 Regenerated since: rates without a previous sample, printed as 0 or null then,

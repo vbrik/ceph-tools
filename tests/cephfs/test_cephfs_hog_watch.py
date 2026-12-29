@@ -73,7 +73,7 @@ def mock_collector():
     return collector
 
 
-def make_tui(delay=1, sort="chit", filter_text=None, hidden=frozenset()):
+def make_tui(delay=1, sort="caps_hit", filter_text=None, hidden=frozenset()):
     """A Tui for --delay delay, --sort sort, --filter filter_text and hidden columns,
     over a mock Collector and a Deriver."""
     return ct.Tui(
@@ -84,7 +84,9 @@ def make_tui(delay=1, sort="chit", filter_text=None, hidden=frozenset()):
     )
 
 
-def make_batch(delay=1, sort="chit", json=False, filter_text=None, hidden=frozenset()):
+def make_batch(
+    delay=1, sort="caps_hit", json=False, filter_text=None, hidden=frozenset()
+):
     """A Batch for --delay delay, --sort sort, --json, --filter filter_text and hidden
     columns, over a mock Collector and a Deriver."""
     return ct.Batch(
@@ -891,7 +893,7 @@ class DrawTest(unittest.TestCase):
         """Draw with a built table; return the table_size draw_screen() saw, or False if
         it was not called, and whether the table was shown."""
         app = make_tui()
-        app.height, app.table_size = height, (10, 10)
+        app.height, app.table_size, app.heading_height = height, (10, 10), 3
         seen = []
         with (
             mock.patch.object(
@@ -916,7 +918,25 @@ class DrawTest(unittest.TestCase):
                 self.assertEqual(self.draw(key, fresh=False), ((10, 10), True))
 
     def test_no_table_in_a_terminal_too_short_for_it(self):
-        self.assertFalse(self.draw(ct.curses.KEY_RESIZE, fresh=False, height=3)[1])
+        # the first row is below the header and a 3-line heading
+        fits = ct.HEADER_LINES + 3 + 1
+        for height, shown in ((3, False), (fits - 1, False), (fits, True)):
+            with self.subTest(height=height):
+                drawn = self.draw(ct.curses.KEY_RESIZE, fresh=False, height=height)
+                self.assertEqual(drawn[1], shown)
+
+
+class ShowTableTest(unittest.TestCase):
+    def test_rows_are_shown_below_every_heading_line(self):
+        app = make_tui()
+        app.height, app.width = 24, 80
+        app.heading_height, app.table_size = 3, (100, 200)
+        app.heading_pad, app.rows_pad = mock.Mock(), mock.Mock()
+        app.show_table(ct.curses.KEY_NPAGE)
+        top = ct.HEADER_LINES
+        app.heading_pad.noutrefresh.assert_called_once_with(0, 0, top, 0, top + 2, 78)
+        # a page is the 19 rows that fit
+        app.rows_pad.noutrefresh.assert_called_once_with(19, 0, top + 3, 0, 23, 78)
 
 
 class DrawScreenTest(unittest.TestCase):
@@ -1003,7 +1023,7 @@ class SortMenuKeysTest(unittest.TestCase):
         self.assertIsNone(self.app.sort_row)
 
     def test_sort_option_picks_the_column_by_name(self):
-        self.assertEqual(make_tui(sort="rsp").sort_column, "READ_IO_SPEED")
+        self.assertEqual(make_tui(sort="read_speed").sort_column, "READ_IO_SPEED")
 
     def test_only_s_opens_the_menu_at_the_current_column(self):
         c = ct.curses
@@ -1178,8 +1198,8 @@ class ColumnMenuTest(unittest.TestCase):
         self.app.column_row = 1
         lines = self.drawn(self.app.draw_column_menu)
         items = [lines[3 + i] for i in range(len(ct.SELECTABLE_COLUMNS))]
-        self.assertTrue(items[0][0].startswith("[x] chit "))
-        self.assertTrue(items[8][0].startswith("[ ] rsp "))
+        self.assertTrue(items[0][0].startswith("[x] caps_hit "))
+        self.assertTrue(items[8][0].startswith("[ ] read_speed "))
         self.assertTrue(items[-1][0].startswith("[x] mount_root "))
         self.assertNotIn("host", " ".join(t.split()[2] for t, _ in items))
         self.assertEqual([attr for _, attr in items].index(ct.curses.A_REVERSE), 1)
@@ -1191,17 +1211,22 @@ class ColumnMenuTest(unittest.TestCase):
         n = len(ct.COLUMNS)
         self.assertEqual(lines[0][0], "Sort clients by (highest first)")
         self.assertEqual(lines[3][0], "")
-        self.assertTrue(lines[4][0].startswith("chit "))
+        self.assertTrue(lines[4][0].startswith("caps_hit "))
         self.assertEqual(lines[6][1], ct.curses.A_REVERSE)
-        self.assertTrue(lines[5 + n][0].startswith("ofiles = "))
+        self.assertTrue(lines[5 + n][0].startswith("open_files = "))
 
 
 class ColumnOptionsTest(unittest.TestCase):
     def test_parse_column_list(self):
         self.assertEqual(
-            ct.parse_column_list("rsp,host,mount_root"), ["rsp", "host", "mount_root"]
+            ct.parse_column_list("read_speed,host,mount_root"),
+            ["read_speed", "host", "mount_root"],
         )
-        for text, bad in (("rsp,CAP_HIT", "'CAP_HIT'"), ("rsp,", "''"), ("", "''")):
+        for text, bad in (
+            ("read_speed,CAP_HIT", "'CAP_HIT'"),
+            ("read_speed,", "''"),
+            ("", "''"),
+        ):
             with (
                 self.subTest(text=text),
                 self.assertRaisesRegex(argparse.ArgumentTypeError, bad),
@@ -1209,7 +1234,7 @@ class ColumnOptionsTest(unittest.TestCase):
                 ct.parse_column_list(text)
 
     def test_columns_hide_the_others_but_host(self):
-        hidden = ct.hidden_columns(["rsp", "host"], None)
+        hidden = ct.hidden_columns(["read_speed", "host"], None)
         self.assertEqual(
             hidden, set(ct.SELECTABLE_COLUMNS.values()) - {"READ_IO_SPEED"}
         )
@@ -1217,26 +1242,59 @@ class ColumnOptionsTest(unittest.TestCase):
 
     def test_hide_columns_hide_those(self):
         self.assertEqual(
-            ct.hidden_columns(None, ["rsp", "client_id"]),
+            ct.hidden_columns(None, ["read_speed", "client_id"]),
             {"READ_IO_SPEED", ct.COL_CLIENT_ID},
         )
         self.assertEqual(ct.hidden_columns(None, None), set())
 
     def test_heading_leaves_hidden_columns_out(self):
         heading, spans = ct.table_heading(
-            {}, ct.hidden_columns(["rsp", "mount_root"], None)
+            {}, ct.hidden_columns(["read_speed", "mount_root"], None)
         )
-        self.assertEqual(heading.split(), ["rsp(MiB/s)", "host", "mount_root"])
+        self.assertEqual(
+            [line.split() for line in heading],
+            [["read_"], ["speed"], ["MiB/s", "host", "mount_root"]],
+        )
         self.assertEqual(
             list(spans),
             [ct.COLUMN_GAP, "READ_IO_SPEED", ct.COL_HOST, ct.COL_MOUNT_ROOT],
         )
+
+    def test_heading_has_only_the_lines_the_shown_columns_need(self):
+        # a blank line would look like the separator of --batch tables
+        for names, height in (
+            (["host"], 1),
+            (["caps"], 1),
+            (["caps", "open_files"], 2),
+            (["caps", "read_ops"], 3),
+        ):
+            with self.subTest(names=names):
+                heading, _ = ct.table_heading({}, ct.hidden_columns(names, None))
+                self.assertEqual(len(heading), height)
+                self.assertTrue(all(line.strip() for line in heading))
+
+    def test_heading_lines_are_bottom_aligned_in_their_column(self):
+        heading, spans = ct.table_heading({"CAP_HIT": 7})
+        self.assertEqual(len({len(line) for line in heading}), 1)
+        self.assertEqual(spans["CAP_HIT"][1], 7 + len(ct.COLUMN_GAP))
+        for col in ct.COLUMNS:
+            with self.subTest(col.name):
+                x, width = spans[col.key]
+                cells = [line[x : x + width].strip() for line in heading]
+                padding = [""] * (len(heading) - len(col.heading))
+                self.assertEqual(cells, padding + list(col.heading))
 
 
 class ColumnsTest(unittest.TestCase):
     def test_keys_are_unique_and_needs_are_counters(self):
         self.assertEqual(len(set(ct.COLUMN_KEYS)), len(ct.COLUMNS))
         self.assertEqual(len(ct.SORT_KEYS), len(ct.COLUMNS))  # names are unique too
+
+    def test_headings_are_compact(self):
+        for col in ct.COLUMNS:
+            with self.subTest(col.name):
+                self.assertLessEqual(len(col.heading), 3)
+                self.assertLessEqual(max(map(len, col.heading)), 9)
         self.assertIn(ct.DEFAULT_SORT_COLUMN, ct.COLUMN_KEYS)
         for col in ct.COLUMNS:
             with self.subTest(col.key):
@@ -1413,7 +1471,7 @@ class BuildTableHiddenTest(unittest.TestCase):
 
 class BatchTableTest(unittest.TestCase):
     def test_rows_sort_by_column_and_line_up_under_the_heading(self):
-        app = make_batch(sort="rsp")
+        app = make_batch(sort="read_speed")
         meta = {"valid_metrics": ALL_METRICS, "hostname": "h", "root": "/r"}
         snap = snapshot(
             # client.3 reports no valid_metrics: its values are N/A, sorted last
@@ -1429,17 +1487,20 @@ class BatchTableTest(unittest.TestCase):
         self.assertEqual(
             lines[0], "Client(s): 3 - 0 FUSE, 0 kclient, 3 libcephfs - mds slow"
         )
-        heading, rows = lines[1], lines[2:]
+        names, heading, rows = lines[2], lines[3], lines[4:]
         x = heading.index(ct.COL_CLIENT_ID)
         self.assertEqual([r[x:].split()[0] for r in rows], ["22", "1", "3"])
-        x = heading.index("rsp(MiB/s)")
+        x = names.index("speed")
         self.assertEqual([r[x:].split()[0] for r in rows], ["30.25", "1.5", "N/A"])
         x = heading.index(ct.COL_MOUNT_ROOT)
         self.assertEqual([r[x:] for r in rows], ["/r", "/r", "N/A"])
-        self.assertEqual(heading, heading.rstrip())
+        self.assertEqual(heading[x:], ct.COL_MOUNT_ROOT)
+        self.assertEqual(lines, [line.rstrip() for line in lines])
 
     def test_hidden_columns_are_not_printed(self):
-        app = make_batch(sort="rsp", hidden=frozenset({"READ_IO_SPEED", "mount_root"}))
+        app = make_batch(
+            sort="read_speed", hidden=frozenset({"READ_IO_SPEED", "mount_root"})
+        )
         meta = {"valid_metrics": ALL_METRICS, "hostname": "h", "root": "/r"}
         snap = snapshot(
             {"client.1": meta, "client.22": meta},
@@ -1448,10 +1509,10 @@ class BatchTableTest(unittest.TestCase):
                 "client.22": sample_values(READ_IO_SPEED=30.25),
             },
         )
-        heading, *rows = app.batch_table(snap)[1:]
-        self.assertNotIn("rsp", heading)
+        _, names, heading, *rows = app.batch_table(snap)[1:]
+        self.assertEqual(names.split().count("speed"), 1)  # write_speed
         self.assertNotIn(ct.COL_MOUNT_ROOT, heading)
-        # still sorted by the hidden rsp, and lined up
+        # still sorted by the hidden read_speed, and lined up
         x = heading.index(ct.COL_CLIENT_ID)
         self.assertEqual([r[x:].split()[0] for r in rows], ["22", "1"])
         self.assertEqual(heading.split()[-2:], [ct.COL_HOST, ct.COL_CLIENT_ID])
@@ -1508,7 +1569,7 @@ class JsonLineTest(unittest.TestCase):
             {
                 "time": 1000.0,
                 "interval": None,
-                "sort": "rsp",
+                "sort": "read_speed",
                 "filter": None,
                 "clients": {"total": 3, "fuse": 0, "kclient": 0, "libcephfs": 3},
                 "errors": ["mds slow"],
@@ -1520,10 +1581,16 @@ class JsonLineTest(unittest.TestCase):
         rows = {r["client_id"]: r for r in json.loads(self.line())["rows"]}
         self.assertEqual(
             rows[2],
-            {"client_id": 2, "rtio": 0.0, "rsz": None, "rsp": 30.25, "rops": 0.0},
+            {
+                "client_id": 2,
+                "read_total": 0.0,
+                "read_avg_size": None,
+                "read_speed": 30.25,
+                "read_ops": 0.0,
+            },
         )
-        self.assertIsNone(rows[3]["rsp"])
-        self.assertNotIn("wsp", rows[3])
+        self.assertIsNone(rows[3]["read_speed"])
+        self.assertNotIn("write_speed", rows[3])
         self.assertEqual(
             set(rows[1]), {"client_id", "host", "mount_root", *ct.SORT_KEYS}
         )
@@ -1643,8 +1710,8 @@ class SortRowsTest(unittest.TestCase):
         self.assertEqual(ct.sort_rows((), "CAP_HIT"), [])
 
     def test_column_name(self):
-        self.assertEqual(ct.sort_column_name("CAP_HIT"), "chit")
-        self.assertEqual(ct.sort_column_name("READ_IO_AVG"), "rsz")
+        self.assertEqual(ct.sort_column_name("CAP_HIT"), "caps_hit")
+        self.assertEqual(ct.sort_column_name("READ_IO_AVG"), "read_avg_size")
 
 
 class FilterRowsTest(unittest.TestCase):
@@ -1685,8 +1752,8 @@ class FilterRowsTest(unittest.TestCase):
         lines = make_batch(filter_text="node").batch_table(self.SNAP)
         # counts stay of every client
         self.assertTrue(lines[0].startswith("Client(s): 3 - "))
-        self.assertEqual(len(lines), 3)
-        self.assertIn("Node7", lines[2])
+        self.assertEqual(len(lines), 5)  # 3 of the heading
+        self.assertIn("Node7", lines[4])
 
 
 class FilterKeysTest(unittest.TestCase):
@@ -2455,7 +2522,7 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual([line["interval"] for line in replayed], [None, 10.0, 5.0])
         self.assertEqual(
             [
-                r.get("rsp")
+                r.get("read_speed")
                 for line in replayed
                 for r in line["rows"]
                 if r["client_id"] == 1
@@ -2612,7 +2679,7 @@ class CliTest(unittest.TestCase):
         r = self.run_script("--sort", "CAP_HIT")
         self.assertEqual(r.returncode, 2)
         self.assertIn("invalid choice: 'CAP_HIT'", r.stderr)
-        self.assertIn("'rsp'", r.stderr)
+        self.assertIn("'read_speed'", r.stderr)
 
     def test_iterations_need_batch_and_a_positive_count(self):
         for args, message in (
@@ -2691,11 +2758,17 @@ class CliTest(unittest.TestCase):
     def test_column_options(self):
         for args, message in (
             (
-                ("--columns", "rsp", "--hide-columns", "wsp"),
+                ("--columns", "read_speed", "--hide-columns", "write_speed"),
                 "not allowed with argument",
             ),
-            (("--hide-columns", "rsp,host"), "--hide-columns: host cannot be hidden"),
-            (("--columns", "rsp,nope"), "invalid column(s) 'nope' (choose from chit,"),
+            (
+                ("--hide-columns", "read_speed,host"),
+                "--hide-columns: host cannot be hidden",
+            ),
+            (
+                ("--columns", "read_speed,nope"),
+                "invalid column(s) 'nope' (choose from caps_hit,",
+            ),
         ):
             with self.subTest(args=args):
                 r = self.run_script(*args)
@@ -2710,12 +2783,22 @@ class CliTest(unittest.TestCase):
                 {"client.1": {"hostname": "n1", "valid_metrics": ALL_METRICS}},
             )
             writer.sample(raw_sample(stats))
-            replay = ("--load-state", tmp, "-b", "--no-delay", "--columns", "rsp,host")
+            replay = (
+                "--load-state",
+                tmp,
+                "-b",
+                "--no-delay",
+                "--columns",
+                "read_speed,host",
+            )
             table = self.run_script(*replay)
             js = self.run_script(*replay, "--json")
             all_js = self.run_script(*replay[:-2], "--json")
         self.assertEqual(table.returncode, 0, table.stderr)
-        self.assertEqual(table.stdout.splitlines()[1].split(), ["rsp(MiB/s)", "host"])
+        self.assertEqual(
+            [line.split() for line in table.stdout.splitlines()[1:4]],
+            [["read_"], ["speed"], ["MiB/s", "host"]],
+        )
         self.assertEqual(js.returncode, 0, js.stderr)
         self.assertEqual(js.stdout, all_js.stdout)
 
