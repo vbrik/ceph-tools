@@ -4,3 +4,7 @@
   rank 0 before every MDS rank has reported (each does so every 2 s), so most clients read all 0 until the next
   mgr update (5 s). Sign: `metrics` lacks active ranks. Intermittent (1 of 3 cold starts). A few clients are
   always all 0, so "no zero clients" is not a readiness test.
+- Kernel bug (CentOS Stream 9; upstream v6.6 to master as of 2026-12, not v6.5): buffered reads count as 0 bytes, read ops are right:
+  `finish_netfs_read()` in `fs/ceph/addr.c` passes `osd_data->length`, but the data is an iterator, so that union
+  member is `iter.iov_offset`, i.e. 0. Direct/sync reads are counted. So read_total, read_speed and read_avg_size
+  of `cephfs-hog-watch` are not evidence of idleness; read_ops is.

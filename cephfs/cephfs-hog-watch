@@ -261,13 +261,17 @@ def _io_columns(rw):
     pair = f"{sizes} = [ops, bytes]"
     did = "read" if rw == "read" else "written"
     ops, data = f"{rw}_ops", f"{rw}_bytes"
+    # finish_netfs_read() in the kernel's fs/ceph/addr.c takes the size from the wrong
+    # member of a union (CentOS Stream 9, upstream since v6.6)
+    bug = "; el9/6.6+ kernel bug: buffered reads count as 0 bytes"
+    caveat = bug if rw == "read" else ""
     return [
         Column(
             counter,
             (prefix, "total"),
             "GiB",
             SINCE_MOUNT,
-            f"data {did} (GiB)",
+            f"data {did} (GiB){caveat}",
             f"{sizes}[1] / 2^30; {pair}",
             needs,
             lambda c: c[data] / (1024 * 1024),  # exact MiB, see TOTAL_KEYS
@@ -277,7 +281,7 @@ def _io_columns(rw):
             (prefix, "avg_size"),
             "KiB",
             LAST_UPDATE,
-            f"average {rw} size (KiB)",
+            f"average {rw} size (KiB){caveat}",
             f"d({sizes}[1]) / d({sizes}[0]) / 1024; {pair}",
             needs,
             lambda d, t: calc_ratio(d[data] / 1024, d[ops]),
@@ -287,7 +291,7 @@ def _io_columns(rw):
             (prefix, "speed"),
             "MiB/s",
             LAST_UPDATE,
-            f"{rw} throughput (MiB/s)",
+            f"{rw} throughput (MiB/s){caveat}",
             f"d({sizes}[1]) / 2^20 / T; {pair}",
             needs,
             lambda d, t: calc_rate(d[data] / (1024 * 1024), t),

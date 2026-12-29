@@ -1314,6 +1314,10 @@ class ColumnsTest(unittest.TestCase):
                 with self.subTest(col.key):
                     self.assertLessEqual(set(col.needs), set(ct.CUMULATIVE))
 
+    def test_read_size_columns_warn_of_kernel_undercount(self):
+        warned = {c.name for c in ct.COLUMNS if "kernel bug" in c.desc}
+        self.assertEqual(warned, {"read_total", "read_avg_size", "read_speed"})
+
 
 class ClientValuesTest(unittest.TestCase):
     def setUp(self):
