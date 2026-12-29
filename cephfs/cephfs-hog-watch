@@ -142,7 +142,7 @@ class _NoNumber:
 # a ratio over nothing, e.g. a hit % over no lookups
 IDLE = _NoNumber("IDLE", "-")
 # a LAST_UPDATE value with no previous sample to change from: unknown, not 0
-PENDING = _NoNumber("PENDING", "waiting")
+PENDING = _NoNumber("PENDING", "wait")
 
 
 def calc_ratio(num, den):
@@ -218,8 +218,8 @@ class Column(NamedTuple):
     """A metric column of the client table, and its row in the 's' menu."""
 
     key: str  # client_values() and sort key
-    name_lines: tuple  # name as split over heading lines; at most 2 if it has a unit
-    unit: str  # last heading line, "" for none
+    name_lines: tuple  # name as split over heading lines, at most 3
+    unit: str  # last heading line, or the end of a 3rd name line; "" for none
     when: str  # NOW, SINCE_MOUNT or LAST_UPDATE
     desc: str
     formula: str  # in the mgr's pair names; ASCII: a C locale cannot draw more
@@ -233,7 +233,9 @@ class Column(NamedTuple):
 
     @property
     def heading(self):
-        """The lines of the table heading."""
+        """The lines of the table heading, at most 3."""
+        if self.unit and len(self.name_lines) == 3:
+            return (*self.name_lines[:2], f"{self.name_lines[2]} {self.unit}")
         return (*self.name_lines, self.unit) if self.unit else self.name_lines
 
 
@@ -263,12 +265,12 @@ def _io_columns(rw):
         Column(
             counter,
             (prefix, "total"),
-            "MiB",
+            "GiB",
             SINCE_MOUNT,
-            f"data {did} (MiB)",
-            f"{sizes}[1] / 2^20; {pair}",
+            f"data {did} (GiB)",
+            f"{sizes}[1] / 2^30; {pair}",
             needs,
-            lambda c: round(c[data] / (1024 * 1024), 2),
+            lambda c: c[data] / (1024 * 1024),  # exact MiB, see TOTAL_KEYS
         ),
         Column(
             f"{rw.upper()}_IO_AVG",
@@ -331,7 +333,7 @@ COLUMNS = [
     ),
     _hit_column(
         "DENTRY_LEASE",
-        ("dentry_", "lease_hit"),
+        ("dentry_", "lease_", "hit"),
         "lease",
         "% of dentry lookups answered by a valid lease",
     ),
@@ -393,6 +395,11 @@ COLUMNS = [
     ),
 ]
 COLUMN_KEYS = [c.key for c in COLUMNS]
+# the read_total and write_total columns: values, and --json, are in MiB, the table
+# in GiB
+TOTAL_KEYS = ("READ_IO_SIZES", "WRITE_IO_SIZES")
+# the caps_hit and dentry_lease_hit columns
+HIT_KEYS = ("CAP_HIT", "DENTRY_LEASE")
 # --sort choices: {column name: key}
 SORT_KEYS = {c.name: c.key for c in COLUMNS}
 DEFAULT_SORT_COLUMN = "CAP_HIT"
@@ -591,6 +598,9 @@ def json_line(snapshot, sort_column, filter_text):
             "mount_root": row.mount_root,
             **{col.name: row.values[col.key] for col in COLUMNS},
         }
+        for col in COLUMNS:
+            if col.key in TOTAL_KEYS and isinstance(fields[col.name], float):
+                fields[col.name] = round(fields[col.name], 2)
         return {
             k: None if v is IDLE else v
             for k, v in fields.items()
@@ -612,8 +622,20 @@ def json_line(snapshot, sort_column, filter_text):
     )
 
 
-def cell_text(value):
-    """Return the table text of a client_values() value."""
+def total_text(mib):
+    """Return mib MiB in GiB with one decimal, or none if that takes over 5 characters
+    (from 1000 GiB)."""
+    text = f"{mib / 1024:.1f}"
+    return text if len(text) <= 5 else f"{mib / 1024:.0f}"
+
+
+def cell_text(value, column=None):
+    """Return the table text of a client_values() value. A hit % has decimals only below
+    1."""
+    if column in HIT_KEYS and isinstance(value, float):
+        return f"{value:.2f}" if value < 1 else f"{value:.0f}"
+    if column in TOTAL_KEYS and isinstance(value, float):
+        return total_text(value)
     return "N/A" if value is None else f"{value}"
 
 
@@ -972,7 +994,7 @@ def row_texts(row):
     """Return {column: text} of a ClientRow's table row."""
     return {
         COL_CLIENT_ID: str(row.client_id),
-        **{col: cell_text(value) for col, value in row.values.items()},
+        **{col: cell_text(value, col) for col, value in row.values.items()},
         COL_HOST: escape_unprintable(cell_text(row.host)),
         COL_MOUNT_ROOT: escape_unprintable(cell_text(row.mount_root)),
     }
@@ -1811,7 +1833,7 @@ class Tui:
                         f"{NOW}: current value | {SINCE_MOUNT}: total since the client "
                         f"mounted | {LAST_UPDATE}: of the change since the previous sample "
                         f'(mgr/stats updates every {period} s), "-" if nothing happened, '
-                        '"waiting" until the client has two samples | '
+                        '"wait" until the client has two samples | '
                         "N/A: the client does not report it"
                     ),
                     curses.A_DIM,
@@ -2079,7 +2101,8 @@ if __name__ == "__main__":
         "Home/End jump to its first/last column. Press s to choose the metric clients "
         "are sorted by (highest first); that menu says what each column is and how it "
         "is computed. A column's name is its heading lines joined, without the unit: "
-        "read_, speed, MiB/s is read_speed. Press / to show only the clients whose hostname, IP or client id "
+        "read_, speed, MiB/s is read_speed. read_total and write_total are in GiB in the "
+        "table, in MiB with --json. Press / to show only the clients whose hostname, IP or client id "
         "contains a string (case-insensitive). Press c to choose the columns shown (host "
         "always is). q or Esc closes the menu, or quits. Select text with Shift+drag. "
         "With -b, print the table to stdout every refresh instead, like top -b; its "

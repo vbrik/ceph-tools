@@ -289,7 +289,7 @@ class CalcValuesTest(unittest.TestCase):
 
     def test_pending_is_a_word_in_the_table(self):
         # not blank: that reads as a fault, and shifts columns split on whitespace
-        self.assertEqual(ct.cell_text(ct.PENDING), "waiting")
+        self.assertEqual(ct.cell_text(ct.PENDING), "wait")
 
     def test_counters_all_zero_in_two_samples_are_no_change(self):
         # a client that never reads: 0 reads/s, not unknown for good
@@ -1290,6 +1290,11 @@ class ColumnsTest(unittest.TestCase):
         self.assertEqual(len(set(ct.COLUMN_KEYS)), len(ct.COLUMNS))
         self.assertEqual(len(ct.SORT_KEYS), len(ct.COLUMNS))  # names are unique too
 
+    def test_unit_shares_the_third_name_line(self):
+        col = next(c for c in ct.COLUMNS if c.key == "DENTRY_LEASE")
+        self.assertEqual(col.heading, ("dentry_", "lease_", "hit %"))
+        self.assertEqual(col.name, "dentry_lease_hit")
+
     def test_headings_are_compact(self):
         for col in ct.COLUMNS:
             with self.subTest(col.name):
@@ -1538,6 +1543,62 @@ class BuildSnapshotTest(unittest.TestCase):
         # IDLE: no cap lookups yet; None: not reported
         self.assertIs(row.values["CAP_HIT"], ct.IDLE)
         self.assertIsNone(row.values["READ_IO_SPEED"])
+
+
+class TotalTextTest(unittest.TestCase):
+    def test_totals_are_gib_with_a_decimal_if_it_fits_5_characters(self):
+        for gib, text in (
+            (0, "0.0"),
+            (0.04, "0.0"),
+            (0.26, "0.3"),
+            (9.96, "10.0"),
+            (77.22, "77.2"),
+            (777.8, "777.8"),
+            (999.94, "999.9"),
+            (999.96, "1000"),  # not 1000.0
+            (3957.4, "3957"),
+            (82331.3, "82331"),
+        ):
+            for column in ("READ_IO_SIZES", "WRITE_IO_SIZES"):
+                with self.subTest(column=column, gib=gib):
+                    values = sample_values(metrics(**{column: [1, int(gib * 2**30)]}))
+                    self.assertEqual(ct.cell_text(values[column], column), text)
+        self.assertEqual(ct.cell_text(None, "READ_IO_SIZES"), "N/A")
+
+    def test_table_is_in_gib_json_in_mib(self):
+        snap = snapshot(
+            {"client.1": {"valid_metrics": ALL_METRICS}},
+            {"client.1": sample_values(metrics(READ_IO_SIZES=[1, 3000 * MB + 5000]))},
+        )
+        self.assertEqual(ct.row_texts(snap.clients[0])["READ_IO_SIZES"], "2.9")
+        row = json.loads(ct.json_line(snap, "CAP_HIT", None))["rows"][0]
+        self.assertEqual(row["read_total"], 3000.0)
+        heading, _ = ct.table_heading({}, ct.hidden_columns(["read_total"], None))
+        self.assertEqual(
+            [line.split() for line in heading], [["read_"], ["total"], ["GiB", "host"]]
+        )
+
+    def test_other_columns_keep_decimals(self):
+        self.assertEqual(ct.cell_text(437.75, "READ_IO_SPEED"), "437.75")
+
+
+class HitTextTest(unittest.TestCase):
+    def test_hit_percentages_have_decimals_only_below_1(self):
+        for column in ("CAP_HIT", "DENTRY_LEASE"):
+            for value, text in (
+                (0.0, "0.00"),
+                (0.5, "0.50"),
+                (0.99, "0.99"),
+                (1.0, "1"),
+                (1.49, "1"),
+                (98.76, "99"),
+                (100.0, "100"),
+                (ct.IDLE, "-"),
+                (ct.PENDING, "wait"),
+                (None, "N/A"),
+            ):
+                with self.subTest(column=column, value=value):
+                    self.assertEqual(ct.cell_text(value, column), text)
 
 
 class JsonLineTest(unittest.TestCase):
