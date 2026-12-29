@@ -7,9 +7,9 @@ import sys
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Use 'ceph tell osd...' to scrub or deep scrub all PGs that "
-        "are behind on scrubbing according to 'ceph health detail'. "
-        "This is a work-around for broken 'ceph pg (deep-)scrub'.",
+        description="DO NOT USE: fakes the scrub timestamps of all PGs that are "
+        "behind on scrubbing according to 'ceph health detail'. This clears the "
+        "health warning without scrubbing. Use 'ceph pg (deep-)scrub' instead.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("args", nargs="*")

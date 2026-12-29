@@ -134,9 +134,10 @@ always matches the installed version. `--print-completion` also takes `zsh`,
 
 #### Other
 
-- **`scrub-all-pgs-that-need-it.py`**: Scrub and deep-scrub every PG that
-  `ceph health detail` reports as overdue, working around a broken
-  `ceph pg (deep-)scrub`. It acts immediately; there is no dry run.
+- **`scrub-all-pgs-that-need-it-bad-dontuse.py`**: Do not use. Runs
+  `ceph tell osd.N scrub`/`deep_scrub` on every PG that is behind on
+  scrubbing, which clears the health warning by faking the PG's scrub
+  timestamps. Use `ceph pg (deep-)scrub` instead.
 - **`find-large-omap-objects.sh`**: List PGs with objects flagged for large
   omap.
 - **`external/upmap-remapped.py`** (third-party,
