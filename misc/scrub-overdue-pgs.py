@@ -16,7 +16,8 @@ a free scrub slot (osd_max_scrubs) on every OSD of the PG, so this does not help
 slots are what the cluster lacks. The warnings persist until the scrubs complete.
 Repeating a request is harmless.
 
-Use pg-scrub-info.py to list the PGs (WARNING column) and to follow the scrubs.
+Use 'pg-scrub-info.py --queued' to list the PGs (WARNING column), and
+'pg-scrub-info.py' to follow the scrubs.
 """
 
 import argparse

@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """
-Show PGs that are overdue for a scrub or being scrubbed.
+Show scrubs in progress, and with --queued and --clean, the scrub status of other PGs.
 
 STATUS is the first of these that applies:
-  blocked       scrub in progress, but stuck on a locked object (Ceph 18 and later)
-  shallow       shallow scrub in progress, started before its due date
-  shallow-late  shallow scrub in progress, started on or after its due date
-  deep          deep scrub in progress, started on or after its due date (as
-                regular ones do)
-  deep-early    deep scrub in progress, started before its due date
-  due-deep      deep scrub overdue
-  due-shallow   shallow scrub overdue
-  queued        not overdue, but the scheduled time of its next scrub passed: its
-                primary OSD has yet to start it
-  clean         none of the above
+  blocked          scrub in progress, but stuck on a locked object (Ceph 18 and later)
+  shallow          shallow scrub in progress, started before its due date
+  shallow-late     shallow scrub in progress, started on or after its due date
+  deep             deep scrub in progress, started on or after its due date (as
+                   regular ones do)
+  deep-early       deep scrub in progress, started before its due date
+  overdue-both     shallow and deep scrub overdue
+  overdue-deep     only deep scrub overdue
+  overdue-shallow  only shallow scrub overdue
+  on-schedule      not overdue, but the scheduled time of its next scrub passed: its
+                   primary OSD has yet to start it
+  clean            none of the above
 
-queued and clean PGs are listed only with --queued and --clean, or if they have a
-WARNING.
+--running, --queued and --clean select the PGs to list, and can be combined. Together
+they list all PGs. The default is --running.
+  --running  scrub in progress: blocked, shallow, shallow-late, deep, deep-early
+  --queued   waiting for a scrub: overdue-both, overdue-deep, overdue-shallow, on-schedule
+  --clean    clean
 
 WARNING shows which health warnings the PG triggers: "scrub" for PG_NOT_SCRUBBED,
 "deep" for PG_NOT_DEEP_SCRUBBED, "scrub,deep" for both. A warning persists until
@@ -29,31 +33,32 @@ scrub_max_interval and deep_scrub_interval override these. The health warnings
 appear later, once the PG is past due by mon_warn_pg_not_scrubbed_ratio or
 mon_warn_pg_not_deep_scrubbed_ratio of the interval (0 disables the warning). The
 warnings use the mgr's settings, including its intervals; the due dates use the OSDs'.
-PAST DUE is the time since the due date, "-" if it is still ahead, "?" if the PG was
-never scrubbed.
+SCRUB_PAST_DUE and DEEP_PAST_DUE are the time since the due date, "-" if it is still
+ahead, "?" if the PG was never scrubbed.
 
 OSDS is the pool's size: k+m, or the number of replicas. SIZE is per shard or
 replica, including omap (as of the last deep scrub); it largely determines how long
 a deep scrub takes. A shallow scrub does not read data or omap, so its duration
 depends on OBJECTS instead.
 
-PROGRESS is the share of the PG's objects scrubbed so far. ETA (time left) and AVG
-MiB/s extrapolate from it, as if all objects took equally long and were equally
-large. AVG MiB/s is what each OSD has read on average since the start; it is "-"
-for shallow scrubs, which read no data. AVG OBJ/s is the number of the PG's objects
+PROGRESS is the share of the PG's objects scrubbed so far. ETA (time left) and
+AVG_MiB/s extrapolate from it, as if all objects took equally long and were equally
+large. AVG_MiB/s is what each OSD has read on average since the start; it is "-"
+for shallow scrubs, which read no data. AVG_OBJ/s is the number of the PG's objects
 scrubbed per second on average since the start. All these and ELAPSED are "-" unless
 a scrub is running, and while a starting scrub is still reserving its OSDs or a scrub
 is blocked.
 
-NEXT SCRUB is the time until the next scheduled scrub, "pending" if that time has
+NEXT_SCRUB is the time until the next scheduled scrub, "queued" if that time has
 passed (whether or not the PG is overdue; Ceph does not report since when), and "-"
 while a scrub is running or if none is scheduled.
 
---queued also adds the PG's PRIMARY OSD, the QUEUE SIZE (number of pending PGs of that
-OSD, listed or not) and the PG's QUEUE POS. All are "-" unless NEXT SCRUB is "pending",
-and "?" if the OSD did not answer. The primary tries its PGs in queue order: requested
-scrubs first, then by scheduled time. Position 1 is not necessarily the next to start:
-a PG is passed over while another of its OSDs has no free scrub slot.
+--queued also adds Q_SIZE, the number of queued PGs that have the same primary OSD
+(listed or not), and Q_POS, the PG's position among them. Both are "-" unless
+NEXT_SCRUB is "queued", and "?" if the OSD did not answer. The primary tries its PGs in
+queue order: requested scrubs first, then by scheduled time. Position 1 is not
+necessarily the next to start: a PG is passed over while another of its OSDs has no
+free scrub slot.
 
 --config prints the scrub configuration instead of the table: the main options, any
 other scrub option that is set for the OSDs, and what is set for single pools, daemons,
@@ -61,7 +66,7 @@ hosts or device classes. DEFAULT is blank if VALUE is the default. Options set i
 ceph.conf or with 'ceph tell' are not seen.
 
 --save-state captures what all other options need, including the scrub queues of the
-primaries of all pending PGs, for --load-state. Ages, due dates and NEXT SCRUB are then
+primaries of all queued PGs, for --load-state. Ages, due dates and NEXT_SCRUB are then
 relative to the time of the capture. The capture also has the PGs' acting sets, which show
 what scrub slots are in use. It is safe to share: only fields relevant to scrubs are
 saved, pools are renamed to pool<ID>, and names of hosts and daemons are hashed. Names of
@@ -87,25 +92,25 @@ HEADER = (
     "OSDS",
     "SIZE",
     "OBJECTS",
-    "STATUS",
-    "NEXT SCRUB DATE",
-    "NEXT SCRUB",
     "WARNING",
+    "STATUS",
+    "NEXT_SCRUB_DATE",
+    "NEXT_SCRUB",
     "PROGRESS",
     "ELAPSED",
     "ETA",
-    "AVG MiB/s",
-    "AVG OBJ/s",
-    "LAST SCRUB",
-    "SCRUB AGE",
-    "SCRUB PAST DUE",
-    "LAST DEEP",
-    "DEEP AGE",
-    "DEEP PAST DUE",
+    "AVG_MiB/s",
+    "AVG_OBJ/s",
+    "LAST_SCRUB",
+    "SCRUB_AGE",
+    "SCRUB_PAST_DUE",
+    "LAST_DEEP",
+    "DEEP_AGE",
+    "DEEP_PAST_DUE",
 )
-QUEUE_HEADER = ("PRIMARY", "QUEUE SIZE", "QUEUE POS")  # only with --queued
-DATE_COLUMNS = {"LAST SCRUB", "LAST DEEP", "NEXT SCRUB DATE"}  # only with --timestamps
-RIGHT_ALIGNED = {"OSDS", "SIZE", "OBJECTS", "PROGRESS", "AVG MiB/s", "AVG OBJ/s"}
+QUEUE_HEADER = ("Q_SIZE", "Q_POS")  # after NEXT_SCRUB, only with --queued
+DATE_COLUMNS = {"LAST_SCRUB", "LAST_DEEP", "NEXT_SCRUB_DATE"}  # only with --timestamps
+RIGHT_ALIGNED = {"OSDS", "SIZE", "OBJECTS", "PROGRESS", "AVG_MiB/s", "AVG_OBJ/s"}
 RIGHT_ALIGNED |= set(QUEUE_HEADER)
 
 # WARNING cell, PG timestamp, pool option and mgr options (interval, ratio) of
@@ -138,7 +143,13 @@ SCRUB_OPTION = re.compile("(osd|mon_warn)_.*scrub")
 WEEK_DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 
 POOL_TYPE_ERASURE = 3
-PENDING = "pending"  # NEXT SCRUB cell
+QUEUED = "queued"  # NEXT_SCRUB cell
+# STATUS values, by the option that lists them
+STATUS_GROUPS = {
+    "running": {"blocked", "shallow", "shallow-late", "deep", "deep-early"},
+    "queued": {"overdue-both", "overdue-deep", "overdue-shallow", "on-schedule"},
+    "clean": {"clean"},
+}
 PARALLEL_TELLS = 16
 TELL_TIMEOUT = 30  # seconds
 
@@ -158,7 +169,7 @@ KEPT_PG_KEYS = (
     "state",
     "acting_primary",
     # Not read yet. Each running scrub takes a slot on all acting OSDs, so this tells
-    # which OSDs have no free slot, and which PGs hold the slots a pending PG waits for.
+    # which OSDs have no free slot, and which PGs hold the slots a queued PG waits for.
     "acting",
     "last_fresh",
     "last_scrub_stamp",
@@ -220,7 +231,7 @@ def scrub_start(pg: dict) -> datetime:
 
 
 def next_scrub(pg: dict, now: datetime) -> datetime | str | None:
-    """Return when the next scrub is scheduled, or PENDING if that time has passed.
+    """Return when the next scrub is scheduled, or QUEUED if that time has passed.
 
     None if a scrub is running or none is scheduled.
     """
@@ -229,13 +240,13 @@ def next_scrub(pg: dict, now: datetime) -> datetime | str | None:
         return None
     schedule = pg["scrub_schedule"]
     if schedule.startswith("queued"):
-        return PENDING
+        return QUEUED
     _, scheduled, stamp = schedule.partition(" scheduled @ ")
     if not scheduled:
         return None
     # Never-set and past times: Ceph reports the PG as queued at its next update.
     when = parse_stamp(stamp)
-    return when if when and when > now else PENDING
+    return when if when and when > now else QUEUED
 
 
 def pg_status(
@@ -254,11 +265,15 @@ def pg_status(
             return "deep" if late else "deep-early"
         late = is_due(last_scrub, scrub_interval, start)
         return "shallow-late" if late else "shallow"
-    if is_due(last_deep, deep_interval, now):
-        return "due-deep"
-    if is_due(last_scrub, scrub_interval, now):
-        return "due-shallow"
-    return "queued" if next_scrub(pg, now) == PENDING else "clean"
+    deep_due = is_due(last_deep, deep_interval, now)
+    shallow_due = is_due(last_scrub, scrub_interval, now)
+    if deep_due and shallow_due:
+        return "overdue-both"
+    if deep_due:
+        return "overdue-deep"
+    if shallow_due:
+        return "overdue-shallow"
+    return "on-schedule" if next_scrub(pg, now) == QUEUED else "clean"
 
 
 def pg_warning(
@@ -381,7 +396,7 @@ def fmt_past_due(last: datetime | None, interval: timedelta, now: datetime) -> s
 
 
 def progress_cells(pg: dict, pool: dict, size: int) -> list[str]:
-    """Return the PG's PROGRESS, ELAPSED, ETA, AVG MiB/s and AVG OBJ/s cells.
+    """Return the PG's PROGRESS, ELAPSED, ETA, AVG_MiB/s and AVG_OBJ/s cells.
 
     size is the PG's shard size in bytes.
     """
@@ -427,10 +442,10 @@ def pg_row(
         str(pool["size"]),
         fmt_size(size),
         fmt_count(pg["stat_sum"]["num_objects"]),
+        pg_warning(pg, pool, now, mgr_config),
         pg_status(pg, now, scrub_interval, deep_interval),
         fmt_date(upcoming) if has_date else "-",
         fmt_duration(upcoming - now) if has_date else upcoming or "-",
-        pg_warning(pg, pool, now, mgr_config),
         *progress_cells(pg, pool, size),
         fmt_date(last_scrub),
         fmt_duration(now - last_scrub) if last_scrub else "-",
@@ -449,14 +464,14 @@ def build_rows(
     deep_interval: float,
     mgr_config: dict[str, float],
     *,
-    hidden: set[str],
+    shown: set[str],
     pool_id: int | None = None,
 ) -> list[list[str]]:
     """Return the table rows, sorted by PG ID.
 
     The intervals are the cluster-wide ones of the OSDs, in seconds; mgr_config is
-    as in pg_warning. hidden holds the statuses to leave out, except for PGs that
-    trigger a health warning. pool_id restricts the table to one pool.
+    as in pg_warning. shown holds the statuses to list. pool_id restricts the
+    table to one pool.
     """
     pools = {p["pool"]: p for p in osd_dump["pools"]}
     rows = {}
@@ -477,8 +492,7 @@ def build_rows(
             timedelta(seconds=options.get("deep_scrub_interval") or deep_interval),
             mgr_config,
         )
-        cells = dict(zip(HEADER, row, strict=True))
-        if cells["STATUS"] not in hidden or cells["WARNING"] != "-":
+        if row[HEADER.index("STATUS")] in shown:
             rows[pool["pool"], int(seed, 16)] = row
     return [row for _, row in sorted(rows.items())]
 
@@ -518,13 +532,13 @@ def scrub_queue(jobs: list[dict]) -> list[str]:
     return list(dict.fromkeys(job["pgid"].partition("s")[0] for job in jobs))
 
 
-def pending_by_primary(pgs: list[dict], now: datetime) -> dict[int, set[str]]:
-    """Return the IDs of the PGs whose next scrub is pending, by primary OSD."""
-    pending = defaultdict(set)
+def queued_by_primary(pgs: list[dict], now: datetime) -> dict[int, set[str]]:
+    """Return the IDs of the PGs whose next scrub is queued, by primary OSD."""
+    queued = defaultdict(set)
     for pg in pgs:
-        if next_scrub(pg, now) == PENDING:
-            pending[pg["acting_primary"]].add(pg["pgid"])
-    return pending
+        if next_scrub(pg, now) == QUEUED:
+            queued[pg["acting_primary"]].add(pg["pgid"])
+    return queued
 
 
 def queue_cells(
@@ -533,23 +547,23 @@ def queue_cells(
     shown: set[str],
     get_scrubs: Callable[[Iterable[int]], dict[str, list[dict] | None]],
 ) -> dict[str, list[str]]:
-    """Return the QUEUE_HEADER cells of pending PGs, by PG ID.
+    """Return the QUEUE_HEADER cells of queued PGs, by PG ID.
 
     get_scrubs is query_scrubs or a substitute. It is asked only for the primaries of
     PGs in shown. PGs that left the queue since pgs was dumped are omitted.
     """
-    pending = pending_by_primary(pgs, now)
-    primaries = [osd for osd, pgids in pending.items() if pgids & shown]
+    queued = queued_by_primary(pgs, now)
+    primaries = [osd for osd, pgids in queued.items() if pgids & shown]
     scrubs = get_scrubs(primaries)
     cells = {}
     for osd in primaries:
         jobs = scrubs.get(str(osd))
         if jobs is None:
-            cells |= {pgid: [str(osd), "?", "?"] for pgid in pending[osd]}
+            cells |= {pgid: ["?", "?"] for pgid in queued[osd]}
             continue
-        waiting = [pgid for pgid in scrub_queue(jobs) if pgid in pending[osd]]
+        waiting = [pgid for pgid in scrub_queue(jobs) if pgid in queued[osd]]
         for position, pgid in enumerate(waiting, 1):
-            cells[pgid] = [str(osd), str(len(waiting)), str(position)]
+            cells[pgid] = [str(len(waiting)), str(position)]
     return cells
 
 
@@ -808,7 +822,7 @@ def query_config_values() -> dict[str, dict[str, float]]:
 
 
 # The cluster state: file name in a --save-state capture (without .json), and query. A
-# capture also has dump_scrubs: the result of query_scrubs for all primaries of pending PGs.
+# capture also has dump_scrubs: the result of query_scrubs for all primaries of queued PGs.
 QUERIES: dict[str, Callable[[], Any]] = {
     "osd_dump": lambda: ceph_json("osd", "dump"),
     "config_values": query_config_values,
@@ -917,7 +931,7 @@ def save_state(save_dir: Path) -> None:
     state = {key: query() for key, query in QUERIES.items()}
     now = datetime.fromisoformat(state["captured_at"])
     pgs = state["pg_dump_pgs"]
-    state["dump_scrubs"] = query_scrubs(pending_by_primary(pgs, now))
+    state["dump_scrubs"] = query_scrubs(queued_by_primary(pgs, now))
     for key, item in anonymize(state).items():
         text = json.dumps(item, separators=(",", ":"))
         (save_dir / f"{key}.json").write_text(text)
@@ -953,12 +967,18 @@ def main(argv: list[str] | None = None) -> None:
         "--pool", metavar="NAME|ID", help="show only PGs of this pool (name or ID)"
     )
     parser.add_argument(
+        "--running",
+        action="store_true",
+        help="show PGs being scrubbed (default without --queued and --clean)",
+    )
+    parser.add_argument(
         "--queued",
         action="store_true",
-        help="also show queued PGs; add primary OSD, size of its scrub queue and "
-        "position in it (queries the primaries of listed pending PGs)",
+        help="show PGs waiting for a scrub, overdue or not; add size of the primary "
+        "OSD's scrub queue and position in it (queries the primaries of listed queued "
+        "PGs)",
     )
-    parser.add_argument("--clean", action="store_true", help="also show clean PGs")
+    parser.add_argument("--clean", action="store_true", help="show clean PGs")
     parser.add_argument(
         "--timestamps", action="store_true", help="add date columns, in local time"
     )
@@ -983,7 +1003,8 @@ def main(argv: list[str] | None = None) -> None:
         "cluster; pools are named pool<ID>",
     )
     args = parser.parse_args(argv)
-    table_options = args.pool or args.queued or args.clean or args.timestamps
+    selected = [name for name in STATUS_GROUPS if getattr(args, name)]
+    table_options = args.pool or selected or args.timestamps
     if args.save_state and (table_options or args.config or args.load_state):
         parser.error("--save-state cannot be combined with other options")
     if args.config and table_options:
@@ -1007,9 +1028,7 @@ def main(argv: list[str] | None = None) -> None:
     pgs = get_state("pg_dump_pgs", load_dir)
     now = datetime.fromisoformat(get_state("captured_at", load_dir))
 
-    hidden = {
-        s for s, shown in (("queued", args.queued), ("clean", args.clean)) if not shown
-    }
+    groups = [STATUS_GROUPS[name] for name in selected or ["running"]]
     rows = build_rows(
         pgs,
         osd_dump,
@@ -1017,18 +1036,20 @@ def main(argv: list[str] | None = None) -> None:
         osd_config["osd_scrub_max_interval"],
         osd_config["osd_deep_scrub_interval"],
         mgr_config,
-        hidden=hidden,
+        shown=set().union(*groups),
         pool_id=pool_id,
     )
     header = HEADER
     if args.queued:
-        header += QUEUE_HEADER
         get_scrubs = query_scrubs
         if load_dir:
             scrubs = get_state("dump_scrubs", load_dir)
             get_scrubs = lambda _: scrubs
         cells = queue_cells(pgs, now, {row[0] for row in rows}, get_scrubs)
-        rows = [row + cells.get(row[0], ["-"] * len(QUEUE_HEADER)) for row in rows]
+        no_cells = ["-"] * len(QUEUE_HEADER)
+        at = HEADER.index("NEXT_SCRUB") + 1
+        header = HEADER[:at] + QUEUE_HEADER + HEADER[at:]
+        rows = [r[:at] + cells.get(r[0], no_cells) + r[at:] for r in rows]
     print(format_table(header, rows, args.timestamps))
 
 

@@ -132,17 +132,18 @@ it is due.
   is due, so regular deep scrubs never start early. Early ones are still
   common: Ceph also turns a random share of shallow scrubs into deep ones
   (`osd_deep_scrub_randomize_ratio`).
-- *due-deep*, *due-shallow*: the deep or shallow scrub is overdue and has not
-  started.
-- *queued*: not overdue, but the scheduled time of the next scrub has passed.
+- *overdue-both*, *overdue-deep*, *overdue-shallow*: both scrubs, only the
+  deep one or only the shallow one is overdue, and none has started. One deep
+  scrub is enough for *overdue-both*, as it counts as a shallow one too.
+- *on-schedule*: not overdue, but the scheduled time of the next scrub has passed.
   Ceph schedules it `osd_scrub_min_interval` plus a random delay after the
   last one; it then waits for a free scrub slot (`osd_max_scrubs`) on every
   OSD of the PG.
 - *clean*: none of the above. Unrelated to the PG state `clean`.
 
 **Scrub queue.** Each OSD has its own queue of the PGs it is the primary of
-and whose scheduled scrub time has passed, overdue or not (NEXT SCRUB is
-*pending*). It tries them in
+and whose scheduled scrub time has passed, overdue or not (NEXT_SCRUB is
+*queued*). It tries them in
 order: scrubs requested with `ceph pg scrub` or `deep-scrub` first (in no
 particular order), then by scheduled time. If another OSD of a PG has no
 free scrub slot, the primary sets the PG aside for up to about 5 minutes and tries the

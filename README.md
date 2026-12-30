@@ -137,14 +137,15 @@ always matches the installed version. `--print-completion` also takes `zsh`,
 
 #### Other
 
-- **`misc/pg-scrub-info.py`**: List PGs that are overdue for a scrub or
-  deep scrub, or being scrubbed: progress, ETA, read rate and object
+- **`misc/pg-scrub-info.py`**: List PGs that are being scrubbed, or overdue
+  or queued for a scrub or deep scrub: progress, ETA, read rate and object
   rate of running scrubs, age of the last scrubs and how far past due they
   are, whether the PG triggers `PG_NOT_SCRUBBED` or `PG_NOT_DEEP_SCRUBBED`,
   time of the next scrub, and the shard size and object count that
-  determine how long it takes. `--queued` and `--clean` add the other PGs,
-  `--queued` also the position of each pending PG in the scrub queue of its
-  primary OSD. `--pool` restricts to one pool, `--timestamps` adds dates.
+  determine how long it takes. `--running` (the default), `--queued`
+  (includes overdue PGs) and `--clean` select the PGs and can be combined;
+  `--queued` also shows the position of each queued PG in the scrub queue of
+  its primary OSD. `--pool` restricts to one pool, `--timestamps` adds dates.
   `--config` instead explains the cluster's scrub configuration: schedule,
   limits, health warning thresholds, flags, and pool and OSD overrides.
   `--save-state DIR` captures the cluster state, anonymized, and
@@ -152,9 +153,10 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   [docs/terms.md](docs/terms.md#scrubbing) defines the statuses and warnings.
 - **`misc/scrub-overdue-pgs.py`**: Request a scrub or deep scrub of every PG
   that triggers `PG_NOT_SCRUBBED` or `PG_NOT_DEEP_SCRUBBED`, including those
-  `ceph health detail` leaves out. It acts immediately; `pg-scrub-info.py`
-  lists the PGs beforehand (`WARNING` column). `--tell` uses
-  `ceph tell osd.N scrub`/`deep_scrub` instead of `ceph pg (deep-)scrub`. On
+  `ceph health detail` leaves out. It acts immediately;
+  `pg-scrub-info.py --queued` lists the PGs beforehand (`WARNING` column).
+  `--tell` uses `ceph tell osd.N scrub`/`deep_scrub` instead of
+  `ceph pg (deep-)scrub`. On
   Ceph 17 and 18 this may just hide the problem: it clears the health warning
   by overwriting the PG's scrub timestamps, without scrubbing.
 - **`find-large-omap-objects.sh`**: List PGs with objects flagged for large

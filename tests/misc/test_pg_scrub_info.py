@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import signal
 import subprocess
 import tempfile
@@ -26,7 +27,6 @@ NOW = datetime(2026, 12, 29, 12, tzinfo=UTC)
 DAY = 86400
 SCRUB_INTERVAL, DEEP_INTERVAL = 7 * DAY, 14 * DAY
 NEVER = "0.000000"
-ALL_STATUSES = {"queued", "clean"}
 MGR_CONFIG = {
     "osd_scrub_max_interval": SCRUB_INTERVAL,
     "osd_deep_scrub_interval": DEEP_INTERVAL,
@@ -83,8 +83,8 @@ OSD_DUMP = {
 }
 
 
-def rows(pgs, hidden=frozenset(), osd_dump=OSD_DUMP, mgr_config=MGR_CONFIG, **kw):
-    """Return build_rows' rows as {column: cell} dicts."""
+def rows(pgs, shown=None, osd_dump=OSD_DUMP, mgr_config=MGR_CONFIG, **kw):
+    """Return build_rows' rows as {column: cell} dicts; shown=None: any status."""
     built = psi.build_rows(
         pgs,
         osd_dump,
@@ -92,10 +92,17 @@ def rows(pgs, hidden=frozenset(), osd_dump=OSD_DUMP, mgr_config=MGR_CONFIG, **kw
         SCRUB_INTERVAL,
         DEEP_INTERVAL,
         mgr_config,
-        hidden=hidden,
+        shown=set().union(*psi.STATUS_GROUPS.values()) if shown is None else shown,
         **kw,
     )
     return [dict(zip(psi.HEADER, row, strict=True)) for row in built]
+
+
+def parse_table(lines):
+    """Return the rows of a printed table as {PGID: {column: cell}}."""
+    # Cells may contain single spaces.
+    header, *body = [re.split("  +", line) for line in lines]
+    return {row[0]: dict(zip(header, row, strict=True)) for row in body}
 
 
 class StatusTest(unittest.TestCase):
@@ -113,25 +120,29 @@ class StatusTest(unittest.TestCase):
         self.check("clean", schedule="no scrub is scheduled")
         self.check("clean", schedule="--")
 
-    def test_queued(self):
-        self.check("queued", schedule="queued for scrub")
-        self.check("queued", schedule="queued for deep scrub")  # user-requested
+    def test_on_schedule(self):
+        self.check("on-schedule", schedule="queued for scrub")
+        self.check("on-schedule", schedule="queued for deep scrub")  # user-requested
 
-    def test_queued_if_scheduled_time_passed(self):
-        self.check("queued", schedule=f"periodic scrub scheduled @ {stamp(0.01)}")
+    def test_on_schedule_if_scheduled_time_passed(self):
+        self.check("on-schedule", schedule=f"periodic scrub scheduled @ {stamp(0.01)}")
 
     def test_due_on_the_due_date(self):
         self.check("clean", scrub=6.99, deep=13.99)
-        self.check("due-shallow", scrub=7, deep=13.99)
-        self.check("due-deep", scrub=1, deep=14)
+        self.check("overdue-shallow", scrub=7, deep=13.99)
+        self.check("overdue-deep", scrub=1, deep=14)
+        self.check("overdue-deep", scrub=6.99, deep=14)
+        self.check("overdue-both", scrub=7, deep=14)
 
-    def test_due_takes_precedence_over_queued_and_deep_over_shallow(self):
-        self.check("due-shallow", scrub=8, deep=8, schedule="queued for scrub")
-        self.check("due-deep", scrub=20, deep=20, schedule="queued for deep scrub")
+    def test_overdue_takes_precedence_over_on_schedule(self):
+        self.check("overdue-shallow", scrub=8, deep=8, schedule="queued for scrub")
+        self.check("overdue-deep", scrub=1, deep=20, schedule="queued for deep scrub")
+        self.check("overdue-both", scrub=20, deep=20, schedule="queued for deep scrub")
 
     def test_never_scrubbed_is_due(self):
-        self.check("due-deep", scrub=NEVER, deep=NEVER)
-        self.check("due-shallow", scrub=NEVER)
+        self.check("overdue-both", scrub=NEVER, deep=NEVER)
+        self.check("overdue-deep", deep=NEVER)
+        self.check("overdue-shallow", scrub=NEVER)
 
     def test_shallow(self):
         state = "active+clean+scrubbing"
@@ -175,19 +186,19 @@ class RowsTest(unittest.TestCase):
         )
         pg["stat_sum"] |= {"num_bytes": 0, "num_omap_bytes": 2 * 2**30}
         [row] = rows([pg])
-        self.assertEqual((row["SIZE"], row["AVG MiB/s"]), ("2.0 GiB", "1.0"))
+        self.assertEqual((row["SIZE"], row["AVG_MiB/s"]), ("2.0 GiB", "1.0"))
 
     def test_ages(self):
         [row] = rows([make_pg(scrub=0.5, deep=2.25)])
-        self.assertEqual(row["SCRUB AGE"], "12h0m")
-        self.assertEqual(row["DEEP AGE"], "2d6h")
+        self.assertEqual(row["SCRUB_AGE"], "12h0m")
+        self.assertEqual(row["DEEP_AGE"], "2d6h")
         [row] = rows([make_pg(scrub=NEVER, deep=NEVER)])
-        self.assertEqual((row["SCRUB AGE"], row["LAST SCRUB"]), ("-", "-"))
+        self.assertEqual((row["SCRUB_AGE"], row["LAST_SCRUB"]), ("-", "-"))
 
     def test_past_due(self):
         def past_due(**kw):
             [row] = rows([make_pg(**kw)])
-            return row["SCRUB PAST DUE"], row["DEEP PAST DUE"]
+            return row["SCRUB_PAST_DUE"], row["DEEP_PAST_DUE"]
 
         self.assertEqual(past_due(scrub=6.99, deep=13.99), ("-", "-"))
         self.assertEqual(past_due(scrub=7, deep=14), ("0m", "0m"))
@@ -200,12 +211,12 @@ class RowsTest(unittest.TestCase):
     def test_past_due_uses_pool_options(self):
         pool = OSD_DUMP["pools"][0] | {"options": {"deep_scrub_interval": 15 * DAY}}
         [row] = rows([make_pg(deep=16)], osd_dump=OSD_DUMP | {"pools": [pool]})
-        self.assertEqual(row["DEEP PAST DUE"], "1d0h")
+        self.assertEqual(row["DEEP_PAST_DUE"], "1d0h")
 
     def progress(self, pgid="2.0", **kw):
         """Return the progress cells of a PG."""
         [row] = rows([make_pg(pgid, **kw)])
-        columns = ("PROGRESS", "ELAPSED", "ETA", "AVG MiB/s", "AVG OBJ/s")
+        columns = ("PROGRESS", "ELAPSED", "ETA", "AVG_MiB/s", "AVG_OBJ/s")
         return [row[c] for c in columns]
 
     def test_progress_of_deep_scrub(self):
@@ -245,7 +256,7 @@ class RowsTest(unittest.TestCase):
         pg = make_pg(state="active+scrubbing", schedule="scrubbing for 1s", scrubbed=0)
         pg["stat_sum"] = {"num_bytes": 0, "num_omap_bytes": 0, "num_objects": 0}
         [row] = rows([pg])
-        self.assertEqual((row["PROGRESS"], row["AVG OBJ/s"]), ("-", "-"))
+        self.assertEqual((row["PROGRESS"], row["AVG_OBJ/s"]), ("-", "-"))
 
     def test_progress_of_single_replica_pg(self):
         """Ceph 17 leaves objects_scrubbed at 0 for these, later releases count."""
@@ -276,10 +287,10 @@ class RowsTest(unittest.TestCase):
     def test_next_scrub(self):
         def upcoming(**kw):
             [row] = rows([make_pg(**kw)])
-            return row["NEXT SCRUB"], row["NEXT SCRUB DATE"] != "-"
+            return row["NEXT_SCRUB"], row["NEXT_SCRUB_DATE"] != "-"
 
         self.assertEqual(upcoming(), ("1d12h", True))
-        self.assertEqual(upcoming(schedule="queued for scrub"), ("pending", False))
+        self.assertEqual(upcoming(schedule="queued for scrub"), ("queued", False))
         self.assertEqual(upcoming(schedule="no scrub is scheduled"), ("-", False))
         running = {"state": "active+scrubbing", "schedule": "queued for scrub"}
         self.assertEqual(upcoming(**running), ("-", False))
@@ -294,11 +305,11 @@ class RowsTest(unittest.TestCase):
 
         self.assertEqual(status({"deep_scrub_interval": 30 * DAY}, deep=20), "clean")
         self.assertEqual(
-            status({"scrub_max_interval": 2 * DAY}, scrub=3), "due-shallow"
+            status({"scrub_max_interval": 2 * DAY}, scrub=3), "overdue-shallow"
         )
-        self.assertEqual(status({"deep_scrub_interval": 0}, deep=20), "due-deep")
+        self.assertEqual(status({"deep_scrub_interval": 0}, deep=20), "overdue-deep")
 
-    def test_hidden_statuses_and_pool(self):
+    def test_shown_statuses_and_pool(self):
         pgs = [
             make_pg("1.0"),
             make_pg("1.1", schedule="queued for scrub"),
@@ -309,9 +320,11 @@ class RowsTest(unittest.TestCase):
         def pgids(**kw):
             return [r["PGID"] for r in rows(pgs, **kw)]
 
-        self.assertEqual(pgids(hidden=ALL_STATUSES), ["1.2", "2.0"])
-        self.assertEqual(pgids(hidden={"clean"}), ["1.1", "1.2", "2.0"])
-        self.assertEqual(pgids(hidden={"queued"}), ["1.0", "1.2", "2.0"])
+        self.assertEqual(pgids(shown={"overdue-deep"}), ["1.2", "2.0"])
+        self.assertEqual(
+            pgids(shown={"on-schedule", "overdue-deep"}), ["1.1", "1.2", "2.0"]
+        )
+        self.assertEqual(pgids(shown={"clean"}), ["1.0"])
         self.assertEqual(pgids(pool_id=1), ["1.0", "1.1", "1.2"])
 
     def test_sorted_numerically_and_deleted_pool_skipped(self):
@@ -361,11 +374,12 @@ class WarningTest(unittest.TestCase):
         self.check("deep", mgr_config={"osd_deep_scrub_interval": 2 * DAY}, deep=4)
         self.check("-", mgr_config={"osd_deep_scrub_interval": 90 * DAY}, deep=25)
 
-    def test_pg_with_warning_is_never_hidden(self):
+    def test_warning_does_not_affect_which_pgs_are_shown(self):
         mgr_config = MGR_CONFIG | {"osd_deep_scrub_interval": 2 * DAY}
-        pgs = [make_pg("1.0", deep=4), make_pg("1.1", deep=3)]
-        [row] = rows(pgs, hidden=ALL_STATUSES, mgr_config=mgr_config)
-        self.assertEqual((row["PGID"], row["STATUS"]), ("1.0", "clean"))
+        pgs = [make_pg(deep=4)]
+        self.assertEqual(rows(pgs, shown={"on-schedule"}, mgr_config=mgr_config), [])
+        [row] = rows(pgs, shown={"clean"}, mgr_config=mgr_config)
+        self.assertEqual(row["WARNING"], "deep")
 
 
 def make_job(pgid, days_ago):
@@ -437,14 +451,14 @@ class QueueCellsTest(unittest.TestCase):
         cells, asked = self.cells(pgs, {5: ["1.1", "1.0"], 6: ["1.2"]})
         self.assertEqual(
             cells,
-            {"1.0": ["5", "2", "2"], "1.1": ["5", "2", "1"], "1.2": ["6", "1", "1"]},
+            {"1.0": ["2", "2"], "1.1": ["2", "1"], "1.2": ["1", "1"]},
         )
         self.assertEqual(asked, [5, 6])
 
     def test_overdue_pg_is_queued_only_if_its_time_passed(self):
         pgs = [self.queued("1.0", 5, deep=20), make_pg("1.1", deep=20, primary=5)]
         cells, _ = self.cells(pgs, {5: ["1.0", "1.1"]})
-        self.assertEqual(cells, {"1.0": ["5", "1", "1"]})
+        self.assertEqual(cells, {"1.0": ["1", "1"]})
 
     def test_scrubbing_pgs_do_not_count(self):
         """dump_scrubs lists running and future scrubs too."""
@@ -454,12 +468,12 @@ class QueueCellsTest(unittest.TestCase):
             self.queued("1.2", 5),
         ]
         cells, _ = self.cells(pgs, {5: ["1.0", "1.2", "1.1"]})
-        self.assertEqual(cells, {"1.2": ["5", "1", "1"]})
+        self.assertEqual(cells, {"1.2": ["1", "1"]})
 
     def test_hidden_pgs_count_but_their_primaries_are_not_asked(self):
         pgs = [self.queued("1.0", 5), self.queued("2.0", 5), self.queued("1.1", 6)]
         cells, asked = self.cells(pgs, {5: ["1.0", "2.0"]}, shown={"2.0"})
-        self.assertEqual(cells["2.0"], ["5", "2", "2"])
+        self.assertEqual(cells["2.0"], ["2", "2"])
         self.assertEqual(asked, [5])
 
     def test_no_queued_pgs(self):
@@ -468,12 +482,12 @@ class QueueCellsTest(unittest.TestCase):
     def test_pg_that_left_the_queue_after_pg_dump(self):
         pgs = [self.queued("1.0", 5), self.queued("1.1", 5)]
         cells, _ = self.cells(pgs, {5: ["1.1"]})
-        self.assertEqual(cells, {"1.1": ["5", "1", "1"]})
+        self.assertEqual(cells, {"1.1": ["1", "1"]})
 
     def test_osd_without_answer(self):
         pgs = [self.queued("1.0", 5), self.queued("1.1", 6)]
         cells, _ = self.cells(pgs, {5: None, 6: ["1.1"]})
-        self.assertEqual(cells, {"1.0": ["5", "?", "?"], "1.1": ["6", "1", "1"]})
+        self.assertEqual(cells, {"1.0": ["?", "?"], "1.1": ["1", "1"]})
 
 
 class QueryScrubsTest(unittest.TestCase):
@@ -682,6 +696,9 @@ class MainTest(unittest.TestCase):
             make_pg("1.0"),
             make_pg("1.1", deep=20, schedule="queued for deep scrub", primary=5),
             make_pg("2.0", deep=20),
+            make_pg(
+                "2.1", state="active+clean+scrubbing", schedule="scrubbing for 60s"
+            ),
         ]
         outputs = {
             ("osd", "dump", "-f", "json"): json.dumps(OSD_DUMP),
@@ -709,17 +726,28 @@ class MainTest(unittest.TestCase):
 
     def test_default(self):
         lines = self.run_main()
-        self.assertEqual([line.split()[0] for line in lines], ["PGID", "1.1", "2.0"])
-        self.assertNotIn("LAST SCRUB", lines[0])
-        self.assertNotIn("NEXT SCRUB DATE", lines[0])
+        self.assertEqual([line.split()[0] for line in lines], ["PGID", "2.1"])
+        self.assertNotIn("LAST_SCRUB", lines[0])
+        self.assertNotIn("NEXT_SCRUB_DATE", lines[0])
+
+    def test_status_options_select_pgs(self):
+        for argv, expected in (
+            (["--running"], ["2.1"]),
+            (["--queued"], ["1.1", "2.0"]),
+            (["--clean"], ["1.0"]),
+            (["--running", "--queued"], ["1.1", "2.0", "2.1"]),
+            (["--running", "--clean"], ["1.0", "2.1"]),
+            (["--queued", "--clean"], ["1.0", "1.1", "2.0"]),
+            (["--running", "--queued", "--clean"], ["1.0", "1.1", "2.0", "2.1"]),
+        ):
+            with self.subTest(argv):
+                _, *lines = self.run_main(*argv)
+                self.assertEqual([line.split()[0] for line in lines], expected)
 
     def test_warnings_use_the_config_of_the_mgr(self):
-        _, *lines = self.run_main("--clean")
-        columns = [c for c in psi.HEADER if c not in psi.DATE_COLUMNS]
-        warning = columns.index("WARNING")
+        table = parse_table(self.run_main("--queued", "--clean"))
         self.assertEqual(
-            [line.replace("GiB", "").split()[warning] for line in lines],
-            ["-", "deep", "deep"],
+            [row["WARNING"] for row in table.values()], ["-", "deep", "deep"]
         )
 
     def test_options(self):
@@ -729,13 +757,18 @@ class MainTest(unittest.TestCase):
             self.assertIn(column, lines[0])
 
     def test_queued_adds_queue_columns(self):
-        header, queued, not_queued = self.run_main("--queued")
-        self.assertTrue(header.endswith("PRIMARY  QUEUE SIZE  QUEUE POS"))
-        self.assertEqual(queued.split()[-3:], ["5", "1", "1"])
-        self.assertEqual(not_queued.split()[-3:], ["-", "-", "-"])
+        lines = self.run_main("--queued")
+        self.assertIn(
+            "WARNING  STATUS        NEXT_SCRUB  Q_SIZE  Q_POS  PROGRESS",
+            lines[0],
+        )
+        table = parse_table(lines)
+        for pgid, expected in (("1.1", ("1", "1")), ("2.0", ("-", "-"))):
+            row = table[pgid]
+            self.assertEqual((row["Q_SIZE"], row["Q_POS"]), expected)
 
     def test_no_queue_columns_by_default(self):
-        self.assertNotIn("PRIMARY", self.run_main()[0])
+        self.assertNotIn("Q_", self.run_main()[0])
 
     def test_no_matching_pgs_prints_header(self):
         self.assertEqual(len(self.run_main("--pool", "10")), 1)
@@ -778,7 +811,7 @@ class MainTest(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()),
             self.assertRaises(SystemExit),
         ):
-            psi.main(["--config", "--queued"])
+            psi.main(["--config", "--running"])
 
     def test_ceph_failure_exits(self):
         with (
@@ -884,7 +917,7 @@ class StateTest(unittest.TestCase):
         for argv in (
             [],
             ["--queued"],
-            ["--queued", "--clean", "--timestamps"],
+            ["--running", "--queued", "--clean", "--timestamps"],
             ["--pool", "1", "--queued"],
             ["--config"],
         ):
@@ -905,10 +938,13 @@ class StateTest(unittest.TestCase):
     def test_captures_the_scrub_queues(self):
         self.save()
         table = self.run_main("--queued", "--load-state", self.dir)
-        cells = {line.split()[0]: line.split()[-3:] for line in table.splitlines()}
-        self.assertEqual(cells["1.1"], ["5", "2", "2"])
-        self.assertEqual(cells["1.2"], ["5", "2", "1"])
-        self.assertEqual(cells["2.0"], ["6", "?", "?"])
+        cells = {
+            pgid: (row["Q_SIZE"], row["Q_POS"])
+            for pgid, row in parse_table(table.splitlines()).items()
+        }
+        self.assertEqual(
+            cells, {"1.1": ("2", "2"), "1.2": ("2", "1"), "2.0": ("?", "?")}
+        )
 
     def test_captures_the_acting_sets(self):
         self.save()
@@ -987,6 +1023,7 @@ class StateTest(unittest.TestCase):
 
     def test_save_state_rejects_other_options(self):
         for argv in (
+            ["--running"],
             ["--queued"],
             ["--pool", "1"],
             ["--config"],
@@ -1021,28 +1058,27 @@ class CaptureTest(unittest.TestCase):
         return Counter(line[start:].split()[0] for line in lines)
 
     def test_statuses(self):
-        running_or_due = {
-            "deep-early": 54,
-            "deep": 21,
-            "due-deep": 217,
-            "shallow": 5,
-        }
-        self.assertEqual(self.statuses(), running_or_due)
-        self.assertEqual(self.statuses("--queued"), running_or_due | {"queued": 386})
-        self.assertEqual(self.statuses("--queued", "--clean").total(), 7238)
+        running = {"deep-early": 54, "deep": 21, "shallow": 5}
+        queued = {"overdue-both": 199, "overdue-deep": 18, "on-schedule": 386}
+        self.assertEqual(self.statuses(), running)
+        self.assertEqual(self.statuses("--running"), running)
+        self.assertEqual(self.statuses("--queued"), queued)
+        self.assertEqual(self.statuses("--running", "--queued"), running | queued)
+        self.assertEqual(self.statuses("--clean").keys(), {"clean"})
+        everything = self.statuses("--running", "--queued", "--clean")
+        self.assertEqual(everything.total(), 7238)
 
     def test_scrub_queues(self):
-        _, *lines = self.replay("--queued")
-        # NEXT SCRUB and the queue columns; SIZE is two words.
-        words = [line.split() for line in lines]
-        cells = {w[0]: [w[6], *w[-3:]] for w in words}
-        self.assertEqual(cells["18.1a"], ["pending", "492", "5", "2"])
-        self.assertEqual(cells["18.4a"], ["pending", "222", "4", "1"])
+        table = parse_table(self.replay("--queued"))
+        columns = ("NEXT_SCRUB", "Q_SIZE", "Q_POS")
+        cells = {pgid: [row[c] for c in columns] for pgid, row in table.items()}
+        self.assertEqual(cells["18.1a"], ["queued", "5", "2"])
+        self.assertEqual(cells["18.4a"], ["queued", "4", "1"])
         # All asked OSDs answered; each queue has a first PG.
-        pending = [c for c in cells.values() if c[0] == "pending"]
-        self.assertEqual(
-            len({c[1] for c in pending}), sum(c[3] == "1" for c in pending)
-        )
+        pgs = json.loads((self.CAPTURE / "pg_dump_pgs.json").read_text())
+        queued = {pgid for pgid, c in cells.items() if c[0] == "queued"}
+        primaries = {pg["acting_primary"] for pg in pgs if pg["pgid"] in queued}
+        self.assertEqual(len(primaries), sum(cells[p][2] == "1" for p in queued))
 
     def test_acting_sets_explain_the_queue(self):
         """Every queued PG has an OSD whose osd_max_scrubs (3) slots are all in use."""
