@@ -560,11 +560,6 @@ CONFIG_SECTIONS = {
             "Time from the last scrub of either kind to the next scheduled one",
         ),
         (
-            ("osd_scrub_interval_randomize_ratio",),
-            fmt_percent,
-            "Random delay added to that, up to this share of it",
-        ),
-        (
             ("osd_scrub_max_interval",),
             fmt_interval,
             "Shallow scrub is due; before Ceph 20, ignores hours, days and load",
@@ -575,14 +570,19 @@ CONFIG_SECTIONS = {
             "Deep scrub is due: the next scrub is a deep one",
         ),
         (
-            ("osd_deep_scrub_randomize_ratio",),
-            fmt_percent,
-            "Share of shallow scrubs turned into deep ones; unused in Ceph 20",
-        ),
-        (
             ("osd_deep_scrub_interval_cv",),
             fmt_percent,
             "Random spread of the deep scrub interval; unused before Ceph 20",
+        ),
+        (
+            ("osd_scrub_interval_randomize_ratio",),
+            fmt_percent,
+            "Random delay added to osd_scrub_min_interval, up to this share of it",
+        ),
+        (
+            ("osd_deep_scrub_randomize_ratio",),
+            fmt_percent,
+            "Share of shallow scrubs turned into deep ones; unused in Ceph 20",
         ),
     ),
     "WHEN SCRUBS MAY START": (
