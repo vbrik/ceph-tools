@@ -1,0 +1,1 @@
+{"osd":{"osd_scrub_max_interval":1512000.0,"osd_deep_scrub_interval":1512000.0},"mgr":{"osd_scrub_max_interval":1512000.0,"osd_deep_scrub_interval":1512000.0,"mon_warn_pg_not_scrubbed_ratio":0.5,"mon_warn_pg_not_deep_scrubbed_ratio":0.75}}

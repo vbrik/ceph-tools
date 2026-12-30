@@ -11,3 +11,5 @@
 - Scrub progress (17.2.5): `objects_scrubbed` / `stat_sum.num_objects` in `pg dump pgs`. Valid only while `scrub_schedule`
   says "scrubbing for Ns". State `scrubbing` with "queued for ..." means the PG is still reserving replicas: the counter
   is left over from the previous scrub (~100%), and the attempt may fail.
+- `ceph config dump` contains secrets (e.g. `mgr/dashboard/RGW_API_SECRET_KEY`), as may `config get`. Filter it in memory
+  before saving it anywhere, scratch files included.

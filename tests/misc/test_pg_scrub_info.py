@@ -1,18 +1,22 @@
 """Unit tests for misc/pg-scrub-info.py."""
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import signal
 import subprocess
+import tempfile
 import threading
 import unittest
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[2] / "misc" / "pg-scrub-info.py"
+TEST_DATA = Path(__file__).resolve().parent / "test-data"
 
 spec = importlib.util.spec_from_file_location("pg_scrub_info", SCRIPT)
 psi = importlib.util.module_from_spec(spec)
@@ -50,6 +54,7 @@ def make_pg(
         "pgid": pgid,
         "state": state,
         "acting_primary": primary,
+        "acting": [primary, 101, 102],
         "last_fresh": stamp(0),
         "last_scrub_stamp": scrub if isinstance(scrub, str) else stamp(scrub),
         "last_deep_scrub_stamp": deep if isinstance(deep, str) else stamp(deep),
@@ -370,10 +375,7 @@ def make_job(pgid, days_ago):
 class ScrubQueueTest(unittest.TestCase):
     def queue(self, *jobs):
         """Return scrub_queue's result for an OSD with these dump_scrubs entries."""
-        with mock.patch.object(psi, "ceph", return_value=json.dumps(jobs)) as ceph:
-            queue = psi.scrub_queue(7)
-        self.assertEqual(ceph.call_args.args[:3], ("tell", "osd.7", "dump_scrubs"))
-        return queue
+        return psi.scrub_queue(list(jobs))
 
     def test_oldest_first(self):
         jobs = [make_job("1.a", 1), make_job("1.b", 3), make_job("1.c", 2)]
@@ -409,17 +411,21 @@ class QueueCellsTest(unittest.TestCase):
     def cells(self, pgs, queues, shown=None):
         """Return (queue_cells' result, IDs of the OSDs asked).
 
-        queues maps OSD IDs to scrub_queue results; shown defaults to all PGs.
+        queues maps OSD IDs to the PG IDs in their queues, in order, or to None if the
+        OSD does not answer; shown defaults to all PGs.
         """
         asked = []
 
-        def scrub_queue(osd):
-            asked.append(osd)
-            return queues[osd]
+        def get_scrubs(osds):
+            asked.extend(osds)
+            return {
+                str(osd): queues[osd]
+                and [make_job(pgid, -i) for i, pgid in enumerate(queues[osd])]
+                for osd in osds
+            }
 
-        with mock.patch.object(psi, "scrub_queue", scrub_queue):
-            cells = psi.queue_cells(pgs, NOW, shown or {pg["pgid"] for pg in pgs})
-        return cells, sorted(asked)
+        shown = shown or {pg["pgid"] for pg in pgs}
+        return psi.queue_cells(pgs, NOW, shown, get_scrubs), sorted(asked)
 
     def queued(self, pgid, primary, **kw):
         return make_pg(pgid, schedule="queued for scrub", primary=primary, **kw)
@@ -467,12 +473,17 @@ class QueueCellsTest(unittest.TestCase):
         cells, _ = self.cells(pgs, {5: None, 6: ["1.1"]})
         self.assertEqual(cells, {"1.0": ["5", "?", "?"], "1.1": ["6", "1", "1"]})
 
+
+class QueryScrubsTest(unittest.TestCase):
+    def test_no_osds(self):
+        self.assertEqual(psi.query_scrubs([]), {})
+
     def test_16_osds_are_asked_at_a_time(self):
         barrier = threading.Barrier(16)
         lock = threading.Lock()
         active = peak = 0
 
-        def scrub_queue(osd):
+        def fake_ceph(*args, **_):
             nonlocal active, peak
             with lock:
                 active += 1
@@ -480,12 +491,26 @@ class QueueCellsTest(unittest.TestCase):
             barrier.wait(timeout=10)  # broken unless 16 calls run at once
             with lock:
                 active -= 1
-            return [f"1.{osd:x}"]
+            return json.dumps(args)
 
-        pgs = [self.queued(f"1.{osd:x}", osd) for osd in range(32)]
-        with mock.patch.object(psi, "scrub_queue", scrub_queue):
-            cells = psi.queue_cells(pgs, NOW, {pg["pgid"] for pg in pgs})
-        self.assertEqual((len(cells), peak), (32, 16))
+        with mock.patch.object(psi, "ceph", fake_ceph):
+            scrubs = psi.query_scrubs(range(32))
+        self.assertEqual((len(scrubs), peak), (32, 16))
+        self.assertEqual(scrubs["7"], ["tell", "osd.7", "dump_scrubs", "-f", "json"])
+
+    def test_unresponsive_osd_is_reported_but_not_fatal(self):
+        hung = subprocess.TimeoutExpired("ceph", 30)
+        down = subprocess.CalledProcessError(6, "ceph", stderr="ENXIO\n")
+        for error, message in ((hung, "timed out"), (down, "ENXIO")):
+            err = io.StringIO()
+            with (
+                self.subTest(message),
+                mock.patch.object(psi.subprocess, "run", side_effect=error),
+                contextlib.redirect_stderr(err),
+            ):
+                self.assertEqual(psi.query_scrubs([5]), {"5": None})
+                self.assertIn(message, err.getvalue())
+                self.assertIn("osd.5", err.getvalue())
 
 
 class FindPoolTest(unittest.TestCase):
@@ -759,19 +784,282 @@ class MainTest(unittest.TestCase):
         ):
             psi.ceph("status")
 
-    def test_unresponsive_osd_is_reported_but_not_fatal(self):
-        hung = subprocess.TimeoutExpired("ceph", 30)
-        down = subprocess.CalledProcessError(6, "ceph", stderr="ENXIO\n")
-        for error, message in ((hung, "timed out"), (down, "ENXIO")):
-            err = io.StringIO()
-            with (
-                self.subTest(message),
-                mock.patch.object(psi.subprocess, "run", side_effect=error),
-                contextlib.redirect_stderr(err),
-            ):
-                self.assertIsNone(psi.scrub_queue(5))
-                self.assertIn(message, err.getvalue())
-                self.assertIn("osd.5", err.getvalue())
+
+class StateTest(unittest.TestCase):
+    """--save-state and --load-state on a canned cluster."""
+
+    # Must not appear in a capture.
+    PRIVATE = (
+        "hunter2",
+        "secret-pool",
+        "10.1.2.3",
+        "real-fsid",
+        "real-host",
+        "real-rack",
+    )
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name) / "new" / "capture"
+        self.addCleanup(signal.signal, signal.SIGPIPE, signal.getsignal(signal.SIGPIPE))
+
+    def fake_ceph(self, *args, **_):
+        """Stand in for psi.ceph. osd.6 does not answer."""
+        pool = {"pool": 1, "pool_name": "pool1", "type": 1, "size": 3}
+        pool |= {"erasure_code_profile": "", "flags_names": "nodeep-scrub"}
+        pool |= {"options": {"deep_scrub_interval": 15 * DAY, "pg_num_min": 1}}
+        queued = "queued for scrub"
+        osd_config = {"osd_scrub_cost": "10", "osd_max_scrubs": "3", "osd_x": "hunter2"}
+        config_dump = [
+            ("mgr", "", "mgr/dashboard/PASSWORD", "hunter2"),
+            ("osd", "host:real-host/class:hdd", "osd_max_scrubs", "2"),
+            ("osd", "rack:real-rack", "osd_max_scrubs", "1"),
+            ("osd.5", "", "osd_deep_scrub_interval", "86400.000000"),
+        ]
+        outputs = {
+            "osd dump": OSD_DUMP
+            | {
+                "fsid": "real-fsid",
+                "osds": [{"osd": 5, "public_addr": "10.1.2.3:6800/1"}],
+                "pools": [
+                    pool,
+                    OSD_DUMP["pools"][1] | {"pool_name": "secret-pool"},
+                ],
+            },
+            "pg dump pgs": {
+                "pg_stats": [
+                    make_pg("1.0"),
+                    make_pg("1.1", deep=20, schedule=queued, primary=5),
+                    make_pg("1.2", schedule=queued, primary=5) | {"x": "hunter2"},
+                    make_pg("2.0", schedule=queued, primary=6),
+                    make_pg(
+                        "2.1",
+                        state="active+scrubbing+deep",
+                        schedule="deep scrubbing for 999s",
+                    ),
+                ]
+            },
+            "tell osd.5 dump_scrubs": [make_job("1.1", 1), make_job("1.2", 2)],
+            "config dump": [
+                dict(zip(("section", "mask", "name", "value"), entry, strict=True))
+                for entry in config_dump
+            ],
+            "config get osd": {k: {"value": v} for k, v in osd_config.items()},
+        }
+        if args == ("config", "ls"):
+            return "osd_max_scrubs osd_scrub_sleep osd_x"
+        if args[:2] == ("config", "help"):
+            return json.dumps({"name": args[2], "default": 1, "desc": "?", "min": ""})
+        if args[-2:] != ("-f", "json"):
+            return f"{MGR_CONFIG[args[3]]}\n"  # config get WHO OPTION
+        command = " ".join(args[:-2])
+        if command == "tell osd.6 dump_scrubs":
+            raise SystemExit("ERROR: timed out")
+        return json.dumps(outputs[command])
+
+    def run_main(self, *argv, ceph=None):
+        """Run main() with psi.ceph replaced by ceph, or unusable if None."""
+        out, self.err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                psi, "ceph", ceph or mock.Mock(side_effect=AssertionError)
+            ),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(self.err),
+        ):
+            psi.main(list(map(str, argv)))
+        return out.getvalue()
+
+    def save(self):
+        with mock.patch.object(psi, "datetime", FixedDatetime):
+            return self.run_main("--save-state", self.dir, ceph=self.fake_ceph)
+
+    def test_replay_equals_live_run(self):
+        self.assertEqual(self.save(), "")
+        self.assertIn("5 PGs and the scrub queues of 2 OSDs", self.err.getvalue())
+        for argv in (
+            [],
+            ["--queued"],
+            ["--queued", "--clean", "--timestamps"],
+            ["--pool", "1", "--queued"],
+            ["--config"],
+        ):
+            with self.subTest(argv):
+                with mock.patch.object(psi, "datetime", FixedDatetime):
+                    live = self.run_main(*argv, ceph=self.fake_ceph)
+                # On the real clock: the time of the capture must be used.
+                replayed = self.run_main(*argv, "--load-state", self.dir)
+                for name in ("real-host", "real-rack"):
+                    digest = hashlib.sha256(name.encode()).hexdigest()
+                    live = live.replace(name, f"anon-{digest[:8]}")
+                # Not the padding: the hashed names are longer.
+                self.assertEqual(
+                    [line.split() for line in replayed.splitlines()],
+                    [line.split() for line in live.splitlines()],
+                )
+
+    def test_captures_the_scrub_queues(self):
+        self.save()
+        table = self.run_main("--queued", "--load-state", self.dir)
+        cells = {line.split()[0]: line.split()[-3:] for line in table.splitlines()}
+        self.assertEqual(cells["1.1"], ["5", "2", "2"])
+        self.assertEqual(cells["1.2"], ["5", "2", "1"])
+        self.assertEqual(cells["2.0"], ["6", "?", "?"])
+
+    def test_captures_the_acting_sets(self):
+        self.save()
+        pgs = json.loads((self.dir / "pg_dump_pgs.json").read_text())
+        self.assertIn([5, 101, 102], [pg["acting"] for pg in pgs])
+
+    def test_nothing_private_is_saved(self):
+        self.save()
+        saved = "".join(path.read_text() for path in self.dir.iterdir())
+        for text in self.PRIVATE:
+            self.assertNotIn(text, saved)
+        self.assertIn("class:hdd", saved)
+
+    def test_names_in_config_dump_are_hashed(self):
+        def anonymized(section, mask):
+            entry = {"section": section, "mask": mask, "name": "osd_max_scrubs"}
+            state = {
+                "osd_dump": OSD_DUMP,
+                "config_values": {},
+                "config_dump": [entry | {"value": "1"}],
+                "scrub_options": {},
+                "pg_dump_pgs": [],
+                "captured_at": "",
+                "dump_scrubs": {},
+            }
+            [entry] = psi.anonymize(state)["config_dump"]
+            return entry["section"], entry["mask"]
+
+        for unchanged in (("osd", ""), ("osd.5", ""), ("osd", "class:hdd")):
+            self.assertEqual(anonymized(*unchanged), unchanged)
+        section, mask = anonymized("mgr.real-host.abc", "rack:real-rack")
+        self.assertRegex(section, r"^mgr\.anon-[0-9a-f]{8}$")
+        self.assertRegex(mask, r"^rack:anon-[0-9a-f]{8}$")
+        _, mask = anonymized("osd", "host:real-host/class:hdd")
+        self.assertRegex(mask, r"^host:anon-[0-9a-f]{8}/class:hdd$")
+
+    def test_pools_are_renamed(self):
+        dump = OSD_DUMP | {
+            "pools": [OSD_DUMP["pools"][0] | {"pool_name": "secret-pool"}]
+        }
+
+        def ceph(*args, **kw):
+            if args[:2] == ("osd", "dump"):
+                return json.dumps(dump)
+            return self.fake_ceph(*args, **kw)
+
+        self.run_main("--save-state", self.dir, ceph=ceph)
+        [pool] = json.loads((self.dir / "osd_dump.json").read_text())["pools"]
+        self.assertEqual(pool["pool_name"], "pool1")
+
+    def test_directory_must_be_empty(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "file").touch()
+        with self.assertRaisesRegex(SystemExit, "not empty"):
+            self.run_main("--save-state", self.dir)  # without querying the cluster
+        with self.assertRaisesRegex(SystemExit, "--save-state directory"):
+            self.run_main("--save-state", self.dir / "file")
+
+    def test_failed_query_leaves_no_partial_capture(self):
+        def ceph(*args, **kw):
+            if args[0] == "pg":
+                raise SystemExit("ERROR: failed")
+            return self.fake_ceph(*args, **kw)
+
+        with self.assertRaisesRegex(SystemExit, "failed"):
+            self.run_main("--save-state", self.dir, ceph=ceph)
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_unreadable_capture(self):
+        with self.assertRaisesRegex(SystemExit, "cannot read --load-state capture"):
+            self.run_main("--load-state", self.dir)
+        self.save()
+        (self.dir / "pg_dump_pgs.json").write_text("[{")
+        with self.assertRaisesRegex(SystemExit, "pg_dump_pgs.json"):
+            self.run_main("--load-state", self.dir)
+
+    def test_save_state_rejects_other_options(self):
+        for argv in (
+            ["--queued"],
+            ["--pool", "1"],
+            ["--config"],
+            ["--load-state", "x"],
+        ):
+            with self.subTest(argv), self.assertRaises(SystemExit):
+                self.run_main("--save-state", self.dir, *argv)
+            self.assertIn("cannot be combined", self.err.getvalue())
+            self.assertFalse(self.dir.exists())
+
+
+class CaptureTest(unittest.TestCase):
+    """Replay of a Ceph 17.2.5 cluster with 217 overdue deep scrubs, mostly in one pool."""
+
+    CAPTURE = TEST_DATA / "pg-scrub-info-ceph1-deep-scrubs-overdue"
+
+    def replay(self, *argv):
+        """Return the printed lines."""
+        self.addCleanup(signal.signal, signal.SIGPIPE, signal.getsignal(signal.SIGPIPE))
+        out = io.StringIO()
+        with (
+            mock.patch.object(psi, "ceph", side_effect=AssertionError),
+            contextlib.redirect_stdout(out),
+        ):
+            psi.main([*argv, "--load-state", str(self.CAPTURE)])
+        return out.getvalue().splitlines()
+
+    def statuses(self, *argv):
+        """Return the number of PGs by STATUS."""
+        header, *lines = self.replay(*argv)
+        start = header.index("STATUS")
+        return Counter(line[start:].split()[0] for line in lines)
+
+    def test_statuses(self):
+        running_or_due = {
+            "deep-early": 54,
+            "deep-late": 21,
+            "due-deep": 217,
+            "shallow": 5,
+        }
+        self.assertEqual(self.statuses(), running_or_due)
+        self.assertEqual(self.statuses("--queued"), running_or_due | {"queued": 386})
+        self.assertEqual(self.statuses("--queued", "--clean").total(), 7238)
+
+    def test_scrub_queues(self):
+        _, *lines = self.replay("--queued")
+        cells = {line.split()[0]: line.split()[-4:] for line in lines}
+        self.assertEqual(cells["18.1a"], ["queued", "492", "5", "2"])
+        self.assertEqual(cells["18.4a"], ["queued", "222", "4", "1"])
+        # All asked OSDs answered; each queue has a first PG.
+        queued = [c for c in cells.values() if c[0] == "queued"]
+        self.assertEqual(len({c[1] for c in queued}), sum(c[3] == "1" for c in queued))
+
+    def test_acting_sets_explain_the_queue(self):
+        """Every queued PG has an OSD whose osd_max_scrubs (3) slots are all in use."""
+        pgs = json.loads((self.CAPTURE / "pg_dump_pgs.json").read_text())
+        slots = Counter(
+            osd for pg in pgs if psi.scrub_elapsed(pg) for osd in pg["acting"]
+        )
+        full = {osd for osd, used in slots.items() if used == 3}
+        self.assertEqual((max(slots.values()), len(full)), (3, 130))
+        queued = [
+            pg
+            for pg in pgs
+            if pg["scrub_schedule"].startswith("queued")
+            and "scrubbing" not in pg["state"]
+        ]
+        self.assertEqual(len(queued), 603)
+        self.assertTrue(all(full & set(pg["acting"]) for pg in queued))
+
+    def test_config(self):
+        lines = [line.split() for line in self.replay("--config")]
+        self.assertIn(["osd_max_scrubs", "3", "1"], [line[:3] for line in lines])
+        self.assertIn(
+            ["osd_deep_scrub_interval", "17d12h", "7d0h"], [line[:3] for line in lines]
+        )
 
 
 if __name__ == "__main__":

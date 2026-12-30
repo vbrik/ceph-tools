@@ -144,6 +144,8 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   primary OSD. `--pool` restricts to one pool, `--timestamps` adds dates.
   `--config` instead explains the cluster's scrub configuration: schedule,
   limits, health warning thresholds, flags, and pool and OSD overrides.
+  `--save-state DIR` captures the cluster state, anonymized, and
+  `--load-state DIR` replays it without a cluster, with any other option.
   [docs/terms.md](docs/terms.md#scrubbing) defines the statuses and warnings.
 - **`scrub-all-pgs-that-need-it-bad-dontuse.py`**: Do not use. Runs
   `ceph tell osd.N scrub`/`deep_scrub` on every PG that is behind on
@@ -214,7 +216,7 @@ credentials.
 ## Tests
 
 No test needs a cluster; many replay anonymized cluster captures from
-`tests/backfillctl/test-data/`. The tests import `backfillctl` from `src/`,
+`tests/*/test-data/`. The tests import `backfillctl` from `src/`,
 so they need no install; one test of the installed `backfillctl` command
 is skipped without one. Run each group separately (`pytest` also works):
 

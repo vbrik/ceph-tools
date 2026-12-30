@@ -56,18 +56,28 @@ a PG is passed over while another of its OSDs has no free scrub slot.
 other scrub option that is set for the OSDs, and what is set for single pools, daemons,
 hosts or device classes. DEFAULT is blank if VALUE is the default. Options set in
 ceph.conf or with 'ceph tell' are not seen.
+
+--save-state captures what all other options need, including the scrub queues of the
+primaries of all queued PGs, for --load-state. Ages, due dates and NEXT SCRUB are then
+relative to the time of the capture. The capture also has the PGs' acting sets, which show
+what scrub slots are in use. It is safe to share: only fields relevant to scrubs are
+saved, pools are renamed to pool<ID>, and names of hosts and daemons are hashed. Names of
+erasure code profiles are kept.
 """
 
 import argparse
+import hashlib
 import json
 import re
 import signal
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 HEADER = (
     "PGID",
@@ -121,12 +131,43 @@ SCRUB_FLAGS = {
     "nodeep-scrub": "Stops scheduled deep scrubs",
 }
 POOL_INTERVALS = ("scrub_min_interval", "scrub_max_interval", "deep_scrub_interval")
+SCRUB_OPTION = re.compile("(osd|mon_warn)_.*scrub")
 WEEK_DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 
 POOL_TYPE_ERASURE = 3
 QUEUED = "queued"
 PARALLEL_TELLS = 16
 TELL_TIMEOUT = 30  # seconds
+
+# The only fields --save-state keeps: those this tool reads, and "acting".
+KEPT_POOL_KEYS = (
+    "pool",
+    "pool_name",
+    "type",
+    "size",
+    "erasure_code_profile",
+    "flags_names",
+    "options",
+)
+KEPT_POOL_OPTIONS = (*POOL_INTERVALS, "scrub_priority")
+KEPT_PG_KEYS = (
+    "pgid",
+    "state",
+    "acting_primary",
+    # Not read yet. Each running scrub takes a slot on all acting OSDs, so this tells
+    # which OSDs have no free slot, and which PGs hold the slots a queued PG waits for.
+    "acting",
+    "last_fresh",
+    "last_scrub_stamp",
+    "last_deep_scrub_stamp",
+    "scrub_schedule",
+    "objects_scrubbed",
+    "stat_sum",
+)
+KEPT_STAT_SUM_KEYS = ("num_bytes", "num_omap_bytes", "num_objects")
+KEPT_OPTION_KEYS = ("value", "default", "desc")
+KEPT_CONFIG_DUMP_KEYS = ("section", "mask", "name", "value")
+KEPT_SCRUB_JOB_KEYS = ("pgid", "sched_time", "orig_sched_time")
 
 
 def ceph(*args: str, timeout: float | None = None) -> str:
@@ -142,6 +183,11 @@ def ceph(*args: str, timeout: float | None = None) -> str:
         sys.exit(f"ERROR: '{' '.join(cmd)}' failed: {e.stderr.strip()}")
     except subprocess.TimeoutExpired:
         sys.exit(f"ERROR: '{' '.join(cmd)}' timed out")
+
+
+def ceph_json(*args: str, timeout: float | None = None) -> Any:
+    """Return the parsed JSON output of a ceph command. Exit as ceph() does."""
+    return json.loads(ceph(*args, "-f", "json", timeout=timeout))
 
 
 def parse_stamp(stamp: str) -> datetime | None:
@@ -434,18 +480,29 @@ def build_rows(
     return [row for _, row in sorted(rows.items())]
 
 
-def scrub_queue(osd: int) -> list[str] | None:
-    """Return the IDs of the PGs an OSD schedules scrubs of, in the order it tries them.
+def query_scrubs(osds: Iterable[int]) -> dict[str, list[dict] | None]:
+    """Return the output of dump_scrubs, by OSD ID. None if the OSD does not answer.
 
-    These include PGs being scrubbed or not due yet. None if the OSD does not answer.
+    The keys are strings, as in a --save-state capture.
     """
-    try:
-        output = ceph(
-            "tell", f"osd.{osd}", "dump_scrubs", "-f", "json", timeout=TELL_TIMEOUT
-        )
-    except SystemExit as e:  # one bad OSD must not cost the whole table
-        print(e, file=sys.stderr)
-        return None
+
+    def query(osd: int) -> list[dict] | None:
+        try:
+            return ceph_json("tell", f"osd.{osd}", "dump_scrubs", timeout=TELL_TIMEOUT)
+        except SystemExit as e:  # one bad OSD must not cost the whole table
+            print(e, file=sys.stderr)
+            return None
+
+    osds = list(osds)
+    with ThreadPoolExecutor(PARALLEL_TELLS) as pool:
+        return dict(zip(map(str, osds), pool.map(query, osds), strict=True))
+
+
+def scrub_queue(jobs: list[dict]) -> list[str]:
+    """Return the IDs of the PGs in an OSD's dump_scrubs, in the order it tries them.
+
+    These include PGs being scrubbed or not due yet.
+    """
 
     def scheduled(job: dict) -> datetime:
         # Ceph 19 and later: sched_time includes delays that do not affect the order.
@@ -454,31 +511,40 @@ def scrub_queue(osd: int) -> list[str] | None:
         return when or datetime.min.replace(tzinfo=UTC)
 
     # EC PGs have a shard suffix: 2.3a3s0. Ceph 20 may list a PG twice: the first counts.
-    jobs = sorted(json.loads(output), key=scheduled)
+    jobs = sorted(jobs, key=scheduled)
     return list(dict.fromkeys(job["pgid"].partition("s")[0] for job in jobs))
 
 
-def queue_cells(
-    pgs: list[dict], now: datetime, shown: set[str]
-) -> dict[str, list[str]]:
-    """Return the QUEUE_HEADER cells of queued PGs, by PG ID.
-
-    Only the primaries of PGs in shown are asked for their queues. PGs that left the
-    queue since pgs was dumped are omitted.
-    """
+def queued_by_primary(pgs: list[dict], now: datetime) -> dict[int, set[str]]:
+    """Return the IDs of the queued PGs, by primary OSD."""
     queued = defaultdict(set)
     for pg in pgs:
         if next_scrub(pg, now) == QUEUED:
             queued[pg["acting_primary"]].add(pg["pgid"])
+    return queued
+
+
+def queue_cells(
+    pgs: list[dict],
+    now: datetime,
+    shown: set[str],
+    get_scrubs: Callable[[Iterable[int]], dict[str, list[dict] | None]],
+) -> dict[str, list[str]]:
+    """Return the QUEUE_HEADER cells of queued PGs, by PG ID.
+
+    get_scrubs is query_scrubs or a substitute. It is asked only for the primaries of
+    PGs in shown. PGs that left the queue since pgs was dumped are omitted.
+    """
+    queued = queued_by_primary(pgs, now)
     primaries = [osd for osd, pgids in queued.items() if pgids & shown]
-    with ThreadPoolExecutor(PARALLEL_TELLS) as pool:
-        queues = list(pool.map(scrub_queue, primaries))
+    scrubs = get_scrubs(primaries)
     cells = {}
-    for osd, queue in zip(primaries, queues, strict=True):
-        if queue is None:
+    for osd in primaries:
+        jobs = scrubs.get(str(osd))
+        if jobs is None:
             cells |= {pgid: [str(osd), "?", "?"] for pgid in queued[osd]}
             continue
-        waiting = [pgid for pgid in queue if pgid in queued[osd]]
+        waiting = [pgid for pgid in scrub_queue(jobs) if pgid in queued[osd]]
         for position, pgid in enumerate(waiting, 1):
             cells[pgid] = [str(osd), str(len(waiting)), str(position)]
     return cells
@@ -614,7 +680,7 @@ def query_scrub_options() -> dict[str, dict]:
     Covers the options in CONFIG_SECTIONS that this Ceph version has, the other scrub
     options that are set for the OSDs, and the health warning ratios (without "value").
     """
-    osd_config = json.loads(ceph("config", "get", "osd", "-f", "json"))
+    osd_config = ceph_json("config", "get", "osd")
     known = set(ceph("config", "ls").split())
     names = [
         name
@@ -627,9 +693,7 @@ def query_scrub_options() -> dict[str, dict]:
     names += [ratio_option for *_, ratio_option in WARNING_CHECKS]
     names = list(dict.fromkeys(names))
     with ThreadPoolExecutor(PARALLEL_TELLS) as pool:
-        infos = pool.map(
-            lambda name: json.loads(ceph("config", "help", name, "-f", "json")), names
-        )
+        infos = pool.map(lambda name: ceph_json("config", "help", name), names)
         options = {info["name"]: info for info in infos}
     for name, option in options.items():
         if not name.startswith("mon_"):
@@ -719,13 +783,146 @@ def config_rows(
     partial = []
     for entry in config_dump:
         name, section, mask = entry["name"], entry["section"], entry["mask"]
-        if re.match("(osd|mon_warn)_.*scrub", name) and (mask or "." in section):
+        if SCRUB_OPTION.match(name) and (mask or "." in section):
             target = f"{section} {mask}".rstrip()
             value = formatters.get(name, str)(entry["value"])
             meaning = "Overrides the value above for these daemons"
             partial.append([f"{target}: {name}", value, "", meaning])
     add_section("SINGLE DAEMONS, HOSTS OR DEVICE CLASSES", partial)
     return rows
+
+
+def query_config_values() -> dict[str, dict[str, float]]:
+    """Return the options in WARNING_CHECKS: the OSDs' intervals, and all of the mgr's."""
+    # shortcut: ignores options set for single daemons or in ceph.conf, query the
+    # daemons ('ceph config show') if a cluster has those.
+    intervals = [interval_option for *_, interval_option, _ in WARNING_CHECKS]
+    ratios = [ratio_option for *_, ratio_option in WARNING_CHECKS]
+    return {
+        who: {option: float(ceph("config", "get", who, option)) for option in options}
+        for who, options in (("osd", intervals), ("mgr", intervals + ratios))
+    }
+
+
+# The cluster state: file name in a --save-state capture (without .json), and query. A
+# capture also has dump_scrubs: the result of query_scrubs for all primaries of queued PGs.
+QUERIES: dict[str, Callable[[], Any]] = {
+    "osd_dump": lambda: ceph_json("osd", "dump"),
+    "config_values": query_config_values,
+    "config_dump": lambda: ceph_json("config", "dump"),
+    "scrub_options": query_scrub_options,
+    "pg_dump_pgs": lambda: ceph_json("pg", "dump", "pgs")["pg_stats"],
+    # After pg_dump_pgs, which it is compared with.
+    "captured_at": lambda: datetime.now(UTC).isoformat(),
+}
+
+
+def get_state(key: str, load_dir: Path | None) -> Any:
+    """Return an item of the cluster state from a capture, or live if load_dir is None."""
+    if load_dir is None:
+        return QUERIES[key]()
+    path = load_dir / f"{key}.json"
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        sys.exit(f"ERROR: cannot read --load-state capture: {path}: {e}")
+
+
+def pick(entry: dict, keys: Iterable[str]) -> dict:
+    """Return the entry with only these keys, as far as it has them."""
+    return {key: entry[key] for key in keys if key in entry}
+
+
+def anonymize(state: dict[str, Any]) -> dict[str, Any]:
+    """Return the state with only the KEPT_* fields, without identifying names.
+
+    The rest must not be saved: 'ceph config dump' contains passwords and keys.
+    """
+
+    def fake(name: str) -> str:
+        return "anon-" + hashlib.sha256(name.encode()).hexdigest()[:8]
+
+    def fake_section(section: str) -> str:
+        """Hash the daemon name in 'mgr.host1', but keep 'osd.5'."""
+        kind, dot, name = section.partition(".")
+        return section if not dot or name.isdigit() else f"{kind}.{fake(name)}"
+
+    def fake_mask(mask: str) -> str:
+        """Hash the CRUSH name in 'host:host1/class:hdd'."""
+        return re.sub(
+            r"(?<![^/])(?!class:)([^:/]+):([^/]+)",
+            lambda match: f"{match[1]}:{fake(match[2])}",
+            mask,
+        )
+
+    osd_dump = state["osd_dump"]
+    return {
+        "osd_dump": {
+            "flags_set": osd_dump["flags_set"],
+            "erasure_code_profiles": {
+                name: pick(profile, ["k"])
+                for name, profile in osd_dump["erasure_code_profiles"].items()
+            },
+            "pools": [
+                pick(pool, KEPT_POOL_KEYS)
+                | {
+                    "pool_name": f"pool{pool['pool']}",
+                    "options": pick(pool["options"], KEPT_POOL_OPTIONS),
+                }
+                for pool in osd_dump["pools"]
+            ],
+        },
+        "config_values": state["config_values"],
+        "config_dump": [
+            pick(entry, KEPT_CONFIG_DUMP_KEYS)
+            | {
+                "section": fake_section(entry["section"]),
+                "mask": fake_mask(entry["mask"]),
+            }
+            for entry in state["config_dump"]
+            if SCRUB_OPTION.match(entry["name"])
+        ],
+        "scrub_options": {
+            name: pick(option, KEPT_OPTION_KEYS)
+            for name, option in state["scrub_options"].items()
+        },
+        "pg_dump_pgs": [
+            pick(pg, KEPT_PG_KEYS)
+            | {"stat_sum": pick(pg["stat_sum"], KEPT_STAT_SUM_KEYS)}
+            for pg in state["pg_dump_pgs"]
+        ],
+        "captured_at": state["captured_at"],
+        "dump_scrubs": {
+            osd: jobs and [pick(job, KEPT_SCRUB_JOB_KEYS) for job in jobs]
+            for osd, jobs in state["dump_scrubs"].items()
+        },
+    }
+
+
+def save_state(save_dir: Path) -> None:
+    """Write the live cluster's state, anonymized, to save_dir, for --load-state.
+
+    save_dir is created if missing. Exit if it is not empty or a query fails; nothing is
+    written then.
+    """
+    try:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        if any(save_dir.iterdir()):
+            sys.exit(f"ERROR: directory is not empty: {save_dir}")
+    except OSError as e:
+        sys.exit(f"ERROR: --save-state directory: {e}")
+    state = {key: query() for key, query in QUERIES.items()}
+    now = datetime.fromisoformat(state["captured_at"])
+    pgs = state["pg_dump_pgs"]
+    state["dump_scrubs"] = query_scrubs(queued_by_primary(pgs, now))
+    for key, item in anonymize(state).items():
+        text = json.dumps(item, separators=(",", ":"))
+        (save_dir / f"{key}.json").write_text(text)
+    print(
+        f"Saved {len(pgs)} PGs and the scrub queues of {len(state['dump_scrubs'])} OSDs "
+        f"to {save_dir}.",
+        file=sys.stderr,
+    )
 
 
 def format_table(
@@ -766,41 +963,56 @@ def main(argv: list[str] | None = None) -> None:
         "--config",
         action="store_true",
         help="print the cluster's scrub configuration instead of the table "
-        "(not with other options)",
+        "(not with the options above)",
+    )
+    parser.add_argument(
+        "--save-state",
+        metavar="DIR",
+        type=Path,
+        help="save the cluster state, anonymized, to DIR (created if missing, must be "
+        "empty) for --load-state, and exit (not with other options)",
+    )
+    parser.add_argument(
+        "--load-state",
+        metavar="DIR",
+        type=Path,
+        help="read the cluster state from a --save-state capture instead of the live "
+        "cluster; pools are named pool<ID>",
     )
     args = parser.parse_args(argv)
-    if args.config and (args.pool or args.queued or args.clean or args.timestamps):
-        parser.error("--config cannot be combined with other options")
+    table_options = args.pool or args.queued or args.clean or args.timestamps
+    if args.save_state and (table_options or args.config or args.load_state):
+        parser.error("--save-state cannot be combined with other options")
+    if args.config and table_options:
+        parser.error("--config cannot be combined with table options")
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # no traceback when piped to head
 
-    osd_dump = json.loads(ceph("osd", "dump", "-f", "json"))
+    if args.save_state:
+        save_state(args.save_state)
+        return
+    load_dir = args.load_state
+    osd_dump = get_state("osd_dump", load_dir)
     pool_id = find_pool(osd_dump["pools"], args.pool) if args.pool else None
-    # shortcut: ignores options set for single daemons or in ceph.conf, query the
-    # daemons ('ceph config show') if a cluster has those.
-    scrub_interval = float(ceph("config", "get", "osd", "osd_scrub_max_interval"))
-    deep_interval = float(ceph("config", "get", "osd", "osd_deep_scrub_interval"))
-    mgr_config = {
-        option: float(ceph("config", "get", "mgr", option))
-        for *_, interval_option, ratio_option in WARNING_CHECKS
-        for option in (interval_option, ratio_option)
-    }
+    config_values = get_state("config_values", load_dir)
+    osd_config, mgr_config = config_values["osd"], config_values["mgr"]
     if args.config:
-        config_dump = json.loads(ceph("config", "dump", "-f", "json"))
-        rows = config_rows(osd_dump, query_scrub_options(), config_dump, mgr_config)
+        config_dump = get_state("config_dump", load_dir)
+        options = get_state("scrub_options", load_dir)
+        rows = config_rows(osd_dump, options, config_dump, mgr_config)
         print(format_table(CONFIG_HEADER, rows, args.timestamps))
         return
-    pgs = json.loads(ceph("pg", "dump", "pgs", "-f", "json"))["pg_stats"]
+    pgs = get_state("pg_dump_pgs", load_dir)
+    now = datetime.fromisoformat(get_state("captured_at", load_dir))
 
     hidden = {
         s for s, shown in ((QUEUED, args.queued), ("clean", args.clean)) if not shown
     }
-    now = datetime.now(UTC)
     rows = build_rows(
         pgs,
         osd_dump,
         now,
-        scrub_interval,
-        deep_interval,
+        osd_config["osd_scrub_max_interval"],
+        osd_config["osd_deep_scrub_interval"],
         mgr_config,
         hidden=hidden,
         pool_id=pool_id,
@@ -808,7 +1020,11 @@ def main(argv: list[str] | None = None) -> None:
     header = HEADER
     if args.queued:
         header += QUEUE_HEADER
-        cells = queue_cells(pgs, now, {row[0] for row in rows})
+        get_scrubs = query_scrubs
+        if load_dir:
+            scrubs = get_state("dump_scrubs", load_dir)
+            get_scrubs = lambda _: scrubs
+        cells = queue_cells(pgs, now, {row[0] for row in rows}, get_scrubs)
         rows = [row + cells.get(row[0], ["-"] * len(QUEUE_HEADER)) for row in rows]
     print(format_table(header, rows, args.timestamps))
 
