@@ -7,11 +7,13 @@ STATUS is the first of these that applies:
   blocked       scrub in progress, but stuck on a locked object (Ceph 18 and later)
   shallow       shallow scrub in progress, started before its due date
   shallow-late  shallow scrub in progress, started on or after its due date
+  deep          deep scrub in progress, started on or after its due date (as
+                regular ones do)
   deep-early    deep scrub in progress, started before its due date
-  deep-late     deep scrub in progress, started on or after its due date
   due-deep      deep scrub overdue
-  due-scrub     shallow scrub overdue
-  queued        not overdue, but in Ceph's scrub queue: its scheduled time passed
+  due-shallow   shallow scrub overdue
+  queued        not overdue, but the scheduled time of its next scrub passed: its
+                primary OSD has yet to start it
   clean         none of the above
 
 queued and clean PGs are listed only with --queued and --clean, or if they have a
@@ -43,11 +45,12 @@ scrubbed per second on average since the start. All these and ELAPSED are "-" un
 a scrub is running, and while a starting scrub is still reserving its OSDs or a scrub
 is blocked.
 
-NEXT SCRUB is "-" while a scrub is running or if none is scheduled. Ceph does not
-report the scheduled time of queued PGs.
+NEXT SCRUB is the time until the next scheduled scrub, "pending" if that time has
+passed (whether or not the PG is overdue; Ceph does not report since when), and "-"
+while a scrub is running or if none is scheduled.
 
---queued also adds the PG's PRIMARY OSD, the QUEUE SIZE (number of queued PGs of that
-OSD, listed or not) and the PG's QUEUE POS. All are "-" unless NEXT SCRUB is "queued",
+--queued also adds the PG's PRIMARY OSD, the QUEUE SIZE (number of pending PGs of that
+OSD, listed or not) and the PG's QUEUE POS. All are "-" unless NEXT SCRUB is "pending",
 and "?" if the OSD did not answer. The primary tries its PGs in queue order: requested
 scrubs first, then by scheduled time. Position 1 is not necessarily the next to start:
 a PG is passed over while another of its OSDs has no free scrub slot.
@@ -58,7 +61,7 @@ hosts or device classes. DEFAULT is blank if VALUE is the default. Options set i
 ceph.conf or with 'ceph tell' are not seen.
 
 --save-state captures what all other options need, including the scrub queues of the
-primaries of all queued PGs, for --load-state. Ages, due dates and NEXT SCRUB are then
+primaries of all pending PGs, for --load-state. Ages, due dates and NEXT SCRUB are then
 relative to the time of the capture. The capture also has the PGs' acting sets, which show
 what scrub slots are in use. It is safe to share: only fields relevant to scrubs are
 saved, pools are renamed to pool<ID>, and names of hosts and daemons are hashed. Names of
@@ -85,6 +88,8 @@ HEADER = (
     "SIZE",
     "OBJECTS",
     "STATUS",
+    "NEXT SCRUB DATE",
+    "NEXT SCRUB",
     "WARNING",
     "PROGRESS",
     "ELAPSED",
@@ -97,8 +102,6 @@ HEADER = (
     "LAST DEEP",
     "DEEP AGE",
     "DEEP PAST DUE",
-    "NEXT SCRUB DATE",
-    "NEXT SCRUB",
 )
 QUEUE_HEADER = ("PRIMARY", "QUEUE SIZE", "QUEUE POS")  # only with --queued
 DATE_COLUMNS = {"LAST SCRUB", "LAST DEEP", "NEXT SCRUB DATE"}  # only with --timestamps
@@ -135,7 +138,7 @@ SCRUB_OPTION = re.compile("(osd|mon_warn)_.*scrub")
 WEEK_DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 
 POOL_TYPE_ERASURE = 3
-QUEUED = "queued"
+PENDING = "pending"  # NEXT SCRUB cell
 PARALLEL_TELLS = 16
 TELL_TIMEOUT = 30  # seconds
 
@@ -155,7 +158,7 @@ KEPT_PG_KEYS = (
     "state",
     "acting_primary",
     # Not read yet. Each running scrub takes a slot on all acting OSDs, so this tells
-    # which OSDs have no free slot, and which PGs hold the slots a queued PG waits for.
+    # which OSDs have no free slot, and which PGs hold the slots a pending PG waits for.
     "acting",
     "last_fresh",
     "last_scrub_stamp",
@@ -217,7 +220,7 @@ def scrub_start(pg: dict) -> datetime:
 
 
 def next_scrub(pg: dict, now: datetime) -> datetime | str | None:
-    """Return when the next scrub is scheduled, or QUEUED if that time has passed.
+    """Return when the next scrub is scheduled, or PENDING if that time has passed.
 
     None if a scrub is running or none is scheduled.
     """
@@ -226,13 +229,13 @@ def next_scrub(pg: dict, now: datetime) -> datetime | str | None:
         return None
     schedule = pg["scrub_schedule"]
     if schedule.startswith("queued"):
-        return QUEUED
+        return PENDING
     _, scheduled, stamp = schedule.partition(" scheduled @ ")
     if not scheduled:
         return None
     # Never-set and past times: Ceph reports the PG as queued at its next update.
     when = parse_stamp(stamp)
-    return when if when and when > now else QUEUED
+    return when if when and when > now else PENDING
 
 
 def pg_status(
@@ -248,14 +251,14 @@ def pg_status(
         start = scrub_start(pg)
         if "deep" in state:
             late = is_due(last_deep, deep_interval, start)
-            return "deep-late" if late else "deep-early"
+            return "deep" if late else "deep-early"
         late = is_due(last_scrub, scrub_interval, start)
         return "shallow-late" if late else "shallow"
     if is_due(last_deep, deep_interval, now):
         return "due-deep"
     if is_due(last_scrub, scrub_interval, now):
-        return "due-scrub"
-    return QUEUED if next_scrub(pg, now) == QUEUED else "clean"
+        return "due-shallow"
+    return "queued" if next_scrub(pg, now) == PENDING else "clean"
 
 
 def pg_warning(
@@ -425,6 +428,8 @@ def pg_row(
         fmt_size(size),
         fmt_count(pg["stat_sum"]["num_objects"]),
         pg_status(pg, now, scrub_interval, deep_interval),
+        fmt_date(upcoming) if has_date else "-",
+        fmt_duration(upcoming - now) if has_date else upcoming or "-",
         pg_warning(pg, pool, now, mgr_config),
         *progress_cells(pg, pool, size),
         fmt_date(last_scrub),
@@ -433,8 +438,6 @@ def pg_row(
         fmt_date(last_deep),
         fmt_duration(now - last_deep) if last_deep else "-",
         fmt_past_due(last_deep, deep_interval, now),
-        fmt_date(upcoming) if has_date else "-",
-        fmt_duration(upcoming - now) if has_date else upcoming or "-",
     ]
 
 
@@ -515,13 +518,13 @@ def scrub_queue(jobs: list[dict]) -> list[str]:
     return list(dict.fromkeys(job["pgid"].partition("s")[0] for job in jobs))
 
 
-def queued_by_primary(pgs: list[dict], now: datetime) -> dict[int, set[str]]:
-    """Return the IDs of the queued PGs, by primary OSD."""
-    queued = defaultdict(set)
+def pending_by_primary(pgs: list[dict], now: datetime) -> dict[int, set[str]]:
+    """Return the IDs of the PGs whose next scrub is pending, by primary OSD."""
+    pending = defaultdict(set)
     for pg in pgs:
-        if next_scrub(pg, now) == QUEUED:
-            queued[pg["acting_primary"]].add(pg["pgid"])
-    return queued
+        if next_scrub(pg, now) == PENDING:
+            pending[pg["acting_primary"]].add(pg["pgid"])
+    return pending
 
 
 def queue_cells(
@@ -530,21 +533,21 @@ def queue_cells(
     shown: set[str],
     get_scrubs: Callable[[Iterable[int]], dict[str, list[dict] | None]],
 ) -> dict[str, list[str]]:
-    """Return the QUEUE_HEADER cells of queued PGs, by PG ID.
+    """Return the QUEUE_HEADER cells of pending PGs, by PG ID.
 
     get_scrubs is query_scrubs or a substitute. It is asked only for the primaries of
     PGs in shown. PGs that left the queue since pgs was dumped are omitted.
     """
-    queued = queued_by_primary(pgs, now)
-    primaries = [osd for osd, pgids in queued.items() if pgids & shown]
+    pending = pending_by_primary(pgs, now)
+    primaries = [osd for osd, pgids in pending.items() if pgids & shown]
     scrubs = get_scrubs(primaries)
     cells = {}
     for osd in primaries:
         jobs = scrubs.get(str(osd))
         if jobs is None:
-            cells |= {pgid: [str(osd), "?", "?"] for pgid in queued[osd]}
+            cells |= {pgid: [str(osd), "?", "?"] for pgid in pending[osd]}
             continue
-        waiting = [pgid for pgid in scrub_queue(jobs) if pgid in queued[osd]]
+        waiting = [pgid for pgid in scrub_queue(jobs) if pgid in pending[osd]]
         for position, pgid in enumerate(waiting, 1):
             cells[pgid] = [str(osd), str(len(waiting)), str(position)]
     return cells
@@ -805,7 +808,7 @@ def query_config_values() -> dict[str, dict[str, float]]:
 
 
 # The cluster state: file name in a --save-state capture (without .json), and query. A
-# capture also has dump_scrubs: the result of query_scrubs for all primaries of queued PGs.
+# capture also has dump_scrubs: the result of query_scrubs for all primaries of pending PGs.
 QUERIES: dict[str, Callable[[], Any]] = {
     "osd_dump": lambda: ceph_json("osd", "dump"),
     "config_values": query_config_values,
@@ -914,7 +917,7 @@ def save_state(save_dir: Path) -> None:
     state = {key: query() for key, query in QUERIES.items()}
     now = datetime.fromisoformat(state["captured_at"])
     pgs = state["pg_dump_pgs"]
-    state["dump_scrubs"] = query_scrubs(queued_by_primary(pgs, now))
+    state["dump_scrubs"] = query_scrubs(pending_by_primary(pgs, now))
     for key, item in anonymize(state).items():
         text = json.dumps(item, separators=(",", ":"))
         (save_dir / f"{key}.json").write_text(text)
@@ -953,7 +956,7 @@ def main(argv: list[str] | None = None) -> None:
         "--queued",
         action="store_true",
         help="also show queued PGs; add primary OSD, size of its scrub queue and "
-        "position in it (queries the primaries of listed queued PGs)",
+        "position in it (queries the primaries of listed pending PGs)",
     )
     parser.add_argument("--clean", action="store_true", help="also show clean PGs")
     parser.add_argument(
@@ -1005,7 +1008,7 @@ def main(argv: list[str] | None = None) -> None:
     now = datetime.fromisoformat(get_state("captured_at", load_dir))
 
     hidden = {
-        s for s, shown in ((QUEUED, args.queued), ("clean", args.clean)) if not shown
+        s for s, shown in (("queued", args.queued), ("clean", args.clean)) if not shown
     }
     rows = build_rows(
         pgs,

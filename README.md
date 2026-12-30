@@ -143,7 +143,7 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   are, whether the PG triggers `PG_NOT_SCRUBBED` or `PG_NOT_DEEP_SCRUBBED`,
   time of the next scrub, and the shard size and object count that
   determine how long it takes. `--queued` and `--clean` add the other PGs,
-  `--queued` also the position of each queued PG in the scrub queue of its
+  `--queued` also the position of each pending PG in the scrub queue of its
   primary OSD. `--pool` restricts to one pool, `--timestamps` adds dates.
   `--config` instead explains the cluster's scrub configuration: schedule,
   limits, health warning thresholds, flags, and pool and OSD overrides.

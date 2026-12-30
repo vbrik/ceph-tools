@@ -117,21 +117,21 @@ class StatusTest(unittest.TestCase):
         self.check("queued", schedule="queued for scrub")
         self.check("queued", schedule="queued for deep scrub")  # user-requested
 
-    def test_past_scheduled_time_is_queued(self):
+    def test_queued_if_scheduled_time_passed(self):
         self.check("queued", schedule=f"periodic scrub scheduled @ {stamp(0.01)}")
 
     def test_due_on_the_due_date(self):
         self.check("clean", scrub=6.99, deep=13.99)
-        self.check("due-scrub", scrub=7, deep=13.99)
+        self.check("due-shallow", scrub=7, deep=13.99)
         self.check("due-deep", scrub=1, deep=14)
 
-    def test_due_takes_precedence_over_queued_and_deep_over_scrub(self):
-        self.check("due-scrub", scrub=8, deep=8, schedule="queued for scrub")
+    def test_due_takes_precedence_over_queued_and_deep_over_shallow(self):
+        self.check("due-shallow", scrub=8, deep=8, schedule="queued for scrub")
         self.check("due-deep", scrub=20, deep=20, schedule="queued for deep scrub")
 
     def test_never_scrubbed_is_due(self):
         self.check("due-deep", scrub=NEVER, deep=NEVER)
-        self.check("due-scrub", scrub=NEVER)
+        self.check("due-shallow", scrub=NEVER)
 
     def test_shallow(self):
         state = "active+clean+scrubbing"
@@ -145,8 +145,8 @@ class StatusTest(unittest.TestCase):
         state = "active+clean+scrubbing+deep"
         day_long = f"deep scrubbing for {DAY}s"
         self.check("deep-early", state=state, schedule=day_long, scrub=9, deep=14.99)
-        self.check("deep-late", state=state, schedule=day_long, scrub=1, deep=15)
-        self.check("deep-late", state=state, schedule=day_long, deep=NEVER)
+        self.check("deep", state=state, schedule=day_long, scrub=1, deep=15)
+        self.check("deep", state=state, schedule=day_long, deep=NEVER)
 
     def test_blocked(self):
         blocked = "Blocked! locked objects (for 60s)"
@@ -157,7 +157,7 @@ class StatusTest(unittest.TestCase):
         state = "active+clean+scrubbing+deep"
         queued = "queued for deep scrub"
         self.check("deep-early", state=state, schedule=queued, deep=13.99)
-        self.check("deep-late", state=state, schedule=queued, deep=14)
+        self.check("deep", state=state, schedule=queued, deep=14)
 
 
 class RowsTest(unittest.TestCase):
@@ -279,7 +279,7 @@ class RowsTest(unittest.TestCase):
             return row["NEXT SCRUB"], row["NEXT SCRUB DATE"] != "-"
 
         self.assertEqual(upcoming(), ("1d12h", True))
-        self.assertEqual(upcoming(schedule="queued for scrub"), ("queued", False))
+        self.assertEqual(upcoming(schedule="queued for scrub"), ("pending", False))
         self.assertEqual(upcoming(schedule="no scrub is scheduled"), ("-", False))
         running = {"state": "active+scrubbing", "schedule": "queued for scrub"}
         self.assertEqual(upcoming(**running), ("-", False))
@@ -293,7 +293,9 @@ class RowsTest(unittest.TestCase):
             return row["STATUS"]
 
         self.assertEqual(status({"deep_scrub_interval": 30 * DAY}, deep=20), "clean")
-        self.assertEqual(status({"scrub_max_interval": 2 * DAY}, scrub=3), "due-scrub")
+        self.assertEqual(
+            status({"scrub_max_interval": 2 * DAY}, scrub=3), "due-shallow"
+        )
         self.assertEqual(status({"deep_scrub_interval": 0}, deep=20), "due-deep")
 
     def test_hidden_statuses_and_pool(self):
@@ -713,7 +715,8 @@ class MainTest(unittest.TestCase):
 
     def test_warnings_use_the_config_of_the_mgr(self):
         _, *lines = self.run_main("--clean")
-        warning = psi.HEADER.index("WARNING")
+        columns = [c for c in psi.HEADER if c not in psi.DATE_COLUMNS]
+        warning = columns.index("WARNING")
         self.assertEqual(
             [line.replace("GiB", "").split()[warning] for line in lines],
             ["-", "deep", "deep"],
@@ -1020,7 +1023,7 @@ class CaptureTest(unittest.TestCase):
     def test_statuses(self):
         running_or_due = {
             "deep-early": 54,
-            "deep-late": 21,
+            "deep": 21,
             "due-deep": 217,
             "shallow": 5,
         }
@@ -1030,12 +1033,16 @@ class CaptureTest(unittest.TestCase):
 
     def test_scrub_queues(self):
         _, *lines = self.replay("--queued")
-        cells = {line.split()[0]: line.split()[-4:] for line in lines}
-        self.assertEqual(cells["18.1a"], ["queued", "492", "5", "2"])
-        self.assertEqual(cells["18.4a"], ["queued", "222", "4", "1"])
+        # NEXT SCRUB and the queue columns; SIZE is two words.
+        words = [line.split() for line in lines]
+        cells = {w[0]: [w[6], *w[-3:]] for w in words}
+        self.assertEqual(cells["18.1a"], ["pending", "492", "5", "2"])
+        self.assertEqual(cells["18.4a"], ["pending", "222", "4", "1"])
         # All asked OSDs answered; each queue has a first PG.
-        queued = [c for c in cells.values() if c[0] == "queued"]
-        self.assertEqual(len({c[1] for c in queued}), sum(c[3] == "1" for c in queued))
+        pending = [c for c in cells.values() if c[0] == "pending"]
+        self.assertEqual(
+            len({c[1] for c in pending}), sum(c[3] == "1" for c in pending)
+        )
 
     def test_acting_sets_explain_the_queue(self):
         """Every queued PG has an OSD whose osd_max_scrubs (3) slots are all in use."""
