@@ -8,3 +8,6 @@
   `finish_netfs_read()` in `fs/ceph/addr.c` passes `osd_data->length`, but the data is an iterator, so that union
   member is `iter.iov_offset`, i.e. 0. Direct/sync reads are counted. So read_total, read_speed and read_avg_size
   of `cephfs-hog-watch` are not evidence of idleness; read_ops is.
+- Scrub progress (17.2.5): `objects_scrubbed` / `stat_sum.num_objects` in `pg dump pgs`. Valid only while `scrub_schedule`
+  says "scrubbing for Ns". State `scrubbing` with "queued for ..." means the PG is still reserving replicas: the counter
+  is left over from the previous scrub (~100%), and the attempt may fail.
