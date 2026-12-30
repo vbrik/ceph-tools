@@ -37,6 +37,12 @@ is blocked.
 
 NEXT SCRUB is "-" while a scrub is running or if none is scheduled. Ceph does not
 report the scheduled time of queued PGs.
+
+--queued also adds the PG's PRIMARY OSD, the QUEUE SIZE (number of queued PGs of that
+OSD, listed or not) and the PG's QUEUE POS. All are "-" unless NEXT SCRUB is "queued",
+and "?" if the OSD did not answer. The primary tries its PGs in queue order: requested
+scrubs first, then by scheduled time. Position 1 is not necessarily the next to start:
+a PG is passed over while another of its OSDs has no free scrub slot.
 """
 
 import argparse
@@ -45,6 +51,8 @@ import re
 import signal
 import subprocess
 import sys
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 HEADER = (
@@ -67,22 +75,30 @@ HEADER = (
     "NEXT SCRUB DATE",
     "NEXT SCRUB",
 )
+QUEUE_HEADER = ("PRIMARY", "QUEUE SIZE", "QUEUE POS")  # only with --queued
 DATE_COLUMNS = {"LAST SCRUB", "LAST DEEP", "NEXT SCRUB DATE"}  # only with --timestamps
 RIGHT_ALIGNED = {"OSDS", "SIZE", "OBJECTS", "PROGRESS", "AVG MiB/s", "AVG OBJ/s"}
+RIGHT_ALIGNED |= set(QUEUE_HEADER)
 
 POOL_TYPE_ERASURE = 3
 QUEUED = "queued"
+PARALLEL_TELLS = 16
+TELL_TIMEOUT = 30  # seconds
 
 
-def ceph(*args: str) -> str:
-    """Return the output of a ceph command. Exit if it fails."""
+def ceph(*args: str, timeout: float | None = None) -> str:
+    """Return the output of a ceph command. Exit if it fails or times out."""
     cmd = ["ceph", *args]
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        return subprocess.run(
+            cmd, capture_output=True, text=True, check=True, timeout=timeout
+        ).stdout
     except OSError as e:
         sys.exit(f"ERROR: cannot run ceph: {e}")
     except subprocess.CalledProcessError as e:
         sys.exit(f"ERROR: '{' '.join(cmd)}' failed: {e.stderr.strip()}")
+    except subprocess.TimeoutExpired:
+        sys.exit(f"ERROR: '{' '.join(cmd)}' timed out")
 
 
 def parse_stamp(stamp: str) -> datetime | None:
@@ -311,11 +327,63 @@ def build_rows(
     return [row for _, row in sorted(rows.items())]
 
 
-def format_table(rows: list[list[str]], timestamps: bool) -> str:
+def scrub_queue(osd: int) -> list[str] | None:
+    """Return the IDs of the PGs an OSD schedules scrubs of, in the order it tries them.
+
+    These include PGs being scrubbed or not due yet. None if the OSD does not answer.
+    """
+    try:
+        output = ceph(
+            "tell", f"osd.{osd}", "dump_scrubs", "-f", "json", timeout=TELL_TIMEOUT
+        )
+    except SystemExit as e:  # one bad OSD must not cost the whole table
+        print(e, file=sys.stderr)
+        return None
+
+    def scheduled(job: dict) -> datetime:
+        # Ceph 19 and later: sched_time includes delays that do not affect the order.
+        when = parse_stamp(job.get("orig_sched_time", job["sched_time"]))
+        # Requested scrubs have a time near 0, which Ceph prints as '1.000000'.
+        return when or datetime.min.replace(tzinfo=UTC)
+
+    # EC PGs have a shard suffix: 2.3a3s0. Ceph 20 may list a PG twice: the first counts.
+    jobs = sorted(json.loads(output), key=scheduled)
+    return list(dict.fromkeys(job["pgid"].partition("s")[0] for job in jobs))
+
+
+def queue_cells(
+    pgs: list[dict], now: datetime, shown: set[str]
+) -> dict[str, list[str]]:
+    """Return the QUEUE_HEADER cells of queued PGs, by PG ID.
+
+    Only the primaries of PGs in shown are asked for their queues. PGs that left the
+    queue since pgs was dumped are omitted.
+    """
+    queued = defaultdict(set)
+    for pg in pgs:
+        if next_scrub(pg, now) == QUEUED:
+            queued[pg["acting_primary"]].add(pg["pgid"])
+    primaries = [osd for osd, pgids in queued.items() if pgids & shown]
+    with ThreadPoolExecutor(PARALLEL_TELLS) as pool:
+        queues = list(pool.map(scrub_queue, primaries))
+    cells = {}
+    for osd, queue in zip(primaries, queues, strict=True):
+        if queue is None:
+            cells |= {pgid: [str(osd), "?", "?"] for pgid in queued[osd]}
+            continue
+        waiting = [pgid for pgid in queue if pgid in queued[osd]]
+        for position, pgid in enumerate(waiting, 1):
+            cells[pgid] = [str(osd), str(len(waiting)), str(position)]
+    return cells
+
+
+def format_table(
+    header: tuple[str, ...], rows: list[list[str]], timestamps: bool
+) -> str:
     """Return the table as text. Date columns are included only if timestamps is set."""
     columns = [
         column
-        for column in zip(HEADER, *rows, strict=True)
+        for column in zip(header, *rows, strict=True)
         if timestamps or column[0] not in DATE_COLUMNS
     ]
     padded = []
@@ -333,7 +401,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--pool", metavar="NAME|ID", help="show only PGs of this pool (name or ID)"
     )
-    parser.add_argument("--queued", action="store_true", help="also show queued PGs")
+    parser.add_argument(
+        "--queued",
+        action="store_true",
+        help="also show queued PGs; add primary OSD, size of its scrub queue and "
+        "position in it (queries the primaries of listed queued PGs)",
+    )
     parser.add_argument("--clean", action="store_true", help="also show clean PGs")
     parser.add_argument(
         "--timestamps", action="store_true", help="add date columns, in local time"
@@ -352,16 +425,22 @@ def main(argv: list[str] | None = None) -> None:
     hidden = {
         s for s, shown in ((QUEUED, args.queued), ("clean", args.clean)) if not shown
     }
+    now = datetime.now(UTC)
     rows = build_rows(
         pgs,
         osd_dump,
-        datetime.now(UTC),
+        now,
         scrub_interval,
         deep_interval,
         hidden=hidden,
         pool_id=pool_id,
     )
-    print(format_table(rows, args.timestamps))
+    header = HEADER
+    if args.queued:
+        header += QUEUE_HEADER
+        cells = queue_cells(pgs, now, {row[0] for row in rows})
+        rows = [row + cells.get(row[0], ["-"] * len(QUEUE_HEADER)) for row in rows]
+    print(format_table(header, rows, args.timestamps))
 
 
 if __name__ == "__main__":

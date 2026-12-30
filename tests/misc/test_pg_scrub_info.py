@@ -5,6 +5,8 @@ import importlib.util
 import io
 import json
 import signal
+import subprocess
+import threading
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,12 +31,19 @@ def stamp(days_ago):
 
 
 def make_pg(
-    pgid="1.0", state="active+clean", schedule=None, scrub=1, deep=1, scrubbed=676000
+    pgid="1.0",
+    state="active+clean",
+    schedule=None,
+    scrub=1,
+    deep=1,
+    scrubbed=676000,
+    primary=0,
 ):
     """Return a pg_stats entry last scrubbed `scrub` and deep-scrubbed `deep` days ago."""
     return {
         "pgid": pgid,
         "state": state,
+        "acting_primary": primary,
         "last_fresh": stamp(0),
         "last_scrub_stamp": scrub if isinstance(scrub, str) else stamp(scrub),
         "last_deep_scrub_stamp": deep if isinstance(deep, str) else stamp(deep),
@@ -289,6 +298,133 @@ class RowsTest(unittest.TestCase):
         self.assertEqual([r["PGID"] for r in rows(pgs)], ["2.2", "2.f", "2.10", "10.0"])
 
 
+def make_job(pgid, days_ago):
+    """Return a dump_scrubs entry scheduled `days_ago`, or at a literal timestamp."""
+    when = days_ago if isinstance(days_ago, str) else stamp(days_ago)
+    return {"pgid": pgid, "sched_time": when, "deadline": stamp(-9), "forced": False}
+
+
+class ScrubQueueTest(unittest.TestCase):
+    def queue(self, *jobs):
+        """Return scrub_queue's result for an OSD with these dump_scrubs entries."""
+        with mock.patch.object(psi, "ceph", return_value=json.dumps(jobs)) as ceph:
+            queue = psi.scrub_queue(7)
+        self.assertEqual(ceph.call_args.args[:3], ("tell", "osd.7", "dump_scrubs"))
+        return queue
+
+    def test_oldest_first(self):
+        jobs = [make_job("1.a", 1), make_job("1.b", 3), make_job("1.c", 2)]
+        self.assertEqual(self.queue(*jobs), ["1.b", "1.c", "1.a"])
+
+    def test_requested_scrubs_come_first(self):
+        jobs = [make_job("1.a", 30), make_job("1.b", "1.000000")]
+        self.assertEqual(self.queue(*jobs), ["1.b", "1.a"])
+
+    def test_shard_is_stripped(self):
+        self.assertEqual(self.queue(make_job("2.3a3s0", 1)), ["2.3a3"])
+
+    def test_times_with_different_utc_offsets(self):
+        jobs = [
+            make_job("1.a", "2026-12-29T01:00:00.000000+0000"),
+            make_job("1.b", "2026-12-28T20:00:00.000000-0600"),  # 02:00 UTC
+        ]
+        self.assertEqual(self.queue(*jobs), ["1.a", "1.b"])
+
+    def test_original_time_takes_precedence(self):
+        """Ceph 19 and later delay sched_time after a failure, but do not sort by it."""
+        delayed = make_job("1.a", 1) | {"orig_sched_time": stamp(9)}
+        other = make_job("1.b", 2) | {"orig_sched_time": stamp(2)}
+        self.assertEqual(self.queue(other, delayed), ["1.a", "1.b"])
+
+    def test_pg_listed_twice(self):
+        """Ceph 20 has separate entries for the shallow and the deep scrub."""
+        jobs = [make_job("1.a", 1), make_job("1.b", 2), make_job("1.a", 3)]
+        self.assertEqual(self.queue(*jobs), ["1.a", "1.b"])
+
+
+class QueueCellsTest(unittest.TestCase):
+    def cells(self, pgs, queues, shown=None):
+        """Return (queue_cells' result, IDs of the OSDs asked).
+
+        queues maps OSD IDs to scrub_queue results; shown defaults to all PGs.
+        """
+        asked = []
+
+        def scrub_queue(osd):
+            asked.append(osd)
+            return queues[osd]
+
+        with mock.patch.object(psi, "scrub_queue", scrub_queue):
+            cells = psi.queue_cells(pgs, NOW, shown or {pg["pgid"] for pg in pgs})
+        return cells, sorted(asked)
+
+    def queued(self, pgid, primary, **kw):
+        return make_pg(pgid, schedule="queued for scrub", primary=primary, **kw)
+
+    def test_position_and_size(self):
+        pgs = [self.queued("1.0", 5), self.queued("1.1", 5), self.queued("1.2", 6)]
+        cells, asked = self.cells(pgs, {5: ["1.1", "1.0"], 6: ["1.2"]})
+        self.assertEqual(
+            cells,
+            {"1.0": ["5", "2", "2"], "1.1": ["5", "2", "1"], "1.2": ["6", "1", "1"]},
+        )
+        self.assertEqual(asked, [5, 6])
+
+    def test_overdue_pg_is_queued_only_if_its_time_passed(self):
+        pgs = [self.queued("1.0", 5, deep=20), make_pg("1.1", deep=20, primary=5)]
+        cells, _ = self.cells(pgs, {5: ["1.0", "1.1"]})
+        self.assertEqual(cells, {"1.0": ["5", "1", "1"]})
+
+    def test_scrubbing_pgs_do_not_count(self):
+        """dump_scrubs lists running and future scrubs too."""
+        pgs = [
+            make_pg("1.0", state="active+scrubbing", primary=5),
+            make_pg("1.1", primary=5),
+            self.queued("1.2", 5),
+        ]
+        cells, _ = self.cells(pgs, {5: ["1.0", "1.2", "1.1"]})
+        self.assertEqual(cells, {"1.2": ["5", "1", "1"]})
+
+    def test_hidden_pgs_count_but_their_primaries_are_not_asked(self):
+        pgs = [self.queued("1.0", 5), self.queued("2.0", 5), self.queued("1.1", 6)]
+        cells, asked = self.cells(pgs, {5: ["1.0", "2.0"]}, shown={"2.0"})
+        self.assertEqual(cells["2.0"], ["5", "2", "2"])
+        self.assertEqual(asked, [5])
+
+    def test_no_queued_pgs(self):
+        self.assertEqual(self.cells([make_pg()], {}), ({}, []))
+
+    def test_pg_that_left_the_queue_after_pg_dump(self):
+        pgs = [self.queued("1.0", 5), self.queued("1.1", 5)]
+        cells, _ = self.cells(pgs, {5: ["1.1"]})
+        self.assertEqual(cells, {"1.1": ["5", "1", "1"]})
+
+    def test_osd_without_answer(self):
+        pgs = [self.queued("1.0", 5), self.queued("1.1", 6)]
+        cells, _ = self.cells(pgs, {5: None, 6: ["1.1"]})
+        self.assertEqual(cells, {"1.0": ["5", "?", "?"], "1.1": ["6", "1", "1"]})
+
+    def test_16_osds_are_asked_at_a_time(self):
+        barrier = threading.Barrier(16)
+        lock = threading.Lock()
+        active = peak = 0
+
+        def scrub_queue(osd):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            barrier.wait(timeout=10)  # broken unless 16 calls run at once
+            with lock:
+                active -= 1
+            return [f"1.{osd:x}"]
+
+        pgs = [self.queued(f"1.{osd:x}", osd) for osd in range(32)]
+        with mock.patch.object(psi, "scrub_queue", scrub_queue):
+            cells = psi.queue_cells(pgs, NOW, {pg["pgid"] for pg in pgs})
+        self.assertEqual((len(cells), peak), (32, 16))
+
+
 class FindPoolTest(unittest.TestCase):
     def test_name_before_id(self):
         pools = OSD_DUMP["pools"]
@@ -340,17 +476,24 @@ class FixedDatetime(datetime):
 class MainTest(unittest.TestCase):
     def run_main(self, *argv):
         """Run main() on canned ceph output; return the printed lines."""
-        pgs = [make_pg("1.0"), make_pg("1.1", deep=20), make_pg("2.0", deep=20)]
+        pgs = [
+            make_pg("1.0"),
+            make_pg("1.1", deep=20, schedule="queued for deep scrub", primary=5),
+            make_pg("2.0", deep=20),
+        ]
         outputs = {
             ("osd", "dump", "-f", "json"): json.dumps(OSD_DUMP),
             ("pg", "dump", "pgs", "-f", "json"): json.dumps({"pg_stats": pgs}),
             ("config", "get", "osd", "osd_scrub_max_interval"): f"{SCRUB_INTERVAL}.0\n",
             ("config", "get", "osd", "osd_deep_scrub_interval"): f"{DEEP_INTERVAL}.0\n",
         }
+        if "--queued" in argv:  # otherwise, asking an OSD is a KeyError
+            tell = ("tell", "osd.5", "dump_scrubs", "-f", "json")
+            outputs[tell] = json.dumps([make_job("1.1", 3)])
         self.addCleanup(signal.signal, signal.SIGPIPE, signal.getsignal(signal.SIGPIPE))
         out = io.StringIO()
         with (
-            mock.patch.object(psi, "ceph", lambda *args: outputs[args]),
+            mock.patch.object(psi, "ceph", lambda *args, **_: outputs[args]),
             mock.patch.object(psi, "datetime", FixedDatetime),
             contextlib.redirect_stdout(out),
         ):
@@ -369,6 +512,15 @@ class MainTest(unittest.TestCase):
         for column in psi.HEADER:
             self.assertIn(column, lines[0])
 
+    def test_queued_adds_queue_columns(self):
+        header, queued, not_queued = self.run_main("--queued")
+        self.assertTrue(header.endswith("PRIMARY  QUEUE SIZE  QUEUE POS"))
+        self.assertEqual(queued.split()[-3:], ["5", "1", "1"])
+        self.assertEqual(not_queued.split()[-3:], ["-", "-", "-"])
+
+    def test_no_queue_columns_by_default(self):
+        self.assertNotIn("PRIMARY", self.run_main()[0])
+
     def test_no_matching_pgs_prints_header(self):
         self.assertEqual(len(self.run_main("--pool", "10")), 1)
 
@@ -378,6 +530,20 @@ class MainTest(unittest.TestCase):
             self.assertRaisesRegex(SystemExit, "cannot run ceph"),
         ):
             psi.ceph("status")
+
+    def test_unresponsive_osd_is_reported_but_not_fatal(self):
+        hung = subprocess.TimeoutExpired("ceph", 30)
+        down = subprocess.CalledProcessError(6, "ceph", stderr="ENXIO\n")
+        for error, message in ((hung, "timed out"), (down, "ENXIO")):
+            err = io.StringIO()
+            with (
+                self.subTest(message),
+                mock.patch.object(psi.subprocess, "run", side_effect=error),
+                contextlib.redirect_stderr(err),
+            ):
+                self.assertIsNone(psi.scrub_queue(5))
+                self.assertIn(message, err.getvalue())
+                self.assertIn("osd.5", err.getvalue())
 
 
 if __name__ == "__main__":

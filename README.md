@@ -139,7 +139,8 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   rate of running scrubs, age of the last scrubs and how far past due they
   are, time of the next one, and the shard size and object count that
   determine how long it takes. `--queued` and `--clean` add the other PGs,
-  `--pool` restricts to one pool, `--timestamps` adds dates.
+  `--queued` also the position of each queued PG in the scrub queue of its
+  primary OSD. `--pool` restricts to one pool, `--timestamps` adds dates.
   [docs/terms.md](docs/terms.md#scrubbing) defines the statuses.
 - **`scrub-all-pgs-that-need-it-bad-dontuse.py`**: Do not use. Runs
   `ceph tell osd.N scrub`/`deep_scrub` on every PG that is behind on

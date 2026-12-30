@@ -131,3 +131,11 @@ it completes.
   last one; it then waits for a free scrub slot (`osd_max_scrubs`) on every
   OSD of the PG.
 - *clean*: none of the above. Unrelated to the PG state `clean`.
+
+**Scrub queue.** Each OSD has its own queue of the PGs it is the primary of
+and whose scheduled scrub time has passed, overdue or not. It tries them in
+order: scrubs requested with `ceph pg scrub` or `deep-scrub` first (in no
+particular order), then by scheduled time. If another OSD of a PG has no
+free scrub slot, the primary sets the PG aside for up to about 5 minutes and tries the
+next one, so *queue position* 1 is not necessarily the next to start. Ceph
+does not report which PGs are set aside.
