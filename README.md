@@ -150,10 +150,13 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   `--save-state DIR` captures the cluster state, anonymized, and
   `--load-state DIR` replays it without a cluster, with any other option.
   [docs/terms.md](docs/terms.md#scrubbing) defines the statuses and warnings.
-- **`scrub-all-pgs-that-need-it-bad-dontuse.py`**: Do not use. Runs
-  `ceph tell osd.N scrub`/`deep_scrub` on every PG that is behind on
-  scrubbing, which clears the health warning by faking the PG's scrub
-  timestamps. Use `ceph pg (deep-)scrub` instead.
+- **`misc/scrub-overdue-pgs.py`**: Request a scrub or deep scrub of every PG
+  that triggers `PG_NOT_SCRUBBED` or `PG_NOT_DEEP_SCRUBBED`, including those
+  `ceph health detail` leaves out. It acts immediately; `pg-scrub-info.py`
+  lists the PGs beforehand (`WARNING` column). `--tell` uses
+  `ceph tell osd.N scrub`/`deep_scrub` instead of `ceph pg (deep-)scrub`. On
+  Ceph 17 and 18 this may just hide the problem: it clears the health warning
+  by overwriting the PG's scrub timestamps, without scrubbing.
 - **`find-large-omap-objects.sh`**: List PGs with objects flagged for large
   omap.
 - **`external/upmap-remapped.py`** (third-party,

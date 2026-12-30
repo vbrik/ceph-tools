@@ -13,3 +13,7 @@
   is left over from the previous scrub (~100%), and the attempt may fail.
 - `ceph config dump` contains secrets (e.g. `mgr/dashboard/RGW_API_SECRET_KEY`), as may `config get`. Filter it in memory
   before saving it anywhere, scratch files included.
+- Scrub requests (17.2.5): `ceph pg scrub` after `ceph pg deep-scrub` makes the pending request shallow
+  (`PgScrubber::scrub_requested()`). A request made while a scrub runs is lost (`scrub_finish()` resets the flags).
+  `ceph tell osd.N scrub`/`deep_scrub` only fakes the timestamps in 17 and 18; in 19+ `scrub`/`deep-scrub` are real
+  requests, `schedule-scrub`/`schedule-deep-scrub` fake them, and `deep_scrub` is gone.
