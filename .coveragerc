@@ -2,11 +2,12 @@
 
 [run]
 # "." reports untested top-level scripts and packages at 0%, but coverage
-# only descends into directories with an __init__.py, so cephfs/ and src/
+# only descends into directories with an __init__.py, so cephfs/, misc/ and src/
 # (which holds the packages) are named too.
 source =
     .
     cephfs
+    misc
     src
 omit =
     tests/*

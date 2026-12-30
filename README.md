@@ -9,9 +9,9 @@ directories on CephFS. Most tools turn `ceph` and `rados` JSON
 output into something more useful; the CephFS tree tools read recursive
 statistics (`ceph.dir.*` xattrs) off a mount.
 
-The scripts in the repo root and `cephfs/` are standalone; run them in
-place. `backfillctl` is a Python package in `src/`, installed as a command
-(see [Install](#install)).
+The scripts in `misc/` and `cephfs/` are standalone; run them in place.
+`backfillctl` is a Python package in `src/`, installed as a command (see
+[Install](#install)).
 
 ## Requirements
 
@@ -134,6 +134,13 @@ always matches the installed version. `--print-completion` also takes `zsh`,
 
 #### Other
 
+- **`misc/pg-scrub-info.py`**: List PGs that are overdue for a scrub or
+  deep scrub, or being scrubbed: progress, ETA and read rate of running
+  scrubs, age of the last scrubs and how far past due they are, time of the
+  next one, and the shard size and object count that determine how long it
+  takes. `--queued` and `--clean` add the other PGs, `--pool`
+  restricts to one pool, `--timestamps` adds dates.
+  [docs/terms.md](docs/terms.md#scrubbing) defines the statuses.
 - **`scrub-all-pgs-that-need-it-bad-dontuse.py`**: Do not use. Runs
   `ceph tell osd.N scrub`/`deep_scrub` on every PG that is behind on
   scrubbing, which clears the health warning by faking the PG's scrub
@@ -210,6 +217,7 @@ is skipped without one. Run each group separately (`pytest` also works):
 ```
 python3 -m unittest discover -s tests/backfillctl
 python3 -m unittest discover -s tests/cephfs
+python3 -m unittest discover -s tests/misc
 ```
 
 For coverage, with [coverage.py](https://coverage.readthedocs.io/) 7.10+:
@@ -217,6 +225,7 @@ For coverage, with [coverage.py](https://coverage.readthedocs.io/) 7.10+:
 ```
 coverage run -m unittest discover -s tests/backfillctl
 coverage run -m unittest discover -s tests/cephfs
+coverage run -m unittest discover -s tests/misc
 coverage combine && coverage report    # or: coverage html
 ```
 

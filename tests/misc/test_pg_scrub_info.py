@@ -1,0 +1,379 @@
+"""Unit tests for misc/pg-scrub-info.py."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import signal
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[2] / "misc" / "pg-scrub-info.py"
+
+spec = importlib.util.spec_from_file_location("pg_scrub_info", SCRIPT)
+psi = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(psi)
+
+NOW = datetime(2026, 12, 29, 12, tzinfo=UTC)
+DAY = 86400
+SCRUB_INTERVAL, DEEP_INTERVAL = 7 * DAY, 14 * DAY
+NEVER = "0.000000"
+ALL_STATUSES = {"queued", "clean"}
+
+
+def stamp(days_ago):
+    """Format a time relative to NOW as Ceph does."""
+    return f"{NOW - timedelta(days=days_ago):%Y-%m-%dT%H:%M:%S.%f%z}"
+
+
+def make_pg(
+    pgid="1.0", state="active+clean", schedule=None, scrub=1, deep=1, scrubbed=676000
+):
+    """Return a pg_stats entry last scrubbed `scrub` and deep-scrubbed `deep` days ago."""
+    return {
+        "pgid": pgid,
+        "state": state,
+        "last_fresh": stamp(0),
+        "last_scrub_stamp": scrub if isinstance(scrub, str) else stamp(scrub),
+        "last_deep_scrub_stamp": deep if isinstance(deep, str) else stamp(deep),
+        "scrub_schedule": schedule or f"periodic scrub scheduled @ {stamp(-1.5)}",
+        "objects_scrubbed": scrubbed,
+        "stat_sum": {
+            "num_bytes": 80 * 2**30,
+            "num_omap_bytes": 0,
+            "num_objects": 676000,
+        },
+    }
+
+
+OSD_DUMP = {
+    "pools": [
+        {"pool": 1, "pool_name": "rep", "type": 1, "size": 3, "options": {}}
+        | {"erasure_code_profile": ""},
+        {"pool": 2, "pool_name": "ec", "type": 3, "size": 10, "options": {}}
+        | {"erasure_code_profile": "k8m2"},
+        # Named like another pool's ID.
+        {"pool": 10, "pool_name": "2", "type": 1, "size": 2, "options": {}}
+        | {"erasure_code_profile": ""},
+    ],
+    "erasure_code_profiles": {"k8m2": {"k": "8", "m": "2"}},
+}
+
+
+def rows(pgs, hidden=frozenset(), osd_dump=OSD_DUMP, **kw):
+    """Return build_rows' rows as {column: cell} dicts."""
+    built = psi.build_rows(
+        pgs, osd_dump, NOW, SCRUB_INTERVAL, DEEP_INTERVAL, hidden=hidden, **kw
+    )
+    return [dict(zip(psi.HEADER, row, strict=True)) for row in built]
+
+
+class StatusTest(unittest.TestCase):
+    def check(self, expected, **kw):
+        status = psi.pg_status(
+            make_pg(**kw),
+            NOW,
+            timedelta(seconds=SCRUB_INTERVAL),
+            timedelta(seconds=DEEP_INTERVAL),
+        )
+        self.assertEqual(status, expected)
+
+    def test_clean(self):
+        self.check("clean")
+        self.check("clean", schedule="no scrub is scheduled")
+        self.check("clean", schedule="--")
+
+    def test_queued(self):
+        self.check("queued", schedule="queued for scrub")
+        self.check("queued", schedule="queued for deep scrub")  # user-requested
+
+    def test_past_scheduled_time_is_queued(self):
+        self.check("queued", schedule=f"periodic scrub scheduled @ {stamp(0.01)}")
+
+    def test_due_on_the_due_date(self):
+        self.check("clean", scrub=6.99, deep=13.99)
+        self.check("due-scrub", scrub=7, deep=13.99)
+        self.check("due-deep", scrub=1, deep=14)
+
+    def test_due_takes_precedence_over_queued_and_deep_over_scrub(self):
+        self.check("due-scrub", scrub=8, deep=8, schedule="queued for scrub")
+        self.check("due-deep", scrub=20, deep=20, schedule="queued for deep scrub")
+
+    def test_never_scrubbed_is_due(self):
+        self.check("due-deep", scrub=NEVER, deep=NEVER)
+        self.check("due-scrub", scrub=NEVER)
+
+    def test_shallow(self):
+        state = "active+clean+scrubbing"
+        day_long = f"scrubbing for {DAY}s"
+        self.check("shallow", state=state, schedule=day_long, scrub=7.99, deep=9)
+        self.check("shallow-late", state=state, schedule=day_long, scrub=8, deep=9)
+        # An overdue deep scrub does not make a shallow one late.
+        self.check("shallow", state=state, schedule=day_long, scrub=2, deep=30)
+
+    def test_deep(self):
+        state = "active+clean+scrubbing+deep"
+        day_long = f"deep scrubbing for {DAY}s"
+        self.check("deep-early", state=state, schedule=day_long, scrub=9, deep=14.99)
+        self.check("deep-late", state=state, schedule=day_long, scrub=1, deep=15)
+        self.check("deep-late", state=state, schedule=day_long, deep=NEVER)
+
+    def test_blocked(self):
+        blocked = "Blocked! locked objects (for 60s)"
+        for state in ("active+scrubbing", "active+scrubbing+deep"):
+            self.check("blocked", state=state, schedule=blocked, scrub=20, deep=20)
+
+    def test_starting_scrub_whose_schedule_still_says_queued(self):
+        state = "active+clean+scrubbing+deep"
+        queued = "queued for deep scrub"
+        self.check("deep-early", state=state, schedule=queued, deep=13.99)
+        self.check("deep-late", state=state, schedule=queued, deep=14)
+
+
+class RowsTest(unittest.TestCase):
+    def test_osds_and_shard_size(self):
+        rep, ec = rows([make_pg("1.0"), make_pg("2.0")])
+        self.assertEqual((rep["OSDS"], rep["SIZE"]), ("3", "80.0 GiB"))
+        self.assertEqual((ec["OSDS"], ec["SIZE"]), ("10", "10.0 GiB"))
+        self.assertEqual(ec["OBJECTS"], "676k")
+
+    def test_size_includes_omap_of_replicated_pools(self):
+        pg = make_pg(
+            state="active+scrubbing+deep",
+            schedule="deep scrubbing for 1024s",
+            scrubbed=338000,
+        )
+        pg["stat_sum"] |= {"num_bytes": 0, "num_omap_bytes": 2 * 2**30}
+        [row] = rows([pg])
+        self.assertEqual((row["SIZE"], row["AVG MiB/s"]), ("2.0 GiB", "1.0"))
+
+    def test_ages(self):
+        [row] = rows([make_pg(scrub=0.5, deep=2.25)])
+        self.assertEqual(row["SCRUB AGE"], "12h0m")
+        self.assertEqual(row["DEEP AGE"], "2d6h")
+        [row] = rows([make_pg(scrub=NEVER, deep=NEVER)])
+        self.assertEqual((row["SCRUB AGE"], row["LAST SCRUB"]), ("-", "-"))
+
+    def test_past_due(self):
+        def past_due(**kw):
+            [row] = rows([make_pg(**kw)])
+            return row["SCRUB PAST DUE"], row["DEEP PAST DUE"]
+
+        self.assertEqual(past_due(scrub=6.99, deep=13.99), ("-", "-"))
+        self.assertEqual(past_due(scrub=7, deep=14), ("0m", "0m"))
+        self.assertEqual(past_due(scrub=8.5, deep=16), ("1d12h", "2d0h"))
+        self.assertEqual(past_due(scrub=NEVER, deep=NEVER), ("?", "?"))
+        # An overdue scrub stays overdue until it completes.
+        running = {"state": "active+scrubbing+deep", "deep": 16}
+        self.assertEqual(past_due(**running), ("-", "2d0h"))
+
+    def test_past_due_uses_pool_options(self):
+        pool = OSD_DUMP["pools"][0] | {"options": {"deep_scrub_interval": 15 * DAY}}
+        [row] = rows([make_pg(deep=16)], osd_dump=OSD_DUMP | {"pools": [pool]})
+        self.assertEqual(row["DEEP PAST DUE"], "1d0h")
+
+    def progress(self, pgid="2.0", **kw):
+        """Return the progress cells of a PG."""
+        [row] = rows([make_pg(pgid, **kw)])
+        return [row[c] for c in ("PROGRESS", "ELAPSED", "ETA", "AVG MiB/s")]
+
+    def test_progress_of_deep_scrub(self):
+        kw = {"state": "active+scrubbing+deep", "schedule": "deep scrubbing for 1000s"}
+        quarter = 676000 // 4
+        # A quarter of a 10 GiB shard in 1000 s, or of an 80 GiB replica.
+        self.assertEqual(
+            self.progress(scrubbed=quarter, **kw), ["25%", "16m", "50m", "2.6"]
+        )
+        self.assertEqual(self.progress("1.0", scrubbed=quarter, **kw)[3], "20.5")
+
+    def test_progress_of_shallow_scrub_has_no_rate(self):
+        kw = {"state": "active+scrubbing", "schedule": "scrubbing for 60s"}
+        cells = self.progress(scrubbed=676000 // 2, **kw)
+        self.assertEqual(cells, ["50%", "1m", "1m", "-"])
+
+    def test_progress_at_the_extremes(self):
+        kw = {"state": "active+scrubbing+deep"}
+        self.assertEqual(
+            self.progress(scrubbed=0, schedule="deep scrubbing for 0s", **kw),
+            ["0%", "0m", "-", "-"],
+        )
+        # Objects deleted during the scrub.
+        over = self.progress(scrubbed=700_000, schedule="deep scrubbing for 60s", **kw)
+        self.assertEqual(over[:3], ["100%", "1m", "0m"])
+        # 99.9% is not done yet.
+        almost = self.progress(
+            scrubbed=675_900, schedule="deep scrubbing for 60s", **kw
+        )
+        self.assertEqual(almost[0], "99%")
+
+    def test_progress_of_empty_pg(self):
+        pg = make_pg(state="active+scrubbing", schedule="scrubbing for 1s", scrubbed=0)
+        pg["stat_sum"] = {"num_bytes": 0, "num_omap_bytes": 0, "num_objects": 0}
+        [row] = rows([pg])
+        self.assertEqual((row["PROGRESS"], row["ETA"]), ("-", "-"))
+
+    def test_progress_of_single_replica_pg(self):
+        """Ceph 17 leaves objects_scrubbed at 0 for these, later releases count."""
+        pool = OSD_DUMP["pools"][0] | {"size": 1}
+        kw = {"state": "active+scrubbing+deep", "schedule": "deep scrubbing for 60s"}
+
+        def progress(scrubbed):
+            pg = make_pg(scrubbed=scrubbed, **kw)
+            [row] = rows([pg], osd_dump=OSD_DUMP | {"pools": [pool]})
+            return row["PROGRESS"], row["ELAPSED"], row["ETA"]
+
+        self.assertEqual(progress(0), ("-", "1m", "-"))
+        self.assertEqual(progress(338000), ("50%", "1m", "1m"))
+
+    def test_no_progress_of_blocked_scrub(self):
+        blocked = {
+            "state": "active+scrubbing+deep",
+            "schedule": "Blocked! locked objects (for 60s)",
+        }
+        self.assertEqual(self.progress(**blocked), ["-"] * 4)
+
+    def test_no_progress_unless_scrubbing(self):
+        self.assertEqual(self.progress(), ["-"] * 4)
+        # Still reserving OSDs: objects_scrubbed is left over from the last scrub.
+        reserving = {"state": "active+scrubbing+deep", "schedule": "queued for scrub"}
+        self.assertEqual(self.progress(**reserving), ["-"] * 4)
+
+    def test_next_scrub(self):
+        def upcoming(**kw):
+            [row] = rows([make_pg(**kw)])
+            return row["NEXT SCRUB"], row["NEXT SCRUB DATE"] != "-"
+
+        self.assertEqual(upcoming(), ("1d12h", True))
+        self.assertEqual(upcoming(schedule="queued for scrub"), ("queued", False))
+        self.assertEqual(upcoming(schedule="no scrub is scheduled"), ("-", False))
+        running = {"state": "active+scrubbing", "schedule": "queued for scrub"}
+        self.assertEqual(upcoming(**running), ("-", False))
+
+    def test_pool_options_override_intervals(self):
+        pool = OSD_DUMP["pools"][0]
+
+        def status(options, **kw):
+            dump = OSD_DUMP | {"pools": [pool | {"options": options}]}
+            [row] = rows([make_pg(**kw)], osd_dump=dump)
+            return row["STATUS"]
+
+        self.assertEqual(status({"deep_scrub_interval": 30 * DAY}, deep=20), "clean")
+        self.assertEqual(status({"scrub_max_interval": 2 * DAY}, scrub=3), "due-scrub")
+        self.assertEqual(status({"deep_scrub_interval": 0}, deep=20), "due-deep")
+
+    def test_hidden_statuses_and_pool(self):
+        pgs = [
+            make_pg("1.0"),
+            make_pg("1.1", schedule="queued for scrub"),
+            make_pg("1.2", deep=20),
+            make_pg("2.0", deep=20),
+        ]
+
+        def pgids(**kw):
+            return [r["PGID"] for r in rows(pgs, **kw)]
+
+        self.assertEqual(pgids(hidden=ALL_STATUSES), ["1.2", "2.0"])
+        self.assertEqual(pgids(hidden={"clean"}), ["1.1", "1.2", "2.0"])
+        self.assertEqual(pgids(hidden={"queued"}), ["1.0", "1.2", "2.0"])
+        self.assertEqual(pgids(pool_id=1), ["1.0", "1.1", "1.2"])
+
+    def test_sorted_numerically_and_deleted_pool_skipped(self):
+        pgs = [make_pg(p) for p in ("10.0", "2.10", "2.f", "2.2", "99.0")]
+        self.assertEqual([r["PGID"] for r in rows(pgs)], ["2.2", "2.f", "2.10", "10.0"])
+
+
+class FindPoolTest(unittest.TestCase):
+    def test_name_before_id(self):
+        pools = OSD_DUMP["pools"]
+        self.assertEqual(psi.find_pool(pools, "ec"), 2)
+        self.assertEqual(psi.find_pool(pools, "1"), 1)
+        self.assertEqual(psi.find_pool(pools, "2"), 10)
+
+    def test_unknown(self):
+        with self.assertRaisesRegex(SystemExit, "nope"):
+            psi.find_pool(OSD_DUMP["pools"], "nope")
+
+
+class FormatTest(unittest.TestCase):
+    def test_duration(self):
+        for seconds, text in ((59, "0m"), (3599, "59m"), (3600, "1h0m")):
+            self.assertEqual(psi.fmt_duration(timedelta(seconds=seconds)), text)
+        self.assertEqual(psi.fmt_duration(timedelta(days=1, seconds=-1)), "23h59m")
+        self.assertEqual(psi.fmt_duration(timedelta(days=30, hours=15)), "30d15h")
+        self.assertEqual(psi.fmt_duration(timedelta(seconds=-5)), "0m")
+
+    def test_size(self):
+        self.assertEqual(psi.fmt_size(0), "0 B")
+        self.assertEqual(psi.fmt_size(1023), "1023 B")
+        self.assertEqual(psi.fmt_size(1024), "1.0 KiB")
+        self.assertEqual(psi.fmt_size(3 * 2**40), "3.0 TiB")
+        self.assertEqual(psi.fmt_size(2**50), "1024.0 TiB")
+
+    def test_count(self):
+        for num, text in (
+            (0, "0"),
+            (999, "999"),
+            (6841, "6.84k"),
+            (999_499, "999k"),
+            (999_500, "1M"),
+            (3_118_914, "3.12M"),
+            (2_000_000_000, "2G"),
+        ):
+            self.assertEqual(psi.fmt_count(num), text)
+
+
+class FixedDatetime(datetime):
+    """datetime whose now() is NOW."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
+
+
+class MainTest(unittest.TestCase):
+    def run_main(self, *argv):
+        """Run main() on canned ceph output; return the printed lines."""
+        pgs = [make_pg("1.0"), make_pg("1.1", deep=20), make_pg("2.0", deep=20)]
+        outputs = {
+            ("osd", "dump", "-f", "json"): json.dumps(OSD_DUMP),
+            ("pg", "dump", "pgs", "-f", "json"): json.dumps({"pg_stats": pgs}),
+            ("config", "get", "osd", "osd_scrub_max_interval"): f"{SCRUB_INTERVAL}.0\n",
+            ("config", "get", "osd", "osd_deep_scrub_interval"): f"{DEEP_INTERVAL}.0\n",
+        }
+        self.addCleanup(signal.signal, signal.SIGPIPE, signal.getsignal(signal.SIGPIPE))
+        out = io.StringIO()
+        with (
+            mock.patch.object(psi, "ceph", lambda *args: outputs[args]),
+            mock.patch.object(psi, "datetime", FixedDatetime),
+            contextlib.redirect_stdout(out),
+        ):
+            psi.main(argv)
+        return out.getvalue().splitlines()
+
+    def test_default(self):
+        lines = self.run_main()
+        self.assertEqual([line.split()[0] for line in lines], ["PGID", "1.1", "2.0"])
+        self.assertNotIn("LAST SCRUB", lines[0])
+        self.assertNotIn("NEXT SCRUB DATE", lines[0])
+
+    def test_options(self):
+        lines = self.run_main("--pool", "rep", "--queued", "--clean", "--timestamps")
+        self.assertEqual(len(lines), 3)
+        for column in psi.HEADER:
+            self.assertIn(column, lines[0])
+
+    def test_no_matching_pgs_prints_header(self):
+        self.assertEqual(len(self.run_main("--pool", "10")), 1)
+
+    def test_ceph_failure_exits(self):
+        with (
+            mock.patch.object(psi.subprocess, "run", side_effect=FileNotFoundError),
+            self.assertRaisesRegex(SystemExit, "cannot run ceph"),
+        ):
+            psi.ceph("status")
+
+
+if __name__ == "__main__":
+    unittest.main()

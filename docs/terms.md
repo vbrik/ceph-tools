@@ -1,7 +1,7 @@
 # Terms
 
-The terms `backfillctl` uses in its `--help`, tables and messages. Ceph's own
-terms come first, then the ones `backfillctl` adds.
+The terms the tools use in their `--help`, tables and messages. Ceph's own
+terms come first, then the ones `backfillctl` and `pg-scrub-info.py` add.
 
 ## Ceph
 
@@ -96,3 +96,38 @@ PGs whose existing pairs already chain. `cancel-backfill` and
 or leave the PG out, and print on stderr the `ceph osd pg-upmap-items`
 commands that would apply every pin, in order. A chain applied that way
 still breaks the next time pgremapper changes the PG.
+
+## Scrubbing
+
+The terms of `misc/pg-scrub-info.py`.
+
+**Shallow scrub, deep scrub.** A shallow scrub compares the metadata of a
+PG's objects across its OSDs; its duration depends on the number of objects.
+A deep scrub also reads all data and omap; its duration depends mostly on the
+shard size, since the OSDs read their shards in parallel. A deep scrub counts as a
+shallow one too.
+
+**Due.** A shallow scrub is due `osd_scrub_max_interval` after the last scrub
+of either kind, a deep scrub `osd_deep_scrub_interval` after the last deep
+one, unless the pool's `scrub_max_interval` or `deep_scrub_interval` option
+overrides these. `PG_NOT_SCRUBBED` and `PG_NOT_DEEP_SCRUBBED` appear later:
+by default, 1.5 and 1.75 intervals after the last scrub.
+*Past due* is the time since the due date; a running scrub is past due until
+it completes.
+
+**Status.** The first of these that applies:
+
+- *blocked*: a scrub is in progress, but stuck on a locked object. Reported
+  by Ceph 18 and later.
+- *shallow*, *shallow-late*: a shallow scrub is in progress, started before
+  its due date, or on or after it.
+- *deep-early*, *deep-late*: the same for a deep scrub. Early ones are
+  common: Ceph turns a random share of shallow scrubs into deep ones
+  (`osd_deep_scrub_randomize_ratio`).
+- *due-deep*, *due-scrub*: the deep or shallow scrub is overdue and has not
+  started.
+- *queued*: not overdue, but the scheduled time of the next scrub has passed.
+  Ceph schedules it `osd_scrub_min_interval` plus a random delay after the
+  last one; it then waits for a free scrub slot (`osd_max_scrubs`) on every
+  OSD of the PG.
+- *clean*: none of the above. Unrelated to the PG state `clean`.
