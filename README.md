@@ -142,6 +142,8 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   determine how long it takes. `--queued` and `--clean` add the other PGs,
   `--queued` also the position of each queued PG in the scrub queue of its
   primary OSD. `--pool` restricts to one pool, `--timestamps` adds dates.
+  `--config` instead explains the cluster's scrub configuration: schedule,
+  limits, health warning thresholds, flags, and pool and OSD overrides.
   [docs/terms.md](docs/terms.md#scrubbing) defines the statuses and warnings.
 - **`scrub-all-pgs-that-need-it-bad-dontuse.py`**: Do not use. Runs
   `ceph tell osd.N scrub`/`deep_scrub` on every PG that is behind on

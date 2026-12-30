@@ -64,14 +64,15 @@ def make_pg(
 
 
 OSD_DUMP = {
+    "flags_set": [],
     "pools": [
         {"pool": 1, "pool_name": "rep", "type": 1, "size": 3, "options": {}}
-        | {"erasure_code_profile": ""},
+        | {"erasure_code_profile": "", "flags_names": ""},
         {"pool": 2, "pool_name": "ec", "type": 3, "size": 10, "options": {}}
-        | {"erasure_code_profile": "k8m2"},
+        | {"erasure_code_profile": "k8m2", "flags_names": ""},
         # Named like another pool's ID.
         {"pool": 10, "pool_name": "2", "type": 1, "size": 2, "options": {}}
-        | {"erasure_code_profile": ""},
+        | {"erasure_code_profile": "", "flags_names": ""},
     ],
     "erasure_code_profiles": {"k8m2": {"k": "8", "m": "2"}},
 }
@@ -527,6 +528,118 @@ class FormatTest(unittest.TestCase):
             self.assertEqual(psi.fmt_count(num), text)
 
 
+def make_options(**values):
+    """Return query_scrub_options' result for a Ceph with the given OSD options.
+
+    Each value is the option's value, or a tuple of its value and default.
+    """
+    options = {
+        "mon_warn_pg_not_scrubbed_ratio": {"default": 0.5, "desc": ""},
+        "mon_warn_pg_not_deep_scrubbed_ratio": {"default": 0.75, "desc": ""},
+    }
+    for name, value in values.items():
+        value, default = value if isinstance(value, tuple) else (value, value)
+        options[name] = {"value": value, "default": default, "desc": f"{name}?"}
+    return options
+
+
+class ConfigTest(unittest.TestCase):
+    def config(
+        self, options=None, pools=(), flags=(), config_dump=(), mgr_config=MGR_CONFIG
+    ):
+        """Return config_rows' rows as {option: [value, default, meaning]}."""
+        osd_dump = {
+            "flags_set": flags,
+            "pools": [{"flags_names": "", "options": {}} | pool for pool in pools],
+        }
+        built = psi.config_rows(
+            osd_dump, options or make_options(), config_dump, mgr_config
+        )
+        return {option: cells for option, *cells in built}
+
+    def test_value_and_default(self):
+        rows = self.config(
+            make_options(
+                osd_scrub_min_interval=("259200.000000", 86400),
+                osd_scrub_max_interval=("604800.000000", 604800),
+                osd_scrub_auto_repair=("true", False),
+                osd_scrub_during_recovery=("false", False),
+            )
+        )
+        self.assertEqual(rows["osd_scrub_min_interval"][:2], ["3d0h", "1d0h"])
+        self.assertEqual(rows["osd_scrub_max_interval"][:2], ["7d0h", ""])
+        self.assertEqual(rows["osd_scrub_auto_repair"][:2], ["yes", "no"])
+        self.assertEqual(rows["osd_scrub_during_recovery"][:2], ["no", ""])
+
+    def test_options_unknown_to_this_ceph_are_left_out(self):
+        rows = self.config(make_options(osd_scrub_sleep="0"))
+        options = [option for option in rows if option.startswith("osd_")]
+        self.assertEqual(options, ["osd_scrub_sleep"])
+        self.assertNotIn("SCHEDULE", rows)  # no empty sections
+
+    def test_hours(self):
+        self.assertEqual(psi.fmt_hours("0", "0"), "any")
+        self.assertEqual(psi.fmt_hours("22", "6"), "22:00-06:00")
+
+    def test_week_days_end_is_exclusive(self):
+        self.assertEqual(psi.fmt_week_days("0", "0"), "any")
+        self.assertEqual(psi.fmt_week_days("1", "6"), "Mon-Fri")
+        self.assertEqual(psi.fmt_week_days("6", "1"), "Sat-Sun")
+        self.assertEqual(psi.fmt_week_days("6", "0"), "Sat")
+
+    def test_health_warnings(self):
+        mgr_config = MGR_CONFIG | {"mon_warn_pg_not_deep_scrubbed_ratio": 0.0}
+        rows = self.config(mgr_config=mgr_config)
+        value, default, meaning = rows["mon_warn_pg_not_scrubbed_ratio"]
+        self.assertEqual([value, default], ["50%", ""])
+        self.assertIn("PG_NOT_SCRUBBED: 10d12h after", meaning)
+        self.assertEqual(
+            rows["mon_warn_pg_not_deep_scrubbed_ratio"],
+            ["0%", "75%", "PG_NOT_DEEP_SCRUBBED: disabled"],
+        )
+
+    def test_other_options_use_the_description_of_ceph(self):
+        rows = self.config(make_options(osd_scrub_cost=("10", "52428800")))
+        self.assertEqual(rows["osd_scrub_cost"], ["10", "52428800", "osd_scrub_cost?"])
+
+    def test_flags(self):
+        rows = self.config(flags=["noscrub", "sortbitwise"])
+        self.assertEqual(rows["noscrub"][0], "set")
+        self.assertEqual(rows["nodeep-scrub"][0], "not set")
+
+    def test_pools(self):
+        options = {"deep_scrub_interval": 1209600.0, "scrub_max_interval": 0}
+        rows = self.config(
+            pools=[
+                {"pool_name": "a", "options": options | {"pg_num_min": 1}},
+                {"pool_name": "b", "flags_names": "hashpspool,nodeep-scrub"},
+            ]
+        )
+        self.assertEqual(rows["a: deep_scrub_interval"][0], "14d0h")
+        self.assertEqual(rows["b: nodeep-scrub"][0], "set")
+        self.assertEqual(sum(": " in option for option in rows), 2)
+        self.assertNotIn("none", rows)
+        self.assertIn("none", self.config(pools=[{"pool_name": "a"}]))
+
+    def test_partial_overrides(self):
+        entries = [
+            ("osd", "", "osd_scrub_min_interval", "1.000000"),
+            ("osd.5", "", "osd_deep_scrub_interval", "86400.000000"),
+            ("osd", "class:hdd", "osd_scrub_begin_hour", "3"),
+            ("osd.5", "", "osd_memory_target", "1"),
+        ]
+        rows = self.config(
+            make_options(osd_deep_scrub_interval="604800.000000"),
+            config_dump=[
+                dict(zip(("section", "mask", "name", "value"), entry, strict=True))
+                for entry in entries
+            ],
+        )
+        self.assertEqual(rows["osd.5: osd_deep_scrub_interval"][0], "1d0h")
+        self.assertEqual(rows["osd class:hdd: osd_scrub_begin_hour"][0], "3")
+        self.assertEqual(sum(": " in option for option in rows), 2)
+
+
 class FixedDatetime(datetime):
     """datetime whose now() is NOW."""
 
@@ -598,6 +711,46 @@ class MainTest(unittest.TestCase):
 
     def test_no_matching_pgs_prints_header(self):
         self.assertEqual(len(self.run_main("--pool", "10")), 1)
+
+    def test_config(self):
+        osd_config = {
+            "osd_max_scrubs": {"value": "3"},
+            "osd_scrub_cost": {"value": "10"},
+            "osd_memory_target": {"value": "1"},
+        }
+        outputs = {
+            ("osd", "dump", "-f", "json"): json.dumps(OSD_DUMP),
+            ("config", "ls"): "osd_max_scrubs\nosd_scrub_sleep\nosd_scrub_cost\n",
+            ("config", "get", "osd", "-f", "json"): json.dumps(osd_config),
+            ("config", "dump", "-f", "json"): "[]",
+        }
+
+        def fake_ceph(*args, **_):
+            if args[:2] == ("config", "help"):
+                return json.dumps({"name": args[2], "default": 1, "desc": "?"})
+            if args[:2] == ("config", "get") and len(args) == 4 and "-f" not in args:
+                return "1.0\n"
+            return outputs[args]  # KeyError if the PGs are dumped
+
+        self.addCleanup(signal.signal, signal.SIGPIPE, signal.getsignal(signal.SIGPIPE))
+        out = io.StringIO()
+        with (
+            mock.patch.object(psi, "ceph", fake_ceph),
+            contextlib.redirect_stdout(out),
+        ):
+            psi.main(["--config"])
+        options = [line.split()[:2] for line in out.getvalue().splitlines()]
+        self.assertIn(["osd_max_scrubs", "3"], options)
+        self.assertIn(["osd_scrub_sleep", "1"], options)
+        self.assertIn(["osd_scrub_cost", "10"], options)
+        self.assertNotIn("osd_memory_target", out.getvalue())
+
+    def test_config_rejects_other_options(self):
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            psi.main(["--config", "--queued"])
 
     def test_ceph_failure_exits(self):
         with (

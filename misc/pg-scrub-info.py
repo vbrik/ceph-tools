@@ -51,6 +51,11 @@ OSD, listed or not) and the PG's QUEUE POS. All are "-" unless NEXT SCRUB is "qu
 and "?" if the OSD did not answer. The primary tries its PGs in queue order: requested
 scrubs first, then by scheduled time. Position 1 is not necessarily the next to start:
 a PG is passed over while another of its OSDs has no free scrub slot.
+
+--config prints the scrub configuration instead of the table: the main options, any
+other scrub option that is set for the OSDs, and what is set for single pools, daemons,
+hosts or device classes. DEFAULT is blank if VALUE is the default. Options set in
+ceph.conf or with 'ceph tell' are not seen.
 """
 
 import argparse
@@ -60,6 +65,7 @@ import signal
 import subprocess
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
@@ -107,6 +113,15 @@ WARNING_CHECKS = (
         "mon_warn_pg_not_deep_scrubbed_ratio",
     ),
 )
+
+CONFIG_HEADER = ("OPTION", "VALUE", "DEFAULT", "MEANING")  # with --config
+WARNING_CODES = {"scrub": "PG_NOT_SCRUBBED", "deep": "PG_NOT_DEEP_SCRUBBED"}
+SCRUB_FLAGS = {
+    "noscrub": "Stops scheduled shallow scrubs; in Ceph 17, deep ones too",
+    "nodeep-scrub": "Stops scheduled deep scrubs",
+}
+POOL_INTERVALS = ("scrub_min_interval", "scrub_max_interval", "deep_scrub_interval")
+WEEK_DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 
 POOL_TYPE_ERASURE = 3
 QUEUED = "queued"
@@ -262,6 +277,46 @@ def fmt_count(num: float) -> str:
     else:
         unit = "G"
     return f"{num:.3g}{unit}"
+
+
+def fmt_interval(seconds: str | float) -> str:
+    """Format the value of an option in seconds as a duration."""
+    return fmt_duration(timedelta(seconds=float(seconds)))
+
+
+def fmt_percent(ratio: str | float) -> str:
+    """Format the value of a ratio option: '15%'."""
+    return f"{float(ratio) * 100:.3g}%"
+
+
+def fmt_number(value: str | float) -> str:
+    """Format the value of a numeric option without trailing zeros."""
+    return f"{float(value):g}"
+
+
+def fmt_bool(value: str | bool) -> str:
+    """Format the value of a boolean option as 'yes' or 'no'."""
+    return "yes" if str(value).lower() == "true" else "no"
+
+
+def fmt_range(low: str | int, high: str | int) -> str:
+    """Format the values of a pair of min and max options."""
+    return f"{low}-{high}"
+
+
+def fmt_hours(begin: str | int, end: str | int) -> str:
+    """Format the hours scrubs may start in. Ceph takes begin == end as no limit."""
+    begin, end = int(begin), int(end)
+    return "any" if begin == end else f"{begin:02}:00-{end:02}:00"
+
+
+def fmt_week_days(begin: str | int, end: str | int) -> str:
+    """Format the days scrubs may start on, inclusive (Ceph's end day is exclusive)."""
+    begin, end = int(begin), int(end)
+    if begin == end:
+        return "any"
+    first, last = WEEK_DAYS[begin % 7], WEEK_DAYS[(end - 1) % 7]
+    return first if first == last else f"{first}-{last}"
 
 
 def fmt_date(when: datetime | None) -> str:
@@ -429,6 +484,250 @@ def queue_cells(
     return cells
 
 
+# Sections of --config: options shown in one row, formatter of their values, meaning.
+# Options that the cluster's Ceph version does not have are left out.
+CONFIG_SECTIONS = {
+    "SCHEDULE": (
+        (
+            ("osd_scrub_min_interval",),
+            fmt_interval,
+            "Time from the last scrub of either kind to the next scheduled one",
+        ),
+        (
+            ("osd_scrub_interval_randomize_ratio",),
+            fmt_percent,
+            "Random delay added to that, up to this share of it",
+        ),
+        (
+            ("osd_scrub_max_interval",),
+            fmt_interval,
+            "Shallow scrub is due; before Ceph 20, ignores hours, days and load",
+        ),
+        (
+            ("osd_deep_scrub_interval",),
+            fmt_interval,
+            "Deep scrub is due: the next scrub is a deep one",
+        ),
+        (
+            ("osd_deep_scrub_randomize_ratio",),
+            fmt_percent,
+            "Share of shallow scrubs turned into deep ones; unused in Ceph 20",
+        ),
+        (
+            ("osd_deep_scrub_interval_cv",),
+            fmt_percent,
+            "Random spread of the deep scrub interval; unused before Ceph 20",
+        ),
+    ),
+    "WHEN SCRUBS MAY START": (
+        (
+            ("osd_max_scrubs",),
+            fmt_number,
+            "Scrub slots per OSD; a scrub takes one on every OSD of the PG",
+        ),
+        (
+            ("osd_scrub_begin_hour", "osd_scrub_end_hour"),
+            fmt_hours,
+            "Hours scheduled scrubs may start in, in the OSD's local time",
+        ),
+        (
+            ("osd_scrub_begin_week_day", "osd_scrub_end_week_day"),
+            fmt_week_days,
+            "Days scheduled scrubs may start on",
+        ),
+        (
+            ("osd_scrub_load_threshold",),
+            fmt_number,
+            "Maximum load per CPU, unless load is falling and below average",
+        ),
+        (
+            ("osd_scrub_during_recovery",),
+            fmt_bool,
+            "Scrub on OSDs that are recovering or backfilling PGs",
+        ),
+        (
+            ("osd_scrub_backoff_ratio",),
+            fmt_percent,
+            "Share of attempts (about one per second) skipped at random",
+        ),
+    ),
+    "SPEED AND CLIENT IMPACT": (
+        (
+            ("osd_scrub_sleep",),
+            fmt_number,
+            "Pause between chunks, in seconds; 0 with the mClock scheduler",
+        ),
+        (
+            ("osd_scrub_extended_sleep",),
+            fmt_number,
+            "Same, outside the allowed hours and days, if longer",
+        ),
+        (
+            ("osd_scrub_chunk_min", "osd_scrub_chunk_max"),
+            fmt_range,
+            "Objects per chunk; writes to a chunk wait while it is scrubbed",
+        ),
+        (
+            ("osd_shallow_scrub_chunk_min", "osd_shallow_scrub_chunk_max"),
+            fmt_range,
+            "Same, for shallow scrubs",
+        ),
+        (
+            ("osd_deep_scrub_stride",),
+            lambda value: fmt_size(int(value)),
+            "Bytes a deep scrub reads at a time",
+        ),
+        (
+            ("osd_scrub_priority",),
+            fmt_number,
+            "Priority of scheduled scrubs in the OSD's work queue",
+        ),
+    ),
+    "ERRORS FOUND": (
+        (
+            ("osd_scrub_auto_repair",),
+            fmt_bool,
+            "Repair errors automatically",
+        ),
+        (
+            ("osd_scrub_auto_repair_num_errors",),
+            fmt_number,
+            "Do not repair if a scrub finds more errors than this",
+        ),
+        (
+            ("osd_deep_scrub_large_omap_object_key_threshold",),
+            lambda value: fmt_count(int(value)),
+            "Omap keys of an object that trigger LARGE_OMAP_OBJECTS",
+        ),
+        (
+            ("osd_deep_scrub_large_omap_object_value_sum_threshold",),
+            lambda value: fmt_size(int(value)),
+            "Omap bytes of an object that trigger LARGE_OMAP_OBJECTS",
+        ),
+    ),
+}
+
+
+def query_scrub_options() -> dict[str, dict]:
+    """Return the "value", "default" and "desc" of scrub options, by option name.
+
+    Covers the options in CONFIG_SECTIONS that this Ceph version has, the other scrub
+    options that are set for the OSDs, and the health warning ratios (without "value").
+    """
+    osd_config = json.loads(ceph("config", "get", "osd", "-f", "json"))
+    known = set(ceph("config", "ls").split())
+    names = [
+        name
+        for section in CONFIG_SECTIONS.values()
+        for options, *_ in section
+        for name in options
+        if name in known
+    ]
+    names += [name for name in osd_config if re.match("osd_.*scrub", name)]
+    names += [ratio_option for *_, ratio_option in WARNING_CHECKS]
+    names = list(dict.fromkeys(names))
+    with ThreadPoolExecutor(PARALLEL_TELLS) as pool:
+        infos = pool.map(
+            lambda name: json.loads(ceph("config", "help", name, "-f", "json")), names
+        )
+        options = {info["name"]: info for info in infos}
+    for name, option in options.items():
+        if not name.startswith("mon_"):
+            option["value"] = osd_config.get(name, {}).get("value", option["default"])
+    return options
+
+
+def config_rows(
+    osd_dump: dict,
+    options: dict[str, dict],
+    config_dump: list[dict],
+    mgr_config: dict[str, float],
+) -> list[list[str]]:
+    """Return the rows of --config, in CONFIG_HEADER order.
+
+    options is as returned by query_scrub_options, config_dump the output of
+    'ceph config dump', mgr_config as in pg_warning.
+    """
+    rows = []
+
+    def add_section(title: str, section_rows: list[list[str]]) -> None:
+        if section_rows:
+            rows.extend([[""] * 4] * bool(rows) + [[title, "", "", ""], *section_rows])
+
+    def option_row(names: tuple[str, ...], fmt: Callable, meaning: str) -> list[str]:
+        value = fmt(*(options[name]["value"] for name in names))
+        default = fmt(*(options[name]["default"] for name in names))
+        shown_default = default if default != value else ""
+        return [" / ".join(names), value, shown_default, meaning]
+
+    formatters = {}
+    listed = set()
+    for title, section in CONFIG_SECTIONS.items():
+        present = [entry for entry in section if options.keys() >= set(entry[0])]
+        add_section(title, [option_row(*entry) for entry in present])
+        for names, fmt, _ in present:
+            listed.update(names)
+            if len(names) == 1:
+                formatters[names[0]] = fmt
+
+    warnings = []
+    for name, _, _, interval_option, ratio_option in WARNING_CHECKS:
+        interval, ratio = mgr_config[interval_option], mgr_config[ratio_option]
+        value, default = map(fmt_percent, (ratio, options[ratio_option]["default"]))
+        kind = "scrub" if name == "scrub" else "deep scrub"
+        limit = fmt_interval(interval * (1 + ratio))
+        meaning = f"{limit} after the last {kind} ({value} past due)"
+        meaning = f"{WARNING_CODES[name]}: {meaning if ratio else 'disabled'}"
+        warnings.append(
+            [ratio_option, value, default if default != value else "", meaning]
+        )
+    add_section("HEALTH WARNINGS", warnings)
+
+    others = [
+        option_row((name,), lambda value: str(value).lower(), option["desc"])
+        for name, option in options.items()
+        if name not in listed and "value" in option
+    ]
+    add_section("OTHER OPTIONS SET", others)
+
+    flags = [
+        [flag, "set" if flag in osd_dump["flags_set"] else "not set", "", meaning]
+        for flag, meaning in SCRUB_FLAGS.items()
+    ]
+    add_section("CLUSTER FLAGS", flags)
+
+    pool_rows = []
+    for pool in osd_dump["pools"]:
+        name = pool["pool_name"]
+        pool_flags = pool["flags_names"].split(",")
+        for flag, meaning in SCRUB_FLAGS.items():
+            if flag in pool_flags:
+                pool_rows.append([f"{name}: {flag}", "set", "", meaning])
+        # As in Ceph, a pool option of 0 means unset.
+        for option, fmt in (
+            *((option, fmt_interval) for option in POOL_INTERVALS),
+            ("scrub_priority", fmt_number),
+        ):
+            if value := pool["options"].get(option):
+                meaning = f"Overrides osd_{option}"
+                pool_rows.append([f"{name}: {option}", fmt(value), "", meaning])
+    add_section(
+        "POOLS", pool_rows or [["none", "", "", "No pool has its own settings"]]
+    )
+
+    # 'ceph config get osd' and 'mgr' leave out what is set for only some daemons.
+    partial = []
+    for entry in config_dump:
+        name, section, mask = entry["name"], entry["section"], entry["mask"]
+        if re.match("(osd|mon_warn)_.*scrub", name) and (mask or "." in section):
+            target = f"{section} {mask}".rstrip()
+            value = formatters.get(name, str)(entry["value"])
+            meaning = "Overrides the value above for these daemons"
+            partial.append([f"{target}: {name}", value, "", meaning])
+    add_section("SINGLE DAEMONS, HOSTS OR DEVICE CLASSES", partial)
+    return rows
+
+
 def format_table(
     header: tuple[str, ...], rows: list[list[str]], timestamps: bool
 ) -> str:
@@ -463,7 +762,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--timestamps", action="store_true", help="add date columns, in local time"
     )
+    parser.add_argument(
+        "--config",
+        action="store_true",
+        help="print the cluster's scrub configuration instead of the table "
+        "(not with other options)",
+    )
     args = parser.parse_args(argv)
+    if args.config and (args.pool or args.queued or args.clean or args.timestamps):
+        parser.error("--config cannot be combined with other options")
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # no traceback when piped to head
 
     osd_dump = json.loads(ceph("osd", "dump", "-f", "json"))
@@ -477,6 +784,11 @@ def main(argv: list[str] | None = None) -> None:
         for *_, interval_option, ratio_option in WARNING_CHECKS
         for option in (interval_option, ratio_option)
     }
+    if args.config:
+        config_dump = json.loads(ceph("config", "dump", "-f", "json"))
+        rows = config_rows(osd_dump, query_scrub_options(), config_dump, mgr_config)
+        print(format_table(CONFIG_HEADER, rows, args.timestamps))
+        return
     pgs = json.loads(ceph("pg", "dump", "pgs", "-f", "json"))["pg_stats"]
 
     hidden = {
