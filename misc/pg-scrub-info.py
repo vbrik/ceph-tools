@@ -14,13 +14,21 @@ STATUS is the first of these that applies:
   queued        not overdue, but in Ceph's scrub queue: its scheduled time passed
   clean         none of the above
 
-queued and clean PGs are listed only with --queued and --clean.
+queued and clean PGs are listed only with --queued and --clean, or if they have a
+WARNING.
+
+WARNING shows which health warnings the PG triggers: "scrub" for PG_NOT_SCRUBBED,
+"deep" for PG_NOT_DEEP_SCRUBBED, "scrub,deep" for both. A warning persists until
+the scrub completes.
 
 A shallow scrub is due osd_scrub_max_interval after the last scrub of either
 kind, a deep scrub osd_deep_scrub_interval after the last deep one. Pool options
 scrub_max_interval and deep_scrub_interval override these. The health warnings
-PG_NOT_SCRUBBED and PG_NOT_DEEP_SCRUBBED appear later than that. PAST DUE is the
-time since the due date, "-" if it is still ahead, "?" if the PG was never scrubbed.
+appear later, once the PG is past due by mon_warn_pg_not_scrubbed_ratio or
+mon_warn_pg_not_deep_scrubbed_ratio of the interval (0 disables the warning). The
+warnings use the mgr's settings, including its intervals; the due dates use the OSDs'.
+PAST DUE is the time since the due date, "-" if it is still ahead, "?" if the PG was
+never scrubbed.
 
 OSDS is the pool's size: k+m, or the number of replicas. SIZE is per shard or
 replica, including omap (as of the last deep scrub); it largely determines how long
@@ -61,6 +69,7 @@ HEADER = (
     "SIZE",
     "OBJECTS",
     "STATUS",
+    "WARNING",
     "PROGRESS",
     "ELAPSED",
     "ETA",
@@ -79,6 +88,25 @@ QUEUE_HEADER = ("PRIMARY", "QUEUE SIZE", "QUEUE POS")  # only with --queued
 DATE_COLUMNS = {"LAST SCRUB", "LAST DEEP", "NEXT SCRUB DATE"}  # only with --timestamps
 RIGHT_ALIGNED = {"OSDS", "SIZE", "OBJECTS", "PROGRESS", "AVG MiB/s", "AVG OBJ/s"}
 RIGHT_ALIGNED |= set(QUEUE_HEADER)
+
+# WARNING cell, PG timestamp, pool option and mgr options (interval, ratio) of
+# PG_NOT_SCRUBBED and PG_NOT_DEEP_SCRUBBED
+WARNING_CHECKS = (
+    (
+        "scrub",
+        "last_scrub_stamp",
+        "scrub_max_interval",
+        "osd_scrub_max_interval",
+        "mon_warn_pg_not_scrubbed_ratio",
+    ),
+    (
+        "deep",
+        "last_deep_scrub_stamp",
+        "deep_scrub_interval",
+        "osd_deep_scrub_interval",
+        "mon_warn_pg_not_deep_scrubbed_ratio",
+    ),
+)
 
 POOL_TYPE_ERASURE = 3
 QUEUED = "queued"
@@ -167,6 +195,24 @@ def pg_status(
     if is_due(last_scrub, scrub_interval, now):
         return "due-scrub"
     return QUEUED if next_scrub(pg, now) == QUEUED else "clean"
+
+
+def pg_warning(
+    pg: dict, pool: dict, now: datetime, mgr_config: dict[str, float]
+) -> str:
+    """Return the PG's WARNING cell, by the rules of PGMap::get_health_checks().
+
+    mgr_config holds the mgr's values of the options in WARNING_CHECKS.
+    """
+    # Not from 'ceph health detail': it lists only the first mon_health_max_detail PGs.
+    warnings = []
+    for name, stamp, pool_option, interval_option, ratio_option in WARNING_CHECKS:
+        interval = pool["options"].get(pool_option) or mgr_config[interval_option]
+        ratio = mgr_config[ratio_option]
+        limit = timedelta(seconds=interval * (1 + ratio))
+        if ratio and is_due(parse_stamp(pg[stamp]), limit, now):
+            warnings.append(name)
+    return ",".join(warnings) or "-"
 
 
 def shard_size(pg: dict, pool: dict, ec_profiles: dict[str, dict]) -> int:
@@ -264,6 +310,7 @@ def pg_row(
     now: datetime,
     scrub_interval: timedelta,
     deep_interval: timedelta,
+    mgr_config: dict[str, float],
 ) -> list[str]:
     """Return the PG's table cells, in HEADER order."""
     size = shard_size(pg, pool, ec_profiles)
@@ -277,6 +324,7 @@ def pg_row(
         fmt_size(size),
         fmt_count(pg["stat_sum"]["num_objects"]),
         pg_status(pg, now, scrub_interval, deep_interval),
+        pg_warning(pg, pool, now, mgr_config),
         *progress_cells(pg, pool, size),
         fmt_date(last_scrub),
         fmt_duration(now - last_scrub) if last_scrub else "-",
@@ -295,14 +343,16 @@ def build_rows(
     now: datetime,
     scrub_interval: float,
     deep_interval: float,
+    mgr_config: dict[str, float],
     *,
     hidden: set[str],
     pool_id: int | None = None,
 ) -> list[list[str]]:
     """Return the table rows, sorted by PG ID.
 
-    The intervals are the cluster-wide ones, in seconds. hidden holds the
-    statuses to leave out. pool_id restricts the table to one pool.
+    The intervals are the cluster-wide ones of the OSDs, in seconds; mgr_config is
+    as in pg_warning. hidden holds the statuses to leave out, except for PGs that
+    trigger a health warning. pool_id restricts the table to one pool.
     """
     pools = {p["pool"]: p for p in osd_dump["pools"]}
     rows = {}
@@ -321,8 +371,10 @@ def build_rows(
             now,
             timedelta(seconds=options.get("scrub_max_interval") or scrub_interval),
             timedelta(seconds=options.get("deep_scrub_interval") or deep_interval),
+            mgr_config,
         )
-        if row[HEADER.index("STATUS")] not in hidden:
+        cells = dict(zip(HEADER, row, strict=True))
+        if cells["STATUS"] not in hidden or cells["WARNING"] != "-":
             rows[pool["pool"], int(seed, 16)] = row
     return [row for _, row in sorted(rows.items())]
 
@@ -416,10 +468,15 @@ def main(argv: list[str] | None = None) -> None:
 
     osd_dump = json.loads(ceph("osd", "dump", "-f", "json"))
     pool_id = find_pool(osd_dump["pools"], args.pool) if args.pool else None
-    # shortcut: ignores intervals set for single OSDs or in ceph.conf, query the
-    # OSDs ('ceph config show') if a cluster has those.
+    # shortcut: ignores options set for single daemons or in ceph.conf, query the
+    # daemons ('ceph config show') if a cluster has those.
     scrub_interval = float(ceph("config", "get", "osd", "osd_scrub_max_interval"))
     deep_interval = float(ceph("config", "get", "osd", "osd_deep_scrub_interval"))
+    mgr_config = {
+        option: float(ceph("config", "get", "mgr", option))
+        for *_, interval_option, ratio_option in WARNING_CHECKS
+        for option in (interval_option, ratio_option)
+    }
     pgs = json.loads(ceph("pg", "dump", "pgs", "-f", "json"))["pg_stats"]
 
     hidden = {
@@ -432,6 +489,7 @@ def main(argv: list[str] | None = None) -> None:
         now,
         scrub_interval,
         deep_interval,
+        mgr_config,
         hidden=hidden,
         pool_id=pool_id,
     )

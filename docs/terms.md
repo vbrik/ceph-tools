@@ -110,10 +110,16 @@ shallow one too.
 **Due.** A shallow scrub is due `osd_scrub_max_interval` after the last scrub
 of either kind, a deep scrub `osd_deep_scrub_interval` after the last deep
 one, unless the pool's `scrub_max_interval` or `deep_scrub_interval` option
-overrides these. `PG_NOT_SCRUBBED` and `PG_NOT_DEEP_SCRUBBED` appear later:
-by default, 1.5 and 1.75 intervals after the last scrub.
-*Past due* is the time since the due date; a running scrub is past due until
-it completes.
+overrides these. *Past due* is the time since the due date; a running scrub is
+past due until it completes.
+
+**Warning.** The health warnings a PG triggers: *scrub* is `PG_NOT_SCRUBBED`,
+*deep* is `PG_NOT_DEEP_SCRUBBED`. They appear later than the due date: by
+default, 1.5 intervals after the last scrub of either kind and 1.75 intervals
+after the last deep one (`mon_warn_pg_not_scrubbed_ratio` 0.5,
+`mon_warn_pg_not_deep_scrubbed_ratio` 0.75; 0 disables the warning). The mgr applies its own settings, including the
+intervals. If these are set only for the OSDs, a PG can trigger a warning before
+it is due.
 
 **Status.** The first of these that applies:
 

@@ -137,11 +137,12 @@ always matches the installed version. `--print-completion` also takes `zsh`,
 - **`misc/pg-scrub-info.py`**: List PGs that are overdue for a scrub or
   deep scrub, or being scrubbed: progress, ETA, read rate and object
   rate of running scrubs, age of the last scrubs and how far past due they
-  are, time of the next one, and the shard size and object count that
+  are, whether the PG triggers `PG_NOT_SCRUBBED` or `PG_NOT_DEEP_SCRUBBED`,
+  time of the next scrub, and the shard size and object count that
   determine how long it takes. `--queued` and `--clean` add the other PGs,
   `--queued` also the position of each queued PG in the scrub queue of its
   primary OSD. `--pool` restricts to one pool, `--timestamps` adds dates.
-  [docs/terms.md](docs/terms.md#scrubbing) defines the statuses.
+  [docs/terms.md](docs/terms.md#scrubbing) defines the statuses and warnings.
 - **`scrub-all-pgs-that-need-it-bad-dontuse.py`**: Do not use. Runs
   `ceph tell osd.N scrub`/`deep_scrub` on every PG that is behind on
   scrubbing, which clears the health warning by faking the PG's scrub

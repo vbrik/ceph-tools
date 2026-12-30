@@ -23,6 +23,12 @@ DAY = 86400
 SCRUB_INTERVAL, DEEP_INTERVAL = 7 * DAY, 14 * DAY
 NEVER = "0.000000"
 ALL_STATUSES = {"queued", "clean"}
+MGR_CONFIG = {
+    "osd_scrub_max_interval": SCRUB_INTERVAL,
+    "osd_deep_scrub_interval": DEEP_INTERVAL,
+    "mon_warn_pg_not_scrubbed_ratio": 0.5,
+    "mon_warn_pg_not_deep_scrubbed_ratio": 0.75,
+}
 
 
 def stamp(days_ago):
@@ -71,10 +77,17 @@ OSD_DUMP = {
 }
 
 
-def rows(pgs, hidden=frozenset(), osd_dump=OSD_DUMP, **kw):
+def rows(pgs, hidden=frozenset(), osd_dump=OSD_DUMP, mgr_config=MGR_CONFIG, **kw):
     """Return build_rows' rows as {column: cell} dicts."""
     built = psi.build_rows(
-        pgs, osd_dump, NOW, SCRUB_INTERVAL, DEEP_INTERVAL, hidden=hidden, **kw
+        pgs,
+        osd_dump,
+        NOW,
+        SCRUB_INTERVAL,
+        DEEP_INTERVAL,
+        mgr_config,
+        hidden=hidden,
+        **kw,
     )
     return [dict(zip(psi.HEADER, row, strict=True)) for row in built]
 
@@ -298,6 +311,55 @@ class RowsTest(unittest.TestCase):
         self.assertEqual([r["PGID"] for r in rows(pgs)], ["2.2", "2.f", "2.10", "10.0"])
 
 
+class WarningTest(unittest.TestCase):
+    """The scrub warning appears after 10.5 days, the deep scrub one after 24.5."""
+
+    def check(self, expected, options=None, mgr_config=None, **kw):
+        pool = OSD_DUMP["pools"][0] | {"options": options or {}}
+        [row] = rows(
+            [make_pg(**kw)],
+            osd_dump=OSD_DUMP | {"pools": [pool]},
+            mgr_config=MGR_CONFIG | (mgr_config or {}),
+        )
+        self.assertEqual(row["WARNING"], expected)
+
+    def test_thresholds(self):
+        self.check("-", scrub=10.49, deep=24.49)
+        self.check("scrub", scrub=10.51, deep=24.49)
+        self.check("deep", scrub=10.49, deep=24.51)
+        self.check("scrub,deep", scrub=10.51, deep=24.51)
+
+    def test_never_scrubbed(self):
+        self.check("scrub,deep", scrub=NEVER, deep=NEVER)
+
+    def test_warning_persists_while_scrubbing(self):
+        running = {
+            "state": "active+scrubbing+deep",
+            "schedule": "deep scrubbing for 9s",
+        }
+        self.check("deep", deep=25, **running)
+
+    def test_ratio_of_0_disables_the_warning(self):
+        kw = {"scrub": 100, "deep": NEVER}
+        self.check("deep", mgr_config={"mon_warn_pg_not_scrubbed_ratio": 0}, **kw)
+        self.check("scrub", mgr_config={"mon_warn_pg_not_deep_scrubbed_ratio": 0}, **kw)
+
+    def test_pool_options_override_intervals(self):
+        self.check("scrub", options={"scrub_max_interval": 2 * DAY}, scrub=3.01)
+        self.check("-", options={"deep_scrub_interval": 30 * DAY}, deep=52)
+        self.check("deep", options={"deep_scrub_interval": 0}, deep=25)
+
+    def test_uses_intervals_of_the_mgr_not_of_the_osds(self):
+        self.check("deep", mgr_config={"osd_deep_scrub_interval": 2 * DAY}, deep=4)
+        self.check("-", mgr_config={"osd_deep_scrub_interval": 90 * DAY}, deep=25)
+
+    def test_pg_with_warning_is_never_hidden(self):
+        mgr_config = MGR_CONFIG | {"osd_deep_scrub_interval": 2 * DAY}
+        pgs = [make_pg("1.0", deep=4), make_pg("1.1", deep=3)]
+        [row] = rows(pgs, hidden=ALL_STATUSES, mgr_config=mgr_config)
+        self.assertEqual((row["PGID"], row["STATUS"]), ("1.0", "clean"))
+
+
 def make_job(pgid, days_ago):
     """Return a dump_scrubs entry scheduled `days_ago`, or at a literal timestamp."""
     when = days_ago if isinstance(days_ago, str) else stamp(days_ago)
@@ -487,6 +549,11 @@ class MainTest(unittest.TestCase):
             ("config", "get", "osd", "osd_scrub_max_interval"): f"{SCRUB_INTERVAL}.0\n",
             ("config", "get", "osd", "osd_deep_scrub_interval"): f"{DEEP_INTERVAL}.0\n",
         }
+        for option, value in MGR_CONFIG.items():
+            # The mgr's deep scrub interval is shorter: 1.75 * 11 days < 20 days.
+            if option == "osd_deep_scrub_interval":
+                value = 11 * DAY
+            outputs["config", "get", "mgr", option] = f"{value:.6f}\n"
         if "--queued" in argv:  # otherwise, asking an OSD is a KeyError
             tell = ("tell", "osd.5", "dump_scrubs", "-f", "json")
             outputs[tell] = json.dumps([make_job("1.1", 3)])
@@ -505,6 +572,14 @@ class MainTest(unittest.TestCase):
         self.assertEqual([line.split()[0] for line in lines], ["PGID", "1.1", "2.0"])
         self.assertNotIn("LAST SCRUB", lines[0])
         self.assertNotIn("NEXT SCRUB DATE", lines[0])
+
+    def test_warnings_use_the_config_of_the_mgr(self):
+        _, *lines = self.run_main("--clean")
+        warning = psi.HEADER.index("WARNING")
+        self.assertEqual(
+            [line.replace("GiB", "").split()[warning] for line in lines],
+            ["-", "deep", "deep"],
+        )
 
     def test_options(self):
         lines = self.run_main("--pool", "rep", "--queued", "--clean", "--timestamps")
