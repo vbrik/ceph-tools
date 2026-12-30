@@ -490,6 +490,55 @@ class QueueCellsTest(unittest.TestCase):
         self.assertEqual(cells, {"1.0": ["?", "?"], "1.1": ["1", "1"]})
 
 
+class SortTest(unittest.TestCase):
+    def check(self, column, *expected, last=()):
+        """Check that cells sort in this order, and `last` at the end even if reversed."""
+        for reverse in (False, True):
+            ordered = [*(expected[::-1] if reverse else expected), *last]
+            shuffled = [[cell] for cell in sorted(ordered)]
+            with self.subTest(column, reverse=reverse):
+                result = psi.sort_rows((column,), shuffled, column, reverse=reverse)
+                self.assertEqual([cell for [cell] in result], ordered)
+
+    def test_pg_ids(self):
+        self.check("PGID", "2.9", "2.a", "2.10", "10.0")
+
+    def test_durations(self):
+        self.check("ETA", "0m", "59m", "1h0m", "9h59m", "2d3h", "19d2h", last=["-"])
+        self.check("ETA", "00h59m", "01h00m", "2d03h", "19d02h", last=["-"])
+
+    def test_queued_comes_before_future_scrubs(self):
+        self.check("NEXT_SCRUB", "queued", "0m", "1d2h", last=["-"])
+
+    def test_never_scrubbed_is_most_past_due(self):
+        self.check("DEEP_PAST_DUE", "0m", "100d0h", "?", last=["-"])
+
+    def test_numbers(self):
+        self.check(
+            "SIZE", "0 B", "1023 B", "1.0 KiB", "900.0 MiB", "1.5 GiB", "1.0 TiB"
+        )
+        self.check("OBJECTS", "0", "999", "1k", "677k", "3.12M", "1G")
+        self.check("PROGRESS", "0%", "9%", "42%", "100%", last=["-"])
+        self.check("AVG_OBJ/s", "1e-05", "0.5", "21.6", "1.2k", last=["-"])
+
+    def test_queue_position_of_silent_osd_is_unknown(self):
+        self.check("Q_POS", "1", "2", "10", last=["-"])
+        self.check("Q_POS", "1", "2", "10", last=["?"])
+
+    def test_text_and_dates(self):
+        self.check("WARNING", "deep", "scrub", "scrub,deep", last=["-"])
+        self.check("LAST_DEEP", "2026-09-30 10:00", "2026-12-01 09:00", last=["-"])
+
+    def test_ties_keep_their_order(self):
+        rows = [["1.0", "5"], ["1.1", "-"], ["1.2", "7"], ["1.3", "5"], ["1.4", "-"]]
+        for reverse, expected in (
+            (False, ["1.0", "1.3", "1.2", "1.1", "1.4"]),
+            (True, ["1.2", "1.0", "1.3", "1.1", "1.4"]),
+        ):
+            result = psi.sort_rows(("PGID", "OSDS"), rows, "OSDS", reverse=reverse)
+            self.assertEqual([pgid for pgid, _ in result], expected)
+
+
 class QueryScrubsTest(unittest.TestCase):
     def test_no_osds(self):
         self.assertEqual(psi.query_scrubs([]), {})
@@ -806,12 +855,44 @@ class MainTest(unittest.TestCase):
         self.assertIn(["osd_scrub_cost", "10"], options)
         self.assertNotIn("osd_memory_target", out.getvalue())
 
-    def test_config_rejects_other_options(self):
-        with (
-            contextlib.redirect_stderr(io.StringIO()),
-            self.assertRaises(SystemExit),
+    def test_sort(self):
+        def pgids(*argv):
+            lines = self.run_main("--running", "--queued", "--clean", *argv)
+            return [line.split()[0] for line in lines[1:]]
+
+        self.assertEqual(pgids("--sort", "DEEP_AGE"), ["1.0", "2.1", "1.1", "2.0"])
+        self.assertEqual(
+            pgids("--sort", "DEEP_AGE", "--reverse"), ["1.1", "2.0", "1.0", "2.1"]
+        )
+        self.assertEqual(pgids("--sort", "Q_POS"), ["1.1", "1.0", "2.0", "2.1"])
+        # A column that is not shown.
+        self.assertEqual(pgids("--sort", "LAST_DEEP"), ["1.1", "2.0", "1.0", "2.1"])
+        self.assertEqual(pgids("--reverse"), ["2.1", "2.0", "1.1", "1.0"])
+
+    def test_sort_rejects_columns_the_table_does_not_have(self):
+        for column, message in (
+            ("NOPE", "invalid choice"),
+            ("Q_POS", "requires --queued"),
         ):
-            psi.main(["--config", "--running"])
+            err = io.StringIO()
+            with (
+                self.subTest(column),
+                contextlib.redirect_stderr(err),
+                self.assertRaises(SystemExit),
+            ):
+                psi.main(["--sort", column])
+            self.assertIn(message, err.getvalue())
+
+    def test_config_rejects_other_options(self):
+        for argv in (["--running"], ["--sort", "PGID"], ["--reverse"]):
+            err = io.StringIO()
+            with (
+                self.subTest(argv),
+                contextlib.redirect_stderr(err),
+                self.assertRaises(SystemExit),
+            ):
+                psi.main(["--config", *argv])
+            self.assertIn("cannot be combined", err.getvalue())
 
     def test_ceph_failure_exits(self):
         with (
@@ -1027,6 +1108,8 @@ class StateTest(unittest.TestCase):
             ["--queued"],
             ["--pool", "1"],
             ["--config"],
+            ["--sort", "PGID"],
+            ["--reverse"],
             ["--load-state", "x"],
         ):
             with self.subTest(argv), self.assertRaises(SystemExit):
@@ -1079,6 +1162,24 @@ class CaptureTest(unittest.TestCase):
         queued = {pgid for pgid, c in cells.items() if c[0] == "queued"}
         primaries = {pg["acting_primary"] for pg in pgs if pg["pgid"] in queued}
         self.assertEqual(len(primaries), sum(cells[p][2] == "1" for p in queued))
+
+    def test_sort_by_every_column(self):
+        everything = ("--running", "--queued", "--clean", "--timestamps")
+        unsorted = self.replay(*everything)
+        self.assertEqual(self.replay(*everything, "--sort", "PGID"), unsorted)
+        for column in unsorted[0].split():
+            with self.subTest(column):
+                lines = self.replay(*everything, "--sort", column)
+                self.assertEqual(lines[0], unsorted[0])
+                self.assertCountEqual(lines, unsorted)
+
+    def test_sort_finds_the_most_overdue_pg(self):
+        argv = ("--queued", "--sort", "DEEP_PAST_DUE", "--reverse")
+        pgs = json.loads((self.CAPTURE / "pg_dump_pgs.json").read_text())
+        stamps = {pg["pgid"]: pg["last_deep_scrub_stamp"] for pg in pgs}
+        # No pool of the capture has its own interval: the oldest is the most overdue.
+        table = parse_table(self.replay(*argv))
+        self.assertEqual(next(iter(table)), min(table, key=stamps.get))
 
     def test_acting_sets_explain_the_queue(self):
         """Every queued PG has an OSD whose osd_max_scrubs (3) slots are all in use."""

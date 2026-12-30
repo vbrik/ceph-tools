@@ -145,7 +145,8 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   determine how long it takes. `--running` (the default), `--queued`
   (includes overdue PGs) and `--clean` select the PGs and can be combined;
   `--queued` also shows the position of each queued PG in the scrub queue of
-  its primary OSD. `--pool` restricts to one pool, `--timestamps` adds dates.
+  its primary OSD. `--pool` restricts to one pool, `--timestamps` adds dates,
+  `--sort COLUMN` sorts by any column (`--reverse`: in descending order).
   `--config` instead explains the cluster's scrub configuration: schedule,
   limits, health warning thresholds, flags, and pool and OSD overrides.
   `--save-state DIR` captures the cluster state, anonymized, and

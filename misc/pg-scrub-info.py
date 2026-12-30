@@ -60,6 +60,12 @@ queue order: requested scrubs first, then by scheduled time. Position 1 is not
 necessarily the next to start: a PG is passed over while another of its OSDs has no
 free scrub slot.
 
+--sort takes any column name above, including the date columns when they are not shown;
+Q_SIZE and Q_POS require --queued. The order is ascending, or descending with --reverse;
+PGs with the same cell are in PG ID order. "queued" sorts as the shortest NEXT_SCRUB, and
+"?" (never scrubbed) as the longest SCRUB_PAST_DUE or DEEP_PAST_DUE. "-", and "?" in Q_SIZE
+and Q_POS, are always last.
+
 --config prints the scrub configuration instead of the table: the main options, any
 other scrub option that is set for the OSDs, and what is set for single pools, daemons,
 hosts or device classes. DEFAULT is blank if VALUE is the default. Options set in
@@ -567,6 +573,44 @@ def queue_cells(
     return cells
 
 
+# Units of fmt_duration (in minutes), fmt_count, fmt_size and percentages
+UNITS = {"m": 1, "h": 60, "d": 1440, "k": 1e3, "M": 1e6, "G": 1e9, "%": 1, "": 1}
+UNITS |= {"B": 1, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "TiB": 2**40}
+
+
+def sort_value(column: str, cell: str) -> Any:
+    """Return what to sort the cell by. None if it has no value."""
+    if cell == "-" or (cell == "?" and column in QUEUE_HEADER):
+        return None
+    if column == "PGID":
+        pool, seed = cell.split(".")
+        return int(pool), int(seed, 16)
+    if column in {"WARNING", "STATUS"} | DATE_COLUMNS:
+        return cell
+    if cell == QUEUED:
+        return -1
+    if cell == "?":  # never scrubbed
+        return float("inf")
+    # shortcut: PGs whose cells differ only before rounding count as equal, sort by raw
+    # values if that matters.
+    parts = re.findall(r"([\d.]+(?:e[-+]\d+)?) ?([A-Za-z%]*)", cell)
+    return sum(float(number) * UNITS[unit] for number, unit in parts)
+
+
+def sort_rows(
+    header: tuple[str, ...], rows: list[list[str]], column: str, *, reverse: bool
+) -> list[list[str]]:
+    """Return the rows sorted by a column, those without a value last.
+
+    Rows with equal cells keep their order, also with reverse.
+    """
+    at = header.index(column)
+    values = [(sort_value(column, row[at]), row) for row in rows]
+    present = [entry for entry in values if entry[0] is not None]
+    present.sort(key=lambda entry: entry[0], reverse=reverse)
+    return [row for _, row in present] + [row for value, row in values if value is None]
+
+
 # Sections of --config: options shown in one row, formatter of their values, meaning.
 # Options that the cluster's Ceph version does not have are left out.
 CONFIG_SECTIONS = {
@@ -983,6 +1027,15 @@ def main(argv: list[str] | None = None) -> None:
         "--timestamps", action="store_true", help="add date columns, in local time"
     )
     parser.add_argument(
+        "--sort",
+        choices=(*HEADER, *QUEUE_HEADER),
+        metavar="COLUMN",
+        help="sort by this column, e.g. DEEP_PAST_DUE, in ascending order (default: PGID)",
+    )
+    parser.add_argument(
+        "--reverse", action="store_true", help="sort in descending order"
+    )
+    parser.add_argument(
         "--config",
         action="store_true",
         help="print the cluster's scrub configuration instead of the table "
@@ -1004,11 +1057,14 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     selected = [name for name in STATUS_GROUPS if getattr(args, name)]
-    table_options = args.pool or selected or args.timestamps
+    sorting = args.sort or args.reverse
+    table_options = args.pool or selected or args.timestamps or sorting
     if args.save_state and (table_options or args.config or args.load_state):
         parser.error("--save-state cannot be combined with other options")
     if args.config and table_options:
         parser.error("--config cannot be combined with table options")
+    if args.sort in QUEUE_HEADER and not args.queued:
+        parser.error(f"--sort {args.sort} requires --queued")
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # no traceback when piped to head
 
     if args.save_state:
@@ -1050,6 +1106,7 @@ def main(argv: list[str] | None = None) -> None:
         at = HEADER.index("NEXT_SCRUB") + 1
         header = HEADER[:at] + QUEUE_HEADER + HEADER[at:]
         rows = [r[:at] + cells.get(r[0], no_cells) + r[at:] for r in rows]
+    rows = sort_rows(header, rows, args.sort or "PGID", reverse=args.reverse)
     print(format_table(header, rows, args.timestamps))
 
 
