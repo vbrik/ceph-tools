@@ -30,8 +30,10 @@ depends on OBJECTS instead.
 PROGRESS is the share of the PG's objects scrubbed so far. ETA (time left) and AVG
 MiB/s extrapolate from it, as if all objects took equally long and were equally
 large. AVG MiB/s is what each OSD has read on average since the start; it is "-"
-for shallow scrubs, which read no data. All four are "-" unless a scrub is running,
-and while a starting scrub is still reserving its OSDs or a scrub is blocked.
+for shallow scrubs, which read no data. AVG OBJ/s is the number of the PG's objects
+scrubbed per second on average since the start. All these and ELAPSED are "-" unless
+a scrub is running, and while a starting scrub is still reserving its OSDs or a scrub
+is blocked.
 
 NEXT SCRUB is "-" while a scrub is running or if none is scheduled. Ceph does not
 report the scheduled time of queued PGs.
@@ -55,6 +57,7 @@ HEADER = (
     "ELAPSED",
     "ETA",
     "AVG MiB/s",
+    "AVG OBJ/s",
     "LAST SCRUB",
     "SCRUB AGE",
     "SCRUB PAST DUE",
@@ -65,7 +68,7 @@ HEADER = (
     "NEXT SCRUB",
 )
 DATE_COLUMNS = {"LAST SCRUB", "LAST DEEP", "NEXT SCRUB DATE"}  # only with --timestamps
-RIGHT_ALIGNED = {"OSDS", "SIZE", "OBJECTS", "PROGRESS", "AVG MiB/s"}
+RIGHT_ALIGNED = {"OSDS", "SIZE", "OBJECTS", "PROGRESS", "AVG MiB/s", "AVG OBJ/s"}
 
 POOL_TYPE_ERASURE = 3
 QUEUED = "queued"
@@ -212,27 +215,30 @@ def fmt_past_due(last: datetime | None, interval: timedelta, now: datetime) -> s
 
 
 def progress_cells(pg: dict, pool: dict, size: int) -> list[str]:
-    """Return the PG's PROGRESS, ELAPSED, ETA and AVG MiB/s cells.
+    """Return the PG's PROGRESS, ELAPSED, ETA, AVG MiB/s and AVG OBJ/s cells.
 
     size is the PG's shard size in bytes.
     """
     elapsed = scrub_elapsed(pg)
     # Without a running scrub, objects_scrubbed is left over from the last one.
     if elapsed is None:
-        return ["-"] * 4
+        return ["-"] * 5
     num_objects = pg["stat_sum"]["num_objects"]
     # Ceph 17 does not count the scrubbed objects of single-replica PGs.
     uncounted = pool["size"] == 1 and not pg["objects_scrubbed"]
     if not num_objects or uncounted:
-        return ["-", fmt_duration(elapsed), "-", "-"]
+        return ["-", fmt_duration(elapsed), "-", "-", "-"]
     # Capped: objects may be deleted during the scrub.
     done = min(1.0, pg["objects_scrubbed"] / num_objects)
-    eta = rate = "-"
+    eta = read_rate = object_rate = "-"
     if done and elapsed:
+        seconds = elapsed.total_seconds()
         eta = fmt_duration(elapsed / done - elapsed)
+        object_rate = fmt_count(pg["objects_scrubbed"] / seconds)
         if "deep" in pg["state"].split("+"):
-            rate = f"{size * done / 2**20 / elapsed.total_seconds():.1f}"
-    return [f"{int(done * 100)}%", fmt_duration(elapsed), eta, rate]
+            read_rate = f"{size * done / 2**20 / seconds:.1f}"
+    progress = f"{int(done * 100)}%"
+    return [progress, fmt_duration(elapsed), eta, read_rate, object_rate]
 
 
 def pg_row(

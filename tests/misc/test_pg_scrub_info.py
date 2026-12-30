@@ -177,31 +177,36 @@ class RowsTest(unittest.TestCase):
     def progress(self, pgid="2.0", **kw):
         """Return the progress cells of a PG."""
         [row] = rows([make_pg(pgid, **kw)])
-        return [row[c] for c in ("PROGRESS", "ELAPSED", "ETA", "AVG MiB/s")]
+        columns = ("PROGRESS", "ELAPSED", "ETA", "AVG MiB/s", "AVG OBJ/s")
+        return [row[c] for c in columns]
 
     def test_progress_of_deep_scrub(self):
         kw = {"state": "active+scrubbing+deep", "schedule": "deep scrubbing for 1000s"}
         quarter = 676000 // 4
         # A quarter of a 10 GiB shard in 1000 s, or of an 80 GiB replica.
         self.assertEqual(
-            self.progress(scrubbed=quarter, **kw), ["25%", "16m", "50m", "2.6"]
+            self.progress(scrubbed=quarter, **kw), ["25%", "16m", "50m", "2.6", "169"]
         )
-        self.assertEqual(self.progress("1.0", scrubbed=quarter, **kw)[3], "20.5")
+        # The object rate does not depend on the shard size.
+        self.assertEqual(
+            self.progress("1.0", scrubbed=quarter, **kw)[3:], ["20.5", "169"]
+        )
 
-    def test_progress_of_shallow_scrub_has_no_rate(self):
+    def test_progress_of_shallow_scrub_has_no_read_rate(self):
         kw = {"state": "active+scrubbing", "schedule": "scrubbing for 60s"}
         cells = self.progress(scrubbed=676000 // 2, **kw)
-        self.assertEqual(cells, ["50%", "1m", "1m", "-"])
+        self.assertEqual(cells, ["50%", "1m", "1m", "-", "5.63k"])
 
     def test_progress_at_the_extremes(self):
         kw = {"state": "active+scrubbing+deep"}
         self.assertEqual(
             self.progress(scrubbed=0, schedule="deep scrubbing for 0s", **kw),
-            ["0%", "0m", "-", "-"],
+            ["0%", "0m", "-", "-", "-"],
         )
         # Objects deleted during the scrub.
         over = self.progress(scrubbed=700_000, schedule="deep scrubbing for 60s", **kw)
         self.assertEqual(over[:3], ["100%", "1m", "0m"])
+        self.assertEqual(over[4], "11.7k")  # they were scrubbed, so they count
         # 99.9% is not done yet.
         almost = self.progress(
             scrubbed=675_900, schedule="deep scrubbing for 60s", **kw
@@ -212,7 +217,7 @@ class RowsTest(unittest.TestCase):
         pg = make_pg(state="active+scrubbing", schedule="scrubbing for 1s", scrubbed=0)
         pg["stat_sum"] = {"num_bytes": 0, "num_omap_bytes": 0, "num_objects": 0}
         [row] = rows([pg])
-        self.assertEqual((row["PROGRESS"], row["ETA"]), ("-", "-"))
+        self.assertEqual((row["PROGRESS"], row["AVG OBJ/s"]), ("-", "-"))
 
     def test_progress_of_single_replica_pg(self):
         """Ceph 17 leaves objects_scrubbed at 0 for these, later releases count."""
@@ -232,13 +237,13 @@ class RowsTest(unittest.TestCase):
             "state": "active+scrubbing+deep",
             "schedule": "Blocked! locked objects (for 60s)",
         }
-        self.assertEqual(self.progress(**blocked), ["-"] * 4)
+        self.assertEqual(self.progress(**blocked), ["-"] * 5)
 
     def test_no_progress_unless_scrubbing(self):
-        self.assertEqual(self.progress(), ["-"] * 4)
+        self.assertEqual(self.progress(), ["-"] * 5)
         # Still reserving OSDs: objects_scrubbed is left over from the last scrub.
         reserving = {"state": "active+scrubbing+deep", "schedule": "queued for scrub"}
-        self.assertEqual(self.progress(**reserving), ["-"] * 4)
+        self.assertEqual(self.progress(**reserving), ["-"] * 5)
 
     def test_next_scrub(self):
         def upcoming(**kw):
