@@ -10,6 +10,10 @@ too; the others get a shallow scrub. All such PGs are covered, including those t
 already running are skipped, since Ceph may drop a request made during a scrub: run this
 again later if they still trigger a warning.
 
+--only-shallow and --only-deep restrict this to the PGs that get that kind of scrub. A
+PG that triggers both warnings is thus left to --only-deep: a shallow scrub would delay
+its scheduled deep scrub.
+
 By default, scrubs are requested with 'ceph pg scrub' and 'ceph pg deep-scrub'. This
 puts the PGs first in the scrub queues of their primary OSDs. Each scrub still waits for
 a free scrub slot (osd_max_scrubs) on every OSD of the PG, so this does not help if
@@ -80,6 +84,22 @@ def main(argv: list[str] | None = None) -> int:
         "only). May just hide the problem: it does not request a scrub, but overwrites "
         "the PG's scrub timestamps, which clears the health warning without scrubbing",
     )
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument(
+        "--only-shallow",
+        dest="only",
+        action="store_const",
+        const="shallow",
+        help="request only shallow scrubs: of PGs that trigger PG_NOT_SCRUBBED but not "
+        "PG_NOT_DEEP_SCRUBBED",
+    )
+    only.add_argument(
+        "--only-deep",
+        dest="only",
+        action="store_const",
+        const="deep",
+        help="request only deep scrubs: of PGs that trigger PG_NOT_DEEP_SCRUBBED",
+    )
     args = parser.parse_args(argv)
     if args.tell:
         print(TELL_WARNING, file=sys.stderr)
@@ -91,6 +111,11 @@ def main(argv: list[str] | None = None) -> int:
     if not overdue:
         print("No PG triggers PG_NOT_SCRUBBED or PG_NOT_DEEP_SCRUBBED.")
         return 0
+    if args.only:
+        overdue = [(pg, deep) for pg, deep in overdue if deep == (args.only == "deep")]
+        if not overdue:
+            print(f"No PG to request a {args.only} scrub of.")
+            return 0
 
     sent = skipped = failed = 0
     for pg, deep in overdue:

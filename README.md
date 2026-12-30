@@ -156,6 +156,8 @@ always matches the installed version. `--print-completion` also takes `zsh`,
   that triggers `PG_NOT_SCRUBBED` or `PG_NOT_DEEP_SCRUBBED`, including those
   `ceph health detail` leaves out. It acts immediately;
   `pg-scrub-info.py --queued` lists the PGs beforehand (`WARNING` column).
+  `--only-shallow` and `--only-deep` request only that kind of scrub; PGs that
+  trigger both warnings need a deep one.
   `--tell` uses `ceph tell osd.N scrub`/`deep_scrub` instead of
   `ceph pg (deep-)scrub`. On
   Ceph 17 and 18 this may just hide the problem: it clears the health warning

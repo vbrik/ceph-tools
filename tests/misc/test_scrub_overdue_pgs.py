@@ -147,6 +147,40 @@ class MainTest(unittest.TestCase):
             ],
         )
 
+    def test_only_one_kind(self):
+        both, shallow = make_pg("1.0", 25, 25), make_pg("1.1", 11, 11)
+        deep = make_pg("1.2", 1, 25)
+        for argv, expected in (
+            (["--only-shallow"], ["pg scrub 1.1"]),
+            (["--only-deep"], ["pg deep-scrub 1.0", "pg deep-scrub 1.2"]),
+            (["--only-shallow", "--tell"], ["tell osd.3 scrub 1.1"]),
+        ):
+            with self.subTest(argv):
+                status, out, _, requests = self.run_main([both, shallow, deep], *argv)
+                self.assertEqual((status, requests), (0, expected))
+                self.assertIn(f"sent: {len(expected)}, PGs skipped: 0,", out)
+
+    def test_only_one_kind_with_none_of_it(self):
+        for option, pg, kind in (
+            ("--only-shallow", make_pg(deep=25), "shallow"),
+            ("--only-deep", make_pg(scrub=11), "deep"),
+        ):
+            with self.subTest(option):
+                status, out, _, requests = self.run_main([pg], option)
+                self.assertEqual((status, requests), (0, []))
+                self.assertEqual(out, f"No PG to request a {kind} scrub of.\n")
+
+    def test_only_options_exclude_each_other(self):
+        err = io.StringIO()
+        with (
+            mock.patch.object(sop.psi, "ceph") as ceph,
+            contextlib.redirect_stderr(err),
+            self.assertRaises(SystemExit),
+        ):
+            sop.main(["--only-shallow", "--only-deep"])
+        self.assertIn("not allowed with argument", err.getvalue())
+        ceph.assert_not_called()
+
     def test_only_running_scrubs_are_skipped(self):
         running = make_pg("1.0", deep=25, schedule="deep scrubbing for 60s")
         reserving = make_pg("1.1", deep=25, schedule="queued for deep scrub")
