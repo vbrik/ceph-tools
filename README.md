@@ -15,6 +15,9 @@ The scripts in `misc/` and `cephfs/` are standalone; run them in place.
 
 ## Requirements
 
+- Ceph Quincy (v17.2.x), the only release the tools were tested on. Some
+  effort was made for compatibility with later releases, except where noted
+  below.
 - A `ceph` CLI configured for the cluster.
 - Python 3.12+; `pip install -r requirements.txt` for the few extras some
   scripts use. The `rados` Python bindings (from your distro's Ceph
