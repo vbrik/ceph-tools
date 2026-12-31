@@ -17,3 +17,7 @@
   (`PgScrubber::scrub_requested()`). A request made while a scrub runs is lost (`scrub_finish()` resets the flags).
   `ceph tell osd.N scrub`/`deep_scrub` only fakes the timestamps in 17 and 18; in 19+ `scrub`/`deep-scrub` are real
   requests, `schedule-scrub`/`schedule-deep-scrub` fake them, and `deep_scrub` is gone.
+- `scrub_schedule` "queued for deep scrub" (17.2.5) does not mean a deep scrub was requested, only that the next one is
+  expected to be deep. Requests: `must_scrub` / `must_deep_scrub` in `ceph pg X query`, section `scrubber` (`req_scrub`
+  while running). A requested shallow scrub of a deep-overdue PG stays shallow, and postpones the deep one by
+  `osd_scrub_min_interval` or more. `nodeep-scrub` aborts running deep scrubs, except requested ones.
