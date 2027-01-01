@@ -1072,7 +1072,8 @@ class StateTest(unittest.TestCase):
                 return json.dumps(dump)
             return self.fake_ceph(*args, **kw)
 
-        self.run_main("--save-state", self.dir, ceph=ceph)
+        with mock.patch.object(psi, "datetime", FixedDatetime):
+            self.run_main("--save-state", self.dir, ceph=ceph)
         [pool] = json.loads((self.dir / "osd_dump.json").read_text())["pools"]
         self.assertEqual(pool["pool_name"], "pool1")
 
