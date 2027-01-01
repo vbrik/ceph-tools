@@ -21,3 +21,12 @@
   expected to be deep. Requests: `must_scrub` / `must_deep_scrub` in `ceph pg X query`, section `scrubber` (`req_scrub`
   while running). A requested shallow scrub of a deep-overdue PG stays shallow, and postpones the deep one by
   `osd_scrub_min_interval` or more. `nodeep-scrub` aborts running deep scrubs, except requested ones.
+- `git grep` without `-- ':!tests/**/test-data/**'` can return megabytes: the captures have very long lines.
+- Test PGs have dates relative to a fixed `NOW`. A test that reaches `datetime.now()` must patch it (`FixedDatetime` in
+  `tests/misc/test_pg_scrub_info.py`), or it starts failing days later.
+- Never send `dump tree` or `dump inode` to a live MDS without the user's OK: before v20 it crashes the MDS if a dumped
+  inode has an empty-valued xattr, e.g. `security.selinux=""` (tracker 68243). Common on ceph1.
+- Changing `osd_deep_scrub_stride` while deep scrubs run can report false inconsistencies in replicated pools
+  (tracker 58240, fixed in 18.2.0, not in 17.2.5). EC pools are not affected.
+- `ceph tell osd.N`/`mds.N` and `ceph pg X query` need `allow *` caps on that daemon type (17.2.5), even to read:
+  a read-only keyring gets EACCES.
