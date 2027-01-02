@@ -368,6 +368,19 @@ class RenderTest(unittest.TestCase):
         path = "/" + "x" * 100
         self.assertIn(path, sg.paragraph(f"NOTE: see {path} now"))
 
+    def test_control_characters_in_paths_are_escaped(self):
+        path = "/r/\x1b[31m\r\n 9.0 GiB/s\x9b"
+        escaped = r"/r/\x1b[31m\r\n 9.0 GiB/s\x9b"
+        table = sg.render_table([row(path)])
+        self.assertEqual(len(table.splitlines()), 2)
+        self.assertIn(escaped, table)
+        self.assertEqual(sg.paragraph(f"NOTE: {path}"), f"NOTE: {escaped}")
+
+    def test_escape_keeps_printable_and_non_utf8_names(self):
+        for name in ("/m/données 1", os.fsdecode(b"/r/caf\xe9")):
+            with self.subTest(name=ascii(name)):
+                self.assertEqual(sg.escape_unprintable(name), name)
+
     def test_json(self):
         r = mk("/r", rate=3, unreadable={"/r/u": "Permission denied"})
         run = mkrun([r], probed=4, not_cephfs=["/r/m"])

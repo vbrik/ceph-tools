@@ -394,17 +394,30 @@ def sort_rows(rows: list[Row], key: str) -> list[Row]:
 _KIND_WIDTH = max(map(len, Kind))
 
 
+def escape_unprintable(text: str) -> str:
+    """Escape control characters: anyone who can create a directory chooses its
+    name, which could otherwise drive the terminal or fake a row.
+
+    Bytes that aren't UTF-8 (lone surrogates) are kept; see main().
+    """
+    return "".join(
+        c if c.isprintable() or "\udc80" <= c <= "\udcff" else repr(c)[1:-1]
+        for c in text
+    )
+
+
 def render_table(rows: list[Row]) -> str:
     """The rows as an aligned table under a header line."""
+    paths = [escape_unprintable(row.path) for row in rows]
     rates = [format_rate(row.rate) for row in rows]
     rate_w = max(map(len, ["RATE", *rates]))
-    path_w = max(map(len, ["PATH", *(row.path for row in rows)]))
+    path_w = max(map(len, ["PATH", *paths]))
     lines = [f"{'RATE':>{rate_w}}  {'KIND':<{_KIND_WIDTH}}  {'PATH':<{path_w}}  NOTE"]
-    for row, rate in zip(rows, rates, strict=True):
+    for row, rate, path in zip(rows, rates, paths, strict=True):
         mark = "~" if row.approx else " "
         lines.append(
             f"{rate:>{rate_w}}{mark} {row.kind:<{_KIND_WIDTH}}  "
-            f"{row.path:<{path_w}}  {row.note}"
+            f"{path:<{path_w}}  {row.note}"
         )
     return "\n".join(line.rstrip() for line in lines)
 
@@ -518,8 +531,14 @@ def notes(run: Run) -> list[str]:
 
 
 def paragraph(text: str) -> str:
-    """text wrapped for a terminal, never breaking paths."""
-    return textwrap.fill(text, width=79, break_long_words=False, break_on_hyphens=False)
+    """text wrapped for a terminal, never breaking paths. Its control
+    characters are escaped."""
+    return textwrap.fill(
+        escape_unprintable(text),
+        width=79,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
 
 
 def render_json(run: Run, rows: list[Row], threshold: float) -> str:
