@@ -212,6 +212,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.interval < 0:
         parser.error("--interval must be non-negative")
+    if args.depth < 1:
+        parser.error("--depth must be at least 1")
     if args.top < 1:
         parser.error("--top must be at least 1")
     if args.workers < 1:
@@ -228,8 +230,9 @@ def main() -> int:
                 break
             current = trail[-1][0]
 
-    if trail:
-        print_trail(trail)
+    if not trail:  # measure_level() has printed the error
+        return 1
+    print_trail(trail)
     return 0
 
 

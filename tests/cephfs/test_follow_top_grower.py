@@ -133,7 +133,7 @@ TRAIL_LEVELS = {
 
 
 class TrailTest(unittest.TestCase):
-    def _main(self, depth, levels):
+    def _main(self, depth, levels, status=0):
         """The (rate, path) rows and the whole stdout of a run from /r."""
         out = io.StringIO()
         with (
@@ -143,7 +143,7 @@ class TrailTest(unittest.TestCase):
             ),
             contextlib.redirect_stdout(out),
         ):
-            self.assertEqual(ftg.main(), 0)
+            self.assertEqual(ftg.main(), status)
         rows = [line.split() for line in out.getvalue().splitlines() if "B/s" in line]
         return [(row[0], row[-1]) for row in rows], out.getvalue()
 
@@ -159,8 +159,8 @@ class TrailTest(unittest.TestCase):
         rows, _ = self._main(9, {"/r": [("/r", "0 B/s")]})
         self.assertEqual(rows, [("0", "/r")])
 
-    def test_nothing_measured_prints_no_trail(self):
-        self.assertEqual(self._main(9, {"/r": []}), ([], ""))
+    def test_nothing_measured_fails_without_a_trail(self):
+        self.assertEqual(self._main(9, {"/r": []}, status=1), ([], ""))
 
 
 class EscapeTest(unittest.TestCase):
@@ -200,6 +200,11 @@ class CliValidationTest(unittest.TestCase):
         result = self._run_cli("--interval", "-1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--interval must be non-negative", result.stderr)
+
+    def test_zero_depth_rejected(self):
+        result = self._run_cli("--depth", "0")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--depth must be at least 1", result.stderr)
 
     def test_negative_top_rejected(self):
         result = self._run_cli("--top", "-1")
