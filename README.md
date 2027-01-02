@@ -216,8 +216,9 @@ credentials.
 - **`cephfs/du`**: Size of files and directories, without walking the tree.
 - **`cephfs/scan-growing-dirs.py`**: Find fast-growing directories on
   CephFS across every branch under one or more roots at once.
-- **`cephfs/find-growing-dirs.py`**: Follow the fastest-growing subtree down,
-  one level per sampling interval.
+- **`cephfs/follow-top-grower.py`**: Follow the fastest-growing subtree down,
+  one level per sampling interval, and show the growth rate at each level.
+  Greedy: other branches are not explored.
 - **`cephfs/find-recent-rctime.py`**: Find files and directories changed
   since a date; much faster than `find -newer`.
 - **`cephfs/cephfs-find-wide-dirs`**: Find directories holding many files.

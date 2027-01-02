@@ -11,7 +11,7 @@ fast on huge trees. It needs a CephFS mount and read permission on the
 directories, not cluster credentials.
 
 Use it to find what is filling a filesystem. To follow just the fastest
-grower down, one level per interval, use find-growing-dirs.py.
+grower down, one level per interval, use follow-top-grower.py.
 """
 
 from __future__ import annotations

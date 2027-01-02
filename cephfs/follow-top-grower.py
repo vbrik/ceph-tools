@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """
-Locate the fastest-growing subtree in a CephFS mount using recursive
-directory statistics (rstats), without walking the tree.
+Follow the fastest-growing subtree down from a CephFS directory, one level per
+sampling interval, using recursive directory statistics (rstats).
 
 Samples the ceph.dir.rbytes extended attribute on the immediate children of a
-directory at two points in time, ranks them by delta, then optionally descends
-into the top grower and repeats. Cost is O(children per level), not O(files).
+directory at two points in time, ranks them by delta, then descends into the
+top grower and repeats, up to --depth levels. Ends with the path followed and
+the growth rate of each subtree on it. Cost is O(children per level), not
+O(files).
+
+The search is greedy: it never looks inside the other children, so a directory
+deep in one of them may be growing faster than any on the path followed. To
+compare directories across all branches, use scan-growing-dirs.py.
 
 Requires a CephFS mount (kernel client or ceph-fuse). Read access to the
 directories being sampled is sufficient; no MDS admin socket access needed.
 
 Example:
-    ./find-growing-dirs.py /mnt/cephfs --interval 60 --depth 6
+    ./follow-top-grower.py /mnt/cephfs --interval 60 --depth 6
 """
 
 import argparse
@@ -74,15 +80,21 @@ def human(n: float) -> str:
         n /= 1024
 
 
+def human_rate(delta: int, elapsed: float) -> str:
+    return f"{human(delta / elapsed)}/s" if elapsed > 0 else "n/a"
+
+
 def measure_level(
     root: str,
     interval: float,
     top: int,
     pool: concurrent.futures.ThreadPoolExecutor,
-) -> "str | None":
+) -> list[tuple[str, str]]:
     """
-    Sample root and its children over `interval` seconds, report the deltas,
-    and return the fastest-growing child (or None if there is no clear one).
+    Sample root and its children over `interval` seconds and report the deltas.
+
+    Return (path, growth rate) of root, then of its fastest-growing child if
+    any child grew. Return [] if root has no rstats.
     """
     targets = [root] + subdirs(root)
     t0 = time.monotonic()
@@ -92,7 +104,7 @@ def measure_level(
             f"error: {root} has no {RBYTES} xattr -- not a CephFS mount?",
             file=sys.stderr,
         )
-        return None
+        return []
 
     time.sleep(interval)
     after = sample(targets, pool)
@@ -100,7 +112,7 @@ def measure_level(
 
     root_after = after.get(root, before[root])
     root_delta = root_after - before[root]
-    rate = f"{human(root_delta / elapsed)}/s" if elapsed > 0 else "n/a"
+    rate = human_rate(root_delta, elapsed)
     print(f"\n{root}")
     print(
         f"  total {human(before[root])} -> {human(root_after)} "
@@ -118,7 +130,7 @@ def measure_level(
             f"directory, or rstats have not propagated yet "
             f"(unaccounted: {human(unaccounted)})"
         )
-        return None
+        return [(root, rate)]
 
     accounted = sum(d for d, _ in growers)
     shown = growers[:top]
@@ -138,7 +150,23 @@ def measure_level(
             f"(unaccounted: direct children or propagation lag)"
         )
 
-    return growers[0][1]
+    top_delta, top_path = growers[0]
+    return [(root, rate), (top_path, human_rate(top_delta, elapsed))]
+
+
+def print_trail(trail: list[tuple[str, str]]) -> None:
+    """Print each (path, growth rate) followed, and details of the last one."""
+    print("\nfollowed (growth rate of each subtree; intervals differ between levels):")
+    for path, rate in trail:
+        print(f"  {rate:>14}  {path}")
+    last = trail[-1][0]
+    rfiles = getxattr_int(last, RFILES)
+    if rfiles is not None:
+        print(f"{'':18}{RFILES}: {rfiles}")
+    try:
+        print(f"{'':18}{RCTIME}: {os.getxattr(last, RCTIME).decode()}")
+    except OSError:
+        pass
 
 
 def main() -> int:
@@ -155,9 +183,8 @@ def main() -> int:
     parser.add_argument(
         "--depth",
         type=int,
-        default=1,
-        help="how many levels to descend into the top grower "
-        "(default: 1, i.e. one level only)",
+        default=5,
+        help="maximum levels to descend, each taking one --interval (default: 5)",
     )
     parser.add_argument(
         "--top",
@@ -180,21 +207,18 @@ def main() -> int:
         parser.error("--workers must be at least 1")
 
     current = os.path.abspath(args.root)
+    trail = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for level in range(args.depth):
-            nxt = measure_level(current, args.interval, args.top, pool)
-            if nxt is None:
+        for _ in range(args.depth):
+            measured = measure_level(current, args.interval, args.top, pool)
+            # Past the first level, current is already on the trail.
+            trail += measured[1:] if trail else measured
+            if len(measured) < 2:
                 break
-            current = nxt
+            current = trail[-1][0]
 
-    print(f"\nfinal: {current}")
-    rfiles = getxattr_int(current, RFILES)
-    if rfiles is not None:
-        print(f"  {RFILES}: {rfiles}")
-    try:
-        print(f"  {RCTIME}: {os.getxattr(current, RCTIME).decode()}")
-    except OSError:
-        pass
+    if trail:
+        print_trail(trail)
     return 0
 
 
