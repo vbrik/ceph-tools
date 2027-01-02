@@ -163,6 +163,29 @@ class TrailTest(unittest.TestCase):
         self.assertEqual(self._main(9, {"/r": []}), ([], ""))
 
 
+class EscapeTest(unittest.TestCase):
+    def test_hostile_names_are_escaped_everywhere(self):
+        root, child = "/r\x1b[31m", "/r\x1b[31m/\r\udcff"
+        samples = [{root: 0, child: 0}, {root: 9, child: 9}]
+        out = io.StringIO()
+        with (
+            mock.patch.object(ftg, "subdirs", return_value=[child]),
+            mock.patch.object(ftg, "sample", side_effect=samples),
+            mock.patch.object(ftg.time, "sleep"),
+            contextlib.redirect_stdout(out),
+        ):
+            trail = ftg.measure_level(root, 1.0, 10, None)
+            ftg.print_trail(trail)
+        # The raw path is kept for filesystem calls.
+        self.assertEqual(trail[1][0], child)
+        text = out.getvalue()
+        self.assertTrue(text.replace("\n", "").isprintable())
+        self.assertEqual(text.count(r"/r\x1b[31m/\r\udcff"), 2)
+
+    def test_ordinary_names_are_unchanged(self):
+        self.assertEqual(ftg.escape_unprintable("/m/données 1"), "/m/données 1")
+
+
 class CliValidationTest(unittest.TestCase):
     def _run_cli(self, *args):
         return subprocess.run(

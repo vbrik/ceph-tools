@@ -45,7 +45,9 @@ def subdirs(path: str) -> list[str]:
         with os.scandir(path) as it:
             entries = list(it)
     except OSError as exc:
-        print(f"warning: cannot scan {path}: {exc}", file=sys.stderr)
+        print(
+            f"warning: cannot scan {escape_unprintable(path)}: {exc}", file=sys.stderr
+        )
         return []
 
     result = []
@@ -54,7 +56,10 @@ def subdirs(path: str) -> list[str]:
             if e.is_dir(follow_symlinks=False):
                 result.append(e.path)
         except OSError as exc:
-            print(f"warning: cannot stat {e.path}: {exc}", file=sys.stderr)
+            print(
+                f"warning: cannot stat {escape_unprintable(e.path)}: {exc}",
+                file=sys.stderr,
+            )
     return sorted(result)
 
 
@@ -69,6 +74,12 @@ def sample(
         if rbytes is not None:
             result[p] = rbytes
     return result
+
+
+def escape_unprintable(text: str) -> str:
+    """Escape control characters and undecodable bytes: anyone who can create a
+    directory chooses its name, which could otherwise drive the terminal."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
 def human(n: float) -> str:
@@ -101,7 +112,7 @@ def measure_level(
     before = sample(targets, pool)
     if root not in before:
         print(
-            f"error: {root} has no {RBYTES} xattr -- not a CephFS mount?",
+            f"error: {escape_unprintable(root)} has no {RBYTES} xattr -- not a CephFS mount?",
             file=sys.stderr,
         )
         return []
@@ -113,7 +124,7 @@ def measure_level(
     root_after = after.get(root, before[root])
     root_delta = root_after - before[root]
     rate = human_rate(root_delta, elapsed)
-    print(f"\n{root}")
+    print(f"\n{escape_unprintable(root)}")
     print(
         f"  total {human(before[root])} -> {human(root_after)} "
         f"({human(root_delta)} in {elapsed:.0f}s, {rate})"
@@ -136,7 +147,7 @@ def measure_level(
     shown = growers[:top]
     for delta, path in shown:
         share = 100.0 * delta / root_delta if root_delta else float("nan")
-        print(f"  {human(delta):>12}  {share:5.1f}%  {path}")
+        print(f"  {human(delta):>12}  {share:5.1f}%  {escape_unprintable(path)}")
     hidden = growers[top:]
     if hidden:
         hidden_total = sum(d for d, _ in hidden)
@@ -158,7 +169,7 @@ def print_trail(trail: list[tuple[str, str]]) -> None:
     """Print each (path, growth rate) followed, and details of the last one."""
     print("\nfollowed (growth rate of each subtree; intervals differ between levels):")
     for path, rate in trail:
-        print(f"  {rate:>14}  {path}")
+        print(f"  {rate:>14}  {escape_unprintable(path)}")
     last = trail[-1][0]
     rfiles = getxattr_int(last, RFILES)
     if rfiles is not None:
