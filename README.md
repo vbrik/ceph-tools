@@ -221,7 +221,7 @@ credentials.
   Greedy: other branches are not explored.
 - **`cephfs/find-recent-rctime.py`**: Find files and directories changed
   since a date; much faster than `find -newer`.
-- **`cephfs/cephfs-find-wide-dirs`**: Find directories holding many files.
+- **`external/cephfs-find-wide-dirs`**: Find directories holding many files.
   Prebuilt x86-64 Linux binary; source at
   [vbrik/cephfs-find-wide-dirs](https://github.com/vbrik/cephfs-find-wide-dirs).
 
@@ -249,14 +249,14 @@ coverage combine && coverage report    # or: coverage html
 
 ## License
 
-MIT (see `LICENSE`), except the unmodified third-party tools in `external/`:
+MIT (see `LICENSE`), except the unmodified tools in `external/`, which come from
+other repositories:
 
 - `external/pgremapper-v1.0.0-linux-amd64`: Apache 2.0.
 - `external/upmap-remapped.py`: from
   [cernceph/ceph-scripts](https://github.com/cernceph/ceph-scripts)
   (GPL-2.0); the file credits Dan van der Ster (CERN) and carries a
   no-warranty disclaimer.
-
-`cephfs/cephfs-find-wide-dirs` is a build of
-[vbrik/cephfs-find-wide-dirs](https://github.com/vbrik/cephfs-find-wide-dirs),
-which states no license.
+- `external/cephfs-find-wide-dirs`: a build of
+  [vbrik/cephfs-find-wide-dirs](https://github.com/vbrik/cephfs-find-wide-dirs),
+  which states no license.
